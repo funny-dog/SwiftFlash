@@ -656,7 +656,20 @@ final class LocalizationManager: ObservableObject {
         "command.toggleInvisibles": "Toggle Invisible Characters",
         "settings.showInvisibles": "Show Invisible Characters (Spaces, Tabs, Newlines)",
         "status.invisiblesEnabled": "Invisible characters shown",
-        "status.invisiblesDisabled": "Invisible characters hidden"
+        "status.invisiblesDisabled": "Invisible characters hidden",
+        "menu.edit.quickFix": "Quick Fix / Code Actions...",
+        "menu.edit.renameSymbol": "Rename Symbol...",
+        "menu.go.nextProblem": "Next Problem",
+        "menu.go.previousProblem": "Previous Problem",
+        "lsp.diagnostics.none": "No diagnostics to navigate",
+        "lsp.codeAction.none": "No code actions available at cursor",
+        "lsp.codeAction.hint": "Press ⌥↵ for Quick Fix",
+        "lsp.rename.title": "Rename Symbol",
+        "lsp.rename.prompt": "Enter a new symbol name:",
+        "lsp.rename.confirm": "Rename",
+        "lsp.rename.unavailable": "Symbol cannot be renamed at cursor",
+        "lsp.edit.appliedFormat": "Applied edits to %d file(s)",
+        "lsp.edit.appliedNamedFormat": "Applied \"%@\" (%d file(s))"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -860,6 +873,19 @@ final class LocalizationManager: ObservableObject {
         "command.toggleInvisibles": "切换显示不可见字符",
         "settings.showInvisibles": "显示不可见字符（空格、制表符、换行符）",
         "status.invisiblesEnabled": "已显示不可见字符",
-        "status.invisiblesDisabled": "已隐藏不可见字符"
+        "status.invisiblesDisabled": "已隐藏不可见字符",
+        "menu.edit.quickFix": "快速修复 / 代码操作...",
+        "menu.edit.renameSymbol": "重命名符号...",
+        "menu.go.nextProblem": "下一个问题",
+        "menu.go.previousProblem": "上一个问题",
+        "lsp.diagnostics.none": "当前没有可跳转的诊断问题",
+        "lsp.codeAction.none": "光标位置没有可用的快速修复操作",
+        "lsp.codeAction.hint": "按 ⌥↵ 触发快速修复",
+        "lsp.rename.title": "重命名符号",
+        "lsp.rename.prompt": "请输入新的符号名称：",
+        "lsp.rename.confirm": "重命名",
+        "lsp.rename.unavailable": "当前位置无法重命名符号",
+        "lsp.edit.appliedFormat": "已应用修改至 %d 个文件",
+        "lsp.edit.appliedNamedFormat": "已应用“%@”（%d 个文件）"
     ]
 }

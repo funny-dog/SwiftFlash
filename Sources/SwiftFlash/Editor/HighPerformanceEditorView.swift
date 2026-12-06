@@ -444,6 +444,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private let invisibleCharactersDelegate = FlashInvisibleCharactersDelegate()
     private var foldableRanges: [CodeFoldEngine.FoldRange] = []
     private var foldComputeTask: Task<Void, Never>?
+    private var pendingIncrementalChange: LSPContentChangeEvent?
+    private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
 
     let completionState = CompletionState()
     private var completionHostingView: NSHostingView<CompletionPopupView>?
@@ -778,6 +780,29 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     self.goToDefinition(atOffset: offset)
                     return nil
                 }
+            }
+
+            // F8 (100): Next Diagnostic | Shift+F8: Previous Diagnostic
+            if Int(event.keyCode) == 100 {
+                if modifiers == [.shift] {
+                    self.workspace?.jumpToDiagnostic(next: false)
+                    return nil
+                } else if modifiers.isEmpty {
+                    self.workspace?.jumpToDiagnostic(next: true)
+                    return nil
+                }
+            }
+
+            // F2 (120): Rename Symbol
+            if Int(event.keyCode) == 120 && modifiers.isEmpty {
+                self.triggerRenameSymbol()
+                return nil
+            }
+
+            // Option+Return (36): Code Action / Quick Fix (avoids Cmd+. used for Stop Task)
+            if Int(event.keyCode) == 36 && modifiers == [.option] {
+                self.triggerCodeActions()
+                return nil
             }
 
             // Option+Up (126) / Option+Down (125): Move lines; Option+Shift+Up/Down: Duplicate lines
@@ -1237,12 +1262,40 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     // MARK: - TextViewDelegate
 
+    nonisolated func textView(_ textView: TextView, willReplaceContentsIn range: NSRange, with string: String) {
+        MainActor.assumeIsolated {
+            guard !isProgrammaticUpdate else {
+                pendingIncrementalChange = nil
+                return
+            }
+            if let start = lspPosition(for: range.location),
+               let end = lspPosition(for: range.location + range.length) {
+                pendingIncrementalChange = LSPContentChangeEvent(
+                    range: LSPRange(start: start, end: end),
+                    text: string
+                )
+            } else {
+                pendingIncrementalChange = nil
+            }
+        }
+    }
+
     nonisolated func textView(_ textView: TextView, didReplaceContentsIn range: NSRange, with string: String) {
         MainActor.assumeIsolated {
-            guard !isProgrammaticUpdate else { return }
+            guard !isProgrammaticUpdate else {
+                pendingIncrementalChange = nil
+                return
+            }
+            let incremental = pendingIncrementalChange
+            pendingIncrementalChange = nil
             clampAllEmphasesToStorageLength()
             if let tabID = currentTabID {
-                workspace?.updateTabContent(tabID: tabID, newContent: textView.string, sourcePane: pane)
+                workspace?.updateTabContent(
+                    tabID: tabID,
+                    newContent: textView.string,
+                    sourcePane: pane,
+                    incrementalChange: incremental
+                )
             } else {
                 workspace?.updateActiveTabContent(textView.string)
             }
@@ -1895,6 +1948,224 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let symbolName = prefixRange.length > 0 ? nsText.substring(with: prefixRange) : ""
         workspace.findReferences(for: tab, line: pos.line, character: pos.character, symbolName: symbolName)
     }
+
+    // MARK: - Diagnostic Popover, Code Actions (Quick Fix) & Rename
+
+    func showDiagnosticPopover(_ diagnostic: LSPDiagnostic) {
+        let prefix: String
+        switch diagnostic.severity {
+        case .error: prefix = "Error"
+        case .warning: prefix = "Warning"
+        case .information: prefix = "Info"
+        case .hint: prefix = "Hint"
+        }
+        let sourceTag = diagnostic.source.map { " [\($0)]" } ?? ""
+        let text = "\(prefix)\(sourceTag): \(diagnostic.message)\n\n\(L10n("lsp.codeAction.hint"))"
+        let anchor = exactNSRange(for: diagnostic.range)?.location
+            ?? (textView.selectionManager.textSelections.first?.range.location ?? 0)
+        showHoverPopup(text: text, anchorOffset: anchor)
+    }
+
+    func applyLSPTextEdits(tabID: UUID, edits: [LSPTextEdit]) -> Bool {
+        guard currentTabID == tabID, textView.isEditable, let storage = textView.textStorage else {
+            return false
+        }
+        guard !edits.isEmpty else { return true }
+
+        var resolved: [(range: NSRange, newText: String, order: Int)] = []
+        resolved.reserveCapacity(edits.count)
+        for (idx, edit) in edits.enumerated() {
+            guard let nsRange = exactNSRange(for: edit.range) else { continue }
+            resolved.append((nsRange, edit.newText, idx))
+        }
+        guard !resolved.isEmpty else { return false }
+
+        resolved.sort { lhs, rhs in
+            if lhs.range.location != rhs.range.location {
+                return lhs.range.location > rhs.range.location
+            }
+            if lhs.range.length != rhs.range.length {
+                return lhs.range.length > rhs.range.length
+            }
+            return lhs.order > rhs.order
+        }
+
+        unfoldAll()
+        let undoMgr = textView._undoManager
+        undoMgr?.beginUndoGrouping()
+        for item in resolved {
+            guard item.range.location >= 0, item.range.location + item.range.length <= storage.length else {
+                continue
+            }
+            textView.replaceCharacters(in: item.range, with: item.newText)
+        }
+        undoMgr?.endUndoGrouping()
+        gutterView.needsDisplay = true
+        scheduleViewportHighlight(debounceMs: 0)
+        return true
+    }
+
+    func triggerCodeActions() {
+        guard let workspace,
+              let tab = displayedTab ?? workspace.focusedTab,
+              let fileURL = tab.url,
+              tab.virtualKey == nil else {
+            return
+        }
+        let sel = textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
+        guard let startPos = lspPosition(for: sel.location),
+              let endPos = lspPosition(for: sel.location + sel.length) else {
+            return
+        }
+
+        let fileDiags = workspace.diagnostics(for: tab)
+        let overlappingDiags = fileDiags.filter { diag in
+            diag.range.start.line <= endPos.line && diag.range.end.line >= startPos.line
+        }
+        let requestRange = overlappingDiags.first?.range ?? LSPRange(start: startPos, end: endPos)
+        let content = tab.content
+        let language = tab.language
+        let root = workspace.rootURL
+        let anchorOffset = sel.location
+
+        Task { [weak self, weak workspace] in
+            let actions = await LSPManager.shared.requestCodeActions(
+                url: fileURL,
+                language: language,
+                content: content,
+                range: requestRange,
+                diagnostics: overlappingDiags,
+                workspaceRoot: root
+            )
+            await MainActor.run {
+                guard let self, let workspace else { return }
+                guard !actions.isEmpty else {
+                    workspace.statusMessage = L10n("lsp.codeAction.none")
+                    return
+                }
+                self.presentCodeActionsMenu(actions, anchorOffset: anchorOffset)
+            }
+        }
+    }
+
+    private func presentCodeActionsMenu(_ actions: [LSPCodeAction], anchorOffset: Int) {
+        let menu = NSMenu(title: L10n("menu.edit.quickFix"))
+        activeCodeActionMenuTargets.removeAll()
+        for action in actions {
+            let title = action.isPreferred ? "★ \(action.title)" : action.title
+            let target = CodeActionMenuTarget { [weak self] in
+                guard let edit = action.edit else { return }
+                _ = self?.workspace?.applyWorkspaceEdit(edit, description: action.title)
+            }
+            activeCodeActionMenuTargets.append(target)
+            let item = NSMenuItem(title: title, action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+            item.target = target
+            menu.addItem(item)
+        }
+
+        let anchorRect = textView.layoutManager.rectForOffset(anchorOffset)
+            ?? NSRect(x: textView.edgeInsets.left, y: scrollView.documentVisibleRect.origin.y + 12, width: 2, height: 18)
+        let pointInSelf = textView.convert(NSPoint(x: anchorRect.minX, y: anchorRect.maxY), to: self)
+        menu.popUp(positioning: nil, at: pointInSelf, in: self)
+    }
+
+    func triggerRenameSymbol() {
+        guard let workspace,
+              let tab = displayedTab ?? workspace.focusedTab,
+              let fileURL = tab.url,
+              tab.virtualKey == nil else {
+            return
+        }
+        let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
+        guard let pos = lspPosition(for: offset) else { return }
+
+        let content = tab.content
+        let language = tab.language
+        let root = workspace.rootURL
+        let nsText = textView.textStorage.string as NSString
+        let fallbackWordRange = LocalCompletionProvider.identifierPrefixRange(in: nsText, at: min(offset + 1, nsText.length))
+        let fallbackName = fallbackWordRange.length > 0 ? nsText.substring(with: fallbackWordRange) : ""
+
+        Task { [weak self, weak workspace] in
+            let prepared = await LSPManager.shared.requestPrepareRename(
+                url: fileURL,
+                language: language,
+                content: content,
+                line: pos.line,
+                character: pos.character,
+                workspaceRoot: root
+            )
+            await MainActor.run {
+                guard let self, let workspace else { return }
+                let initialName: String
+                if let placeholder = prepared?.placeholder, !placeholder.isEmpty {
+                    initialName = placeholder
+                } else if let prepRange = prepared?.range,
+                          let nsRange = self.exactNSRange(for: prepRange),
+                          nsRange.max <= self.textView.textStorage.length {
+                    initialName = (self.textView.textStorage.string as NSString).substring(with: nsRange)
+                } else {
+                    initialName = fallbackName
+                }
+
+                guard let newName = self.promptRenameNewName(initialName: initialName),
+                      !newName.isEmpty,
+                      newName != initialName else {
+                    return
+                }
+
+                Task { [weak workspace] in
+                    let edit = await LSPManager.shared.requestRename(
+                        url: fileURL,
+                        language: language,
+                        content: content,
+                        line: pos.line,
+                        character: pos.character,
+                        newName: newName,
+                        workspaceRoot: root
+                    )
+                    await MainActor.run {
+                        guard let workspace else { return }
+                        if let edit, !edit.isEmpty {
+                            _ = workspace.applyWorkspaceEdit(edit, description: L10n("lsp.rename.title"))
+                        } else {
+                            workspace.statusMessage = L10n("lsp.rename.unavailable")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func promptRenameNewName(initialName: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = L10n("lsp.rename.title")
+        alert.informativeText = L10n("lsp.rename.prompt")
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: L10n("lsp.rename.confirm"))
+        alert.addButton(withTitle: L10n("common.cancel"))
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = initialName
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+@MainActor
+private final class CodeActionMenuTarget: NSObject {
+    private let handler: @MainActor () -> Void
+
+    init(handler: @escaping @MainActor () -> Void) {
+        self.handler = handler
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        handler()
+    }
 }
 
 // MARK: - SwiftUI Bridge
@@ -1983,6 +2254,18 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             syncBufferExternally: { [weak view] tabID, newText in
                 view?.syncExternalBufferChange(tabID: tabID, newContent: newText)
+            },
+            showDiagnosticPopover: { [weak view] diagnostic in
+                view?.showDiagnosticPopover(diagnostic)
+            },
+            requestCodeActions: { [weak view] in
+                view?.triggerCodeActions()
+            },
+            requestRename: { [weak view] in
+                view?.triggerRenameSymbol()
+            },
+            applyTextEdits: { [weak view] tabID, edits in
+                view?.applyLSPTextEdits(tabID: tabID, edits: edits) ?? false
             }
         )
         workspace.registerEditorHandlers(handlers, for: pane)

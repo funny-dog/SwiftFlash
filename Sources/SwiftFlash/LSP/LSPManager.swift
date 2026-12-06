@@ -36,6 +36,7 @@ final class LSPManager: ObservableObject {
     /// never corrupts version tracking of other active language servers.
     private var openDocumentVersionsBySession: [String: [String: Int]] = [:]
     private var lastSentDocumentContentsBySession: [String: [String: String]] = [:]
+    private var pendingIncrementalChangesBySession: [String: [String: [LSPContentChangeEvent]]] = [:]
     private var latestDocumentContents: [String: String] = [:]
     private var pendingChangeTasks: [String: Task<Void, Never>] = [:]
     private var openDocumentOwners: [String: Set<UUID>] = [:]
@@ -49,6 +50,7 @@ final class LSPManager: ObservableObject {
 
     static let diagnosticsDidUpdateNotification = Notification.Name("dev.swiftflash.lsp.diagnosticsDidUpdate")
     static let serverBecameReadyNotification = Notification.Name("dev.swiftflash.lsp.serverBecameReady")
+    static let applyWorkspaceEditNotification = Notification.Name("dev.swiftflash.lsp.applyWorkspaceEdit")
 
     var onDiagnosticsReceived: ((URL, [LSPDiagnostic]) -> Void)?
     var onServerBecameReady: (() -> Void)?
@@ -384,7 +386,8 @@ final class LSPManager: ObservableObject {
         url: URL,
         language: CodeLanguage,
         content: String,
-        workspaceRoot: URL
+        workspaceRoot: URL,
+        incrementalChange: LSPContentChangeEvent? = nil
     ) {
         let dKey = documentKey(url: url)
         latestDocumentContents[dKey] = content
@@ -394,7 +397,15 @@ final class LSPManager: ObservableObject {
             return
         }
         let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        guard sessions[sKey]?.isInitialized == true else { return }
+        guard let conn = sessions[sKey], conn.isInitialized else { return }
+
+        if let incrementalChange,
+           conn.supportsIncrementalSync,
+           openDocumentVersionsBySession[sKey]?[dKey] != nil {
+            pendingIncrementalChangesBySession[sKey, default: [:]][dKey, default: []].append(incrementalChange)
+        } else {
+            pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey)
+        }
 
         let taskKey = "\(sKey)::\(dKey)"
         pendingChangeTasks[taskKey]?.cancel()
@@ -462,6 +473,7 @@ final class LSPManager: ObservableObject {
 
             if openDocumentVersionsBySession[sKey]?.removeValue(forKey: dKey) != nil {
                 lastSentDocumentContentsBySession[sKey]?.removeValue(forKey: dKey)
+                pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey)
                 conn.didClose(url: url)
             }
         }
@@ -639,6 +651,94 @@ final class LSPManager: ObservableObject {
         return (try? await conn.documentSymbols(url: url)) ?? []
     }
 
+    func requestCodeActions(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        range: LSPRange,
+        diagnostics: [LSPDiagnostic],
+        workspaceRoot: URL
+    ) async -> [LSPCodeAction] {
+        let dKey = documentKey(url: url)
+        latestDocumentContents[dKey] = content
+
+        await ensureStatusesScanned()
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url),
+              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+            return []
+        }
+
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestDocumentContents[dKey] ?? content,
+            connection: conn
+        )
+        return (try? await conn.codeAction(url: url, range: range, diagnostics: diagnostics)) ?? []
+    }
+
+    func requestPrepareRename(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        line: Int,
+        character: Int,
+        workspaceRoot: URL
+    ) async -> LSPPrepareRenameResult? {
+        let dKey = documentKey(url: url)
+        latestDocumentContents[dKey] = content
+
+        await ensureStatusesScanned()
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url),
+              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+            return nil
+        }
+
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestDocumentContents[dKey] ?? content,
+            connection: conn
+        )
+        return try? await conn.prepareRename(url: url, line: line, character: character)
+    }
+
+    func requestRename(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        line: Int,
+        character: Int,
+        newName: String,
+        workspaceRoot: URL
+    ) async -> LSPWorkspaceEdit? {
+        let dKey = documentKey(url: url)
+        latestDocumentContents[dKey] = content
+
+        await ensureStatusesScanned()
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url),
+              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+            return nil
+        }
+
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestDocumentContents[dKey] ?? content,
+            connection: conn
+        )
+        return try? await conn.rename(url: url, line: line, character: character, newName: newName)
+    }
+
     func shutdownAll() {
         for (_, task) in pendingChangeTasks {
             task.cancel()
@@ -658,6 +758,7 @@ final class LSPManager: ObservableObject {
         publishedDiagnosticURLsBySession.removeAll()
         openDocumentVersionsBySession.removeAll()
         lastSentDocumentContentsBySession.removeAll()
+        pendingIncrementalChangesBySession.removeAll()
         latestDocumentContents.removeAll()
         openDocumentOwners.removeAll()
         openDocumentManualRefCounts.removeAll()
@@ -737,6 +838,7 @@ final class LSPManager: ObservableObject {
         sessionWorkspaceRoots.removeValue(forKey: sKey)
         openDocumentVersionsBySession.removeValue(forKey: sKey)
         lastSentDocumentContentsBySession.removeValue(forKey: sKey)
+        pendingIncrementalChangesBySession.removeValue(forKey: sKey)
         let pendingPrefix = sKey + "::"
         for taskKey in pendingChangeTasks.keys where taskKey.hasPrefix(pendingPrefix) {
             pendingChangeTasks[taskKey]?.cancel()
@@ -774,6 +876,7 @@ final class LSPManager: ObservableObject {
         let dKey = documentKey(url: url)
         var versions = openDocumentVersionsBySession[sKey] ?? [:]
         var sentContents = lastSentDocumentContentsBySession[sKey] ?? [:]
+        let queuedChanges = pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey) ?? []
 
         if versions[dKey] == nil {
             versions[dKey] = 1
@@ -781,6 +884,13 @@ final class LSPManager: ObservableObject {
             openDocumentVersionsBySession[sKey] = versions
             lastSentDocumentContentsBySession[sKey] = sentContents
             conn.didOpen(url: url, languageID: languageID, version: 1, text: content)
+        } else if !queuedChanges.isEmpty && conn.supportsIncrementalSync {
+            let nextVer = (versions[dKey] ?? 0) + 1
+            versions[dKey] = nextVer
+            sentContents[dKey] = content
+            openDocumentVersionsBySession[sKey] = versions
+            lastSentDocumentContentsBySession[sKey] = sentContents
+            conn.didChangeIncremental(url: url, version: nextVer, changes: queuedChanges)
         } else if sentContents[dKey] != content {
             let nextVer = (versions[dKey] ?? 0) + 1
             versions[dKey] = nextVer
@@ -835,6 +945,23 @@ final class LSPManager: ObservableObject {
                                 "diagnostics": diagnostics,
                                 "workspaceRoot": normalizedRoot
                             ]
+                        )
+                    }
+                }
+                conn.onApplyWorkspaceEdit = { [weak self] edit, label in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        var userInfo: [String: Any] = [
+                            "edit": edit,
+                            "workspaceRoot": normalizedRoot
+                        ]
+                        if let label {
+                            userInfo["label"] = label
+                        }
+                        NotificationCenter.default.post(
+                            name: Self.applyWorkspaceEditNotification,
+                            object: self,
+                            userInfo: userInfo
                         )
                     }
                 }

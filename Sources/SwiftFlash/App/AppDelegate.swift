@@ -563,7 +563,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
              #selector(triggerCompletionAction(_:)),
              #selector(goToDefinitionAction(_:)),
              #selector(findReferencesAction(_:)),
-             #selector(showHoverAction(_:)):
+             #selector(showHoverAction(_:)),
+             #selector(quickFixAction(_:)),
+             #selector(renameSymbolAction(_:)):
             return isEditorFocused
         case #selector(navigateBackAction(_:)),
              #selector(navigateForwardAction(_:)):
@@ -714,6 +716,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         activeWorkspace?.onFindReferencesAction?()
     }
 
+    @objc private func quickFixAction(_ sender: Any?) {
+        activeWorkspace?.onRequestCodeActionsAction?()
+    }
+
+    @objc private func renameSymbolAction(_ sender: Any?) {
+        activeWorkspace?.onRequestRenameAction?()
+    }
+
+    @objc private func nextDiagnosticAction(_ sender: Any?) {
+        _ = activeWorkspace?.jumpToDiagnostic(next: true)
+    }
+
+    @objc private func previousDiagnosticAction(_ sender: Any?) {
+        _ = activeWorkspace?.jumpToDiagnostic(next: false)
+    }
+
     @objc private func runProjectAction(_ sender: Any?) {
         activeWorkspace?.runDefaultRunTask()
     }
@@ -801,6 +819,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         editMenu.addItem(makeItem(L10n("menu.edit.showHover"), action: #selector(showHoverAction(_:)), key: "k"))
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.goToDefinition"), action: #selector(goToDefinitionAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.findReferences"), action: #selector(findReferencesAction(_:)), keyEquivalent: ""))
+        let quickFixItem = NSMenuItem(title: L10n("menu.edit.quickFix"), action: #selector(quickFixAction(_:)), keyEquivalent: "\r")
+        quickFixItem.keyEquivalentModifierMask = [.option]
+        editMenu.addItem(quickFixItem)
+        editMenu.addItem(NSMenuItem(title: L10n("menu.edit.renameSymbol"), action: #selector(renameSymbolAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("menu.go.nextProblem"), action: #selector(nextDiagnosticAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("menu.go.previousProblem"), action: #selector(previousDiagnosticAction(_:)), keyEquivalent: ""))
 
         // Go Menu
         let goMenuItem = NSMenuItem()

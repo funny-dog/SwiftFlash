@@ -185,4 +185,259 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertNotNil(delegate.invisibleStyle(for: 0x0009, at: r, lineRange: r))
         XCTAssertNotNil(delegate.invisibleStyle(for: 0x000A, at: r, lineRange: r))
     }
+
+    // MARK: - Task 2.3: Incremental LSP Sync, F8 Diagnostics, Quick Fix & Rename
+
+    func testLSPIncrementalSyncCodeActionAndRenameProtocolFlow() async throws {
+        let dir = try makeTempDir("m2-t23-lsp")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mockScript = dir.appendingPathComponent("mock_lsp.py")
+        let logFile = dir.appendingPathComponent("didchange.json")
+        let fileURL = dir.appendingPathComponent("Sample.swift")
+        try "let oldName = 1\nprint(oldName)\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let pyCode = """
+        import json, sys
+
+        log_path = sys.argv[1]
+        sample_uri = sys.argv[2]
+
+        def read_msg():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                k, _, v = line.decode("utf-8").partition(":")
+                headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            body = sys.stdin.buffer.read(length)
+            return json.loads(body.decode("utf-8"))
+
+        def send_msg(obj):
+            raw = json.dumps(obj).encode("utf-8")
+            sys.stdout.buffer.write(f"Content-Length: {len(raw)}\\r\\n\\r\\n".encode("utf-8") + raw)
+            sys.stdout.buffer.flush()
+
+        while True:
+            msg = read_msg()
+            if msg is None:
+                break
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "initialize":
+                send_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "capabilities": {
+                            "textDocumentSync": {"openClose": True, "change": 2}
+                        }
+                    }
+                })
+            elif method == "textDocument/didChange":
+                with open(log_path, "w") as f:
+                    json.dump(msg.get("params", {}), f)
+            elif method == "textDocument/codeAction":
+                send_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": [
+                        {
+                            "title": "Add import Foundation",
+                            "kind": "quickfix",
+                            "isPreferred": True,
+                            "edit": {
+                                "changes": {
+                                    sample_uri: [
+                                        {
+                                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                                            "newText": "import Foundation\\n"
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                })
+            elif method == "textDocument/prepareRename":
+                send_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 11}},
+                        "placeholder": "oldName"
+                    }
+                })
+            elif method == "textDocument/rename":
+                new_name = msg["params"]["newName"]
+                send_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "documentChanges": [
+                            {
+                                "textDocument": {"uri": sample_uri, "version": 1},
+                                "edits": [
+                                    {
+                                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 11}},
+                                        "newText": new_name
+                                    },
+                                    {
+                                        "range": {"start": {"line": 1, "character": 6}, "end": {"line": 1, "character": 13}},
+                                        "newText": new_name
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                })
+        """
+        try pyCode.write(to: mockScript, atomically: true, encoding: .utf8)
+
+        let conn = try LSPServerConnection(
+            serverID: "mock-incremental",
+            executablePath: "/usr/bin/python3",
+            arguments: [mockScript.path, logFile.path, fileURL.absoluteString],
+            workspaceRoot: dir
+        )
+        defer { conn.shutdownNow() }
+
+        try await conn.initialize()
+        XCTAssertTrue(conn.supportsIncrementalSync)
+        XCTAssertEqual(conn.textDocumentSyncKind, .incremental)
+
+        conn.didOpen(url: fileURL, languageID: "swift", version: 1, text: "let oldName = 1\nprint(oldName)\n")
+        conn.didChangeIncremental(
+            url: fileURL,
+            version: 2,
+            changes: [
+                LSPContentChangeEvent(
+                    range: LSPRange(start: LSPPosition(line: 0, character: 14), end: LSPPosition(line: 0, character: 15)),
+                    text: "42"
+                )
+            ]
+        )
+
+        let actions = try await conn.codeAction(
+            url: fileURL,
+            range: LSPRange(start: LSPPosition(line: 0, character: 0), end: LSPPosition(line: 0, character: 3)),
+            diagnostics: []
+        )
+        XCTAssertEqual(actions.count, 1)
+        XCTAssertEqual(actions[0].title, "Add import Foundation")
+        XCTAssertTrue(actions[0].isPreferred)
+
+        let prep = try await conn.prepareRename(url: fileURL, line: 0, character: 5)
+        XCTAssertEqual(prep?.placeholder, "oldName")
+
+        let renameEdit = try await conn.rename(url: fileURL, line: 0, character: 5, newName: "newName")
+        XCTAssertEqual(renameEdit?.changesByURI[fileURL.absoluteString]?.count, 2)
+
+        // Confirm the incremental didChange carried a range object (not a full-document dump)
+        let loggedData = try Data(contentsOf: logFile)
+        let loggedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: loggedData) as? [String: Any])
+        let contentChanges = try XCTUnwrap(loggedJSON["contentChanges"] as? [[String: Any]])
+        XCTAssertEqual(contentChanges.count, 1)
+        XCTAssertNotNil(contentChanges[0]["range"])
+        XCTAssertEqual(contentChanges[0]["text"] as? String, "42")
+    }
+
+    @MainActor
+    func testApplyWorkspaceEditPreservesOpenTabUndoAndUnopenedEncoding() throws {
+        let dir = try makeTempDir("m2-t23-apply")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let openURL = dir.appendingPathComponent("Open.swift")
+        let closedURL = dir.appendingPathComponent("Closed.strings")
+        try "let oldName = 1\nprint(oldName)\n".write(to: openURL, atomically: true, encoding: .utf8)
+        let closedBytes = try XCTUnwrap(WorkspaceState.encodeText("\"oldName\" = \"val\";\n", encoding: .utf16LittleEndian))
+        try closedBytes.write(to: closedURL)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
+        ws.openFile(url: openURL)
+        let openTab = try XCTUnwrap(ws.openTabs.first(where: { $0.url?.lastPathComponent == "Open.swift" }))
+
+        let container = HighPerformanceEditorContainerView(workspace: ws, pane: .primary)
+        container.syncWithTab(openTab)
+        var handlers = EditorPaneHandlers()
+        handlers.applyTextEdits = { [weak container] tabID, edits in
+            container?.applyLSPTextEdits(tabID: tabID, edits: edits) ?? false
+        }
+        ws.registerEditorHandlers(handlers, for: .primary)
+
+        let edit = LSPWorkspaceEdit(changesByURI: [
+            openURL.absoluteString: [
+                LSPTextEdit(range: LSPRange(start: LSPPosition(line: 0, character: 4), end: LSPPosition(line: 0, character: 11)), newText: "renamed"),
+                LSPTextEdit(range: LSPRange(start: LSPPosition(line: 1, character: 6), end: LSPPosition(line: 1, character: 13)), newText: "renamed")
+            ],
+            closedURL.absoluteString: [
+                LSPTextEdit(range: LSPRange(start: LSPPosition(line: 0, character: 1), end: LSPPosition(line: 0, character: 8)), newText: "renamed")
+            ]
+        ])
+
+        let touched = ws.applyWorkspaceEdit(edit, description: "Rename")
+        XCTAssertEqual(touched, 2)
+        XCTAssertEqual(container.textView.string, "let renamed = 1\nprint(renamed)\n")
+
+        // Single Cmd+Z undo must revert both edits in the open editor atomically
+        container.textView._undoManager?.undo()
+        XCTAssertEqual(container.textView.string, "let oldName = 1\nprint(oldName)\n")
+
+        // Unopened UTF-16 LE file on disk must preserve BOM + updated content
+        let diskBytes = try Data(contentsOf: closedURL)
+        XCTAssertEqual(Array(diskBytes.prefix(2)), [0xFF, 0xFE])
+        XCTAssertEqual(WorkspaceState.decodeTextFile(diskBytes), "\"renamed\" = \"val\";\n")
+    }
+
+    @MainActor
+    func testJumpToDiagnosticCyclesForwardAndBackward() throws {
+        let dir = try makeTempDir("m2-t23-diag")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("Diag.swift")
+        try "line1\nline2\nline3\nline4\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
+        ws.openFile(url: fileURL)
+
+        let d1 = LSPDiagnostic(
+            range: LSPRange(start: LSPPosition(line: 0, character: 0), end: LSPPosition(line: 0, character: 5)),
+            severity: .warning,
+            code: nil,
+            source: "swift",
+            message: "First warning"
+        )
+        let d2 = LSPDiagnostic(
+            range: LSPRange(start: LSPPosition(line: 2, character: 0), end: LSPPosition(line: 2, character: 5)),
+            severity: .error,
+            code: nil,
+            source: "swift",
+            message: "Second error"
+        )
+        ws.diagnosticsByFile[fileURL.standardized.path] = [d1, d2]
+
+        var shownMessages: [String] = []
+        var handlers = EditorPaneHandlers()
+        handlers.showDiagnosticPopover = { diag in
+            shownMessages.append(diag.message)
+        }
+        ws.registerEditorHandlers(handlers, for: .primary)
+
+        ws.editorStatus.cursorLine = 1
+        ws.editorStatus.cursorColumn = 1
+        let firstJump = ws.jumpToDiagnostic(next: true)
+        XCTAssertEqual(firstJump?.diagnostic.message, "Second error")
+        XCTAssertEqual(shownMessages.last, "Second error")
+
+        // Simulate cursor now at line 3 and jump backward to d1
+        ws.editorStatus.cursorLine = 3
+        ws.editorStatus.cursorColumn = 1
+        let prevJump = ws.jumpToDiagnostic(next: false)
+        XCTAssertEqual(prevJump?.diagnostic.message, "First warning")
+        XCTAssertEqual(shownMessages.last, "First warning")
+    }
 }

@@ -77,6 +77,42 @@ struct CommandPaletteModalView: View {
                 action: { workspace.onShowHoverAction?() }
             ),
             PaletteCommand(
+                id: "lsp.quickFix",
+                title: L10n("menu.edit.quickFix"),
+                category: "LSP",
+                shortcut: "⌥↵",
+                icon: "lightbulb",
+                keywords: "quick fix code action refactor import fixit",
+                action: { workspace.onRequestCodeActionsAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.rename",
+                title: L10n("menu.edit.renameSymbol"),
+                category: "LSP",
+                shortcut: "F2",
+                icon: "pencil.line",
+                keywords: "rename symbol refactor identifier",
+                action: { workspace.onRequestRenameAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.nextProblem",
+                title: L10n("menu.go.nextProblem"),
+                category: "Go",
+                shortcut: "F8",
+                icon: "exclamationmark.triangle",
+                keywords: "next problem diagnostic error warning",
+                action: { _ = workspace.jumpToDiagnostic(next: true) }
+            ),
+            PaletteCommand(
+                id: "lsp.previousProblem",
+                title: L10n("menu.go.previousProblem"),
+                category: "Go",
+                shortcut: "⇧F8",
+                icon: "exclamationmark.triangle",
+                keywords: "previous problem diagnostic error warning",
+                action: { _ = workspace.jumpToDiagnostic(next: false) }
+            ),
+            PaletteCommand(
                 id: "nav.back",
                 title: L10n("menu.go.back"),
                 category: "Go",

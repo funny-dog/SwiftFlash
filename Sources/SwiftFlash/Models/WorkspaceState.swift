@@ -25,6 +25,10 @@ struct EditorPaneHandlers {
     var deleteLines: (() -> Void)?
     var insertLine: ((Bool) -> Void)?
     var syncBufferExternally: ((UUID, String) -> Void)?
+    var showDiagnosticPopover: ((LSPDiagnostic) -> Void)?
+    var requestCodeActions: (() -> Void)?
+    var requestRename: (() -> Void)?
+    var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -222,6 +226,14 @@ final class WorkspaceState: ObservableObject {
         get { activePaneHandlers?.insertLine }
         set { setLegacyHandler(\.insertLine, newValue) }
     }
+    var onRequestCodeActionsAction: (() -> Void)? {
+        get { activePaneHandlers?.requestCodeActions }
+        set { setLegacyHandler(\.requestCodeActions, newValue) }
+    }
+    var onRequestRenameAction: (() -> Void)? {
+        get { activePaneHandlers?.requestRename }
+        set { setLegacyHandler(\.requestRename, newValue) }
+    }
 
     // Window / Chrome actions
     var onToggleSidebarAction: (() -> Void)?
@@ -366,6 +378,23 @@ final class WorkspaceState: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.connectActiveTabToLSP()
+            }
+            .store(in: &lspCancellables)
+
+            NotificationCenter.default.publisher(
+                for: LSPManager.applyWorkspaceEditNotification,
+                object: LSPManager.shared
+            )
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                guard let self,
+                      let edit = note.userInfo?["edit"] as? LSPWorkspaceEdit else { return }
+                let incomingRoot = (note.userInfo?["workspaceRoot"] as? URL)?.standardized
+                if let incomingRoot, incomingRoot.path != self.rootURL.standardized.path {
+                    return
+                }
+                let label = note.userInfo?["label"] as? String
+                _ = self.applyWorkspaceEdit(edit, description: label)
             }
             .store(in: &lspCancellables)
 
@@ -1297,7 +1326,12 @@ final class WorkspaceState: ObservableObject {
 
     /// Mutates buffer text in place via `TextBufferBox` so typing only publishes `@Published openTabs`
     /// when `isDirty` actually flips (0 SwiftUI full-window redraws per subsequent keystroke).
-    func updateTabContent(tabID: UUID, newContent: String, sourcePane: EditorPane) {
+    func updateTabContent(
+        tabID: UUID,
+        newContent: String,
+        sourcePane: EditorPane,
+        incrementalChange: LSPContentChangeEvent? = nil
+    ) {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
 
         let tab = openTabs[idx]
@@ -1326,7 +1360,8 @@ final class WorkspaceState: ObservableObject {
                 url: url,
                 language: tab.language,
                 content: newContent,
-                workspaceRoot: rootURL
+                workspaceRoot: rootURL,
+                incrementalChange: incrementalChange
             )
         }
         if findState.isFindBarVisible && tabID == focusedTabID {
@@ -1422,6 +1457,146 @@ final class WorkspaceState: ObservableObject {
         diagnosticsByFile.values.reduce(0) { acc, list in
             acc + list.filter { $0.severity == .warning }.count
         }
+    }
+
+    /// Jumps to the next or previous diagnostic in the active file (or across the workspace if none in active file)
+    /// and shows an inline diagnostic popover at the destination.
+    @discardableResult
+    func jumpToDiagnostic(next: Bool) -> WorkspaceDiagnosticEntry? {
+        if let tab = focusedTab, let url = tab.url {
+            let fileDiags = diagnostics(for: tab).sorted { lhs, rhs in
+                if lhs.range.start.line != rhs.range.start.line {
+                    return lhs.range.start.line < rhs.range.start.line
+                }
+                return lhs.range.start.character < rhs.range.start.character
+            }
+            if !fileDiags.isEmpty {
+                let curLine = max(0, editorStatus.cursorLine - 1)
+                let curCol = max(0, editorStatus.cursorColumn - 1)
+                let target: LSPDiagnostic
+                if next {
+                    target = fileDiags.first {
+                        $0.range.start.line > curLine
+                            || ($0.range.start.line == curLine && $0.range.start.character > curCol)
+                    } ?? fileDiags[0]
+                } else {
+                    target = fileDiags.last {
+                        $0.range.start.line < curLine
+                            || ($0.range.start.line == curLine && $0.range.start.character < curCol)
+                    } ?? fileDiags[fileDiags.count - 1]
+                }
+                let entry = WorkspaceDiagnosticEntry(fileURL: url, relativePath: relativePath(for: url), diagnostic: target)
+                openFile(
+                    url: url,
+                    atLine: target.range.start.line + 1,
+                    atColumn: target.range.start.character + 1,
+                    recordHistory: true
+                )
+                activePaneHandlers?.showDiagnosticPopover?(target)
+                return entry
+            }
+        }
+
+        let all = allDiagnosticEntries
+        guard !all.isEmpty else {
+            statusMessage = L10n("lsp.diagnostics.none")
+            return nil
+        }
+
+        let currentPath = focusedTab?.url?.standardized.path
+        let curLine = max(0, editorStatus.cursorLine - 1)
+        let targetEntry: WorkspaceDiagnosticEntry
+        if let currentPath {
+            if next {
+                targetEntry = all.first {
+                    $0.fileURL.standardized.path > currentPath
+                        || ($0.fileURL.standardized.path == currentPath && $0.diagnostic.range.start.line > curLine)
+                } ?? all[0]
+            } else {
+                targetEntry = all.last {
+                    $0.fileURL.standardized.path < currentPath
+                        || ($0.fileURL.standardized.path == currentPath && $0.diagnostic.range.start.line < curLine)
+                } ?? all[all.count - 1]
+            }
+        } else {
+            targetEntry = next ? all[0] : all[all.count - 1]
+        }
+
+        openFile(
+            url: targetEntry.fileURL,
+            atLine: targetEntry.diagnostic.range.start.line + 1,
+            atColumn: targetEntry.diagnostic.range.start.character + 1,
+            recordHistory: true
+        )
+        let targetDiag = targetEntry.diagnostic
+        DispatchQueue.main.async { [weak self] in
+            self?.activePaneHandlers?.showDiagnosticPopover?(targetDiag)
+        }
+        return targetEntry
+    }
+
+    /// Applies an LSP `WorkspaceEdit` across open tabs (preserving editor Undo where mounted)
+    /// and unopened files on disk (preserving original file encoding).
+    @discardableResult
+    func applyWorkspaceEdit(_ edit: LSPWorkspaceEdit, description: String? = nil) -> Int {
+        guard !edit.isEmpty else { return 0 }
+        var touchedFiles = 0
+
+        for (uri, edits) in edit.changesByURI where !edits.isEmpty {
+            guard let url = URL(string: uri)?.standardized, url.isFileURL else { continue }
+            let targetPath = url.path
+
+            if let tabIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == targetPath }) {
+                let tab = openTabs[tabIdx]
+                // Prefer applying through a mounted editor view so the edit is undoable with Cmd+Z.
+                var appliedInEditor = false
+                for pane in [focusedEditorPane, focusedEditorPane == .primary ? .secondary : .primary] {
+                    if let applyHandler = handlers(for: pane)?.applyTextEdits,
+                       applyHandler(tab.id, edits) {
+                        appliedInEditor = true
+                        break
+                    }
+                }
+                if !appliedInEditor {
+                    let updated = LSPPayloadParser.applyTextEdits(edits, to: tab.content)
+                    if updated != tab.content {
+                        _ = openTabs[tabIdx].updateBufferContent(updated)
+                        if isProductionDefaults {
+                            LSPManager.shared.notifyDocumentChanged(
+                                url: url,
+                                language: tab.language,
+                                content: updated,
+                                workspaceRoot: rootURL
+                            )
+                        }
+                    }
+                }
+                touchedFiles += 1
+            } else {
+                guard let data = try? Data(contentsOf: url),
+                      let decoded = Self.decodeTextFileWithEncoding(data) else {
+                    continue
+                }
+                let updated = LSPPayloadParser.applyTextEdits(edits, to: decoded.text)
+                guard updated != decoded.text else { continue }
+                if let encoded = Self.encodeText(updated, encoding: decoded.encoding) {
+                    try? encoded.write(to: url, options: .atomic)
+                } else {
+                    try? updated.write(to: url, atomically: true, encoding: .utf8)
+                }
+                touchedFiles += 1
+            }
+        }
+
+        if touchedFiles > 0 {
+            if let description, !description.isEmpty {
+                statusMessage = L10n("lsp.edit.appliedNamedFormat", description, touchedFiles)
+            } else {
+                statusMessage = L10n("lsp.edit.appliedFormat", touchedFiles)
+            }
+            refreshGitMetadata()
+        }
+        return touchedFiles
     }
 
     func refreshActiveDocumentSymbols() {

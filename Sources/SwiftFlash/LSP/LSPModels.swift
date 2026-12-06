@@ -28,6 +28,52 @@ struct LSPTextEdit: Equatable, Sendable {
     let newText: String
 }
 
+enum LSPTextDocumentSyncKind: Int, Equatable, Sendable {
+    case none = 0
+    case full = 1
+    case incremental = 2
+}
+
+struct LSPContentChangeEvent: Equatable, Sendable {
+    let range: LSPRange?
+    let text: String
+}
+
+struct LSPWorkspaceEdit: Equatable, Sendable {
+    let changesByURI: [String: [LSPTextEdit]]
+
+    var isEmpty: Bool {
+        changesByURI.values.allSatisfy(\.isEmpty)
+    }
+}
+
+struct LSPCodeAction: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let title: String
+    let kind: String?
+    let isPreferred: Bool
+    let edit: LSPWorkspaceEdit?
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        kind: String? = nil,
+        isPreferred: Bool = false,
+        edit: LSPWorkspaceEdit? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.isPreferred = isPreferred
+        self.edit = edit
+    }
+}
+
+struct LSPPrepareRenameResult: Equatable, Sendable {
+    let range: LSPRange
+    let placeholder: String?
+}
+
 enum LSPSymbolKind: Int, Codable, Equatable, Hashable, Sendable {
     case file = 1
     case module = 2
