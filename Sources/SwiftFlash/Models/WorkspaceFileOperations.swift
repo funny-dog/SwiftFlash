@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import CodeEditTextView
 import Foundation
 
 // MARK: - External URL Parsing, File CRUD, Save, Termination Guard & Find/Replace
@@ -131,9 +132,9 @@ extension WorkspaceState {
         case "file":
             let rawPath = components.path
             guard !rawPath.isEmpty, rawPath != "/" else { return nil }
-            let (resolvedPath, line) = resolvePathAndLineSuffix(rawPath)
+            let (resolvedPath, line, column) = resolvePathAndLineSuffix(rawPath)
             guard !resolvedPath.isEmpty, resolvedPath != "/" else { return nil }
-            return ExternalOpenTarget(url: URL(fileURLWithPath: resolvedPath).standardized, line: line)
+            return ExternalOpenTarget(url: URL(fileURLWithPath: resolvedPath).standardized, line: line, column: column)
 
         case "open":
             guard let path = components.queryItems?.first(where: { $0.name == "path" })?.value,
@@ -147,28 +148,35 @@ extension WorkspaceState {
             } else {
                 line = nil
             }
-            return ExternalOpenTarget(url: URL(fileURLWithPath: path).standardized, line: line)
+            let column: Int?
+            if let colRaw = components.queryItems?.first(where: { $0.name == "column" })?.value,
+               let parsedCol = Int(colRaw), parsedCol > 0 {
+                column = parsedCol
+            } else {
+                column = nil
+            }
+            return ExternalOpenTarget(url: URL(fileURLWithPath: path).standardized, line: line, column: column)
 
         default:
             return nil
         }
     }
 
-    private nonisolated static func resolvePathAndLineSuffix(_ rawPath: String) -> (path: String, line: Int?) {
+    nonisolated static func resolvePathAndLineSuffix(_ rawPath: String) -> (path: String, line: Int?, column: Int?) {
         let fm = FileManager.default
         if fm.fileExists(atPath: rawPath) {
-            return (rawPath, nil)
+            return (rawPath, nil, nil)
         }
         guard let first = stripTrailingPositiveInt(rawPath) else {
-            return (rawPath, nil)
+            return (rawPath, nil, nil)
         }
         if fm.fileExists(atPath: first.prefix) {
-            return (first.prefix, first.number)
+            return (first.prefix, first.number, nil)
         }
         if let second = stripTrailingPositiveInt(first.prefix) {
-            return (second.prefix, second.number)
+            return (second.prefix, second.number, first.number)
         }
-        return (first.prefix, first.number)
+        return (first.prefix, first.number, nil)
     }
 
     private nonisolated static func stripTrailingPositiveInt(_ value: String) -> (prefix: String, number: Int)? {
@@ -202,9 +210,9 @@ extension WorkspaceState {
                     directories.append(stdURL)
                 }
             } else {
-                let dedupeKey = "\(stdURL.path)#\(target.line.map(String.init) ?? "")"
+                let dedupeKey = "\(stdURL.path)#\(target.line.map(String.init) ?? ""):\(target.column.map(String.init) ?? "")"
                 if seenFileKeys.insert(dedupeKey).inserted {
-                    files.append(ExternalOpenTarget(url: stdURL, line: target.line))
+                    files.append(ExternalOpenTarget(url: stdURL, line: target.line, column: target.column))
                 }
             }
         }
@@ -222,7 +230,7 @@ extension WorkspaceState {
         }
 
         for fileTarget in files {
-            openFile(url: fileTarget.url, atLine: fileTarget.line)
+            openFile(url: fileTarget.url, atLine: fileTarget.line, atColumn: fileTarget.column)
         }
     }
 
@@ -680,6 +688,88 @@ extension WorkspaceState {
                 self.focusedEditorPane = .primary
             }
         }
+    }
+
+    // MARK: - Encoding, Line Ending & Indentation Switching
+
+    func setIndentStyle(_ style: IndentStyle, for tabID: UUID) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        openTabs[idx].indentStyle = style
+        statusMessage = L10n("status.indentChangedFormat", style.displayLabel)
+    }
+
+    func convertLineEnding(to target: LineEnding, for tabID: UUID) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
+              openTabs[idx].virtualKey == nil else { return }
+        let current = openTabs[idx].content
+        let normalizedLF = current
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let converted = target == .lineFeed
+            ? normalizedLF
+            : normalizedLF.replacingOccurrences(of: "\n", with: target.rawValue)
+
+        openTabs[idx].lineEnding = target
+        if converted != current {
+            _ = openTabs[idx].updateBufferContent(converted)
+            for pane in [EditorPane.primary, .secondary] {
+                handlers(for: pane)?.syncBufferExternally?(tabID, converted)
+            }
+            if let url = openTabs[idx].url, isProductionDefaults {
+                LSPManager.shared.notifyDocumentChanged(
+                    url: url,
+                    language: openTabs[idx].language,
+                    content: converted,
+                    workspaceRoot: rootURL
+                )
+            }
+        }
+        statusMessage = L10n("status.lineEndingChangedFormat", target.shortLabel)
+    }
+
+    func reopenTab(id tabID: UUID, withEncoding encoding: String.Encoding) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
+              let url = openTabs[idx].url,
+              let data = try? Data(contentsOf: url) else { return }
+
+        let decoded: String?
+        if encoding == .utf16LittleEndian {
+            let body = (data.count >= 2 && data[data.startIndex] == 0xFF && data[data.index(after: data.startIndex)] == 0xFE)
+                ? data.dropFirst(2) : data
+            decoded = String(data: body, encoding: .utf16LittleEndian)
+        } else if encoding == .utf16BigEndian {
+            let body = (data.count >= 2 && data[data.startIndex] == 0xFE && data[data.index(after: data.startIndex)] == 0xFF)
+                ? data.dropFirst(2) : data
+            decoded = String(data: body, encoding: .utf16BigEndian)
+        } else {
+            decoded = String(data: data, encoding: encoding)
+        }
+
+        guard let text = decoded else {
+            statusMessage = L10n("status.encodingFailedFormat", encoding.flashDisplayName)
+            return
+        }
+        openTabs[idx].encoding = encoding
+        openTabs[idx].lineEnding = LineEnding.detect(in: text)
+        openTabs[idx].replaceBufferAndMarkSaved(text)
+        openTabs[idx].externalReloadRevision += 1
+        if isProductionDefaults {
+            LSPManager.shared.notifyDocumentChanged(
+                url: url,
+                language: openTabs[idx].language,
+                content: text,
+                workspaceRoot: rootURL
+            )
+        }
+        statusMessage = L10n("status.reopenedEncodingFormat", openTabs[idx].title, encoding.flashDisplayName)
+    }
+
+    @discardableResult
+    func saveTabWithEncoding(_ encoding: String.Encoding, for tabID: UUID) -> Bool {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
+              openTabs[idx].virtualKey == nil else { return false }
+        openTabs[idx].encoding = encoding
+        return saveTab(id: tabID)
     }
 
     // MARK: - Save & Application Termination Guard

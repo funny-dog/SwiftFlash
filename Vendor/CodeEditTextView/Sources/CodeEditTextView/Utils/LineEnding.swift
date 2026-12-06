@@ -7,7 +7,7 @@
 
 import AppKit
 
-public enum LineEnding: String, CaseIterable {
+public enum LineEnding: String, CaseIterable, Sendable {
     /// The default unix `\n` character
     case lineFeed = "\n"
     /// MacOS line ending `\r` character

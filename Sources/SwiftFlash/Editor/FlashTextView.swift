@@ -6,6 +6,7 @@ import AppKit
 @MainActor
 final class FlashTextView: TextView {
     var currentLanguage: CodeLanguage = .swift
+    var indentStyle: IndentStyle = .spaces(4)
 
     private let autoPairs: [Character: Character] = [
         "(": ")",
@@ -22,7 +23,7 @@ final class FlashTextView: TextView {
         if selections.count == 1, let range = selections.first, range.length > 0 {
             indentLines(in: range, unindent: false)
         } else {
-            replaceCharacters(in: selections, with: "    ")
+            replaceCharacters(in: selections, with: indentStyle.indentUnit)
         }
     }
 
@@ -141,7 +142,7 @@ final class FlashTextView: TextView {
         )
 
         if isBetweenBrackets {
-            let innerIndent = indent + "    "
+            let innerIndent = indent + indentStyle.indentUnit
             let insertion = "\(sep)\(innerIndent)\(sep)\(indent)"
             replaceCharacters(in: sel, with: insertion, skipUpdateSelection: true)
             let newCursor = sel.location + sepLen + (innerIndent as NSString).length
@@ -150,7 +151,7 @@ final class FlashTextView: TextView {
             return true
         }
 
-        let newIndent = shouldIncreaseIndent ? (indent + "    ") : indent
+        let newIndent = shouldIncreaseIndent ? (indent + indentStyle.indentUnit) : indent
         replaceCharacters(in: sel, with: sep + newIndent)
         return true
     }
@@ -247,6 +248,10 @@ final class FlashTextView: TextView {
         let lines = block.components(separatedBy: lineEnding)
         let hadTrailingNewline = trailingLen > 0
 
+        let indentWidth = indentStyle.tabWidth
+        let indentSpaces = String(repeating: " ", count: indentWidth)
+        let indentUnit = indentStyle.indentUnit
+
         var newLines: [String] = []
         var firstLineDelta = 0
         for (idx, line) in lines.enumerated() {
@@ -256,21 +261,21 @@ final class FlashTextView: TextView {
             }
             if unindent {
                 let removed: Int
-                if line.hasPrefix("    ") {
-                    removed = 4
-                    newLines.append(String(line.dropFirst(4)))
+                if line.hasPrefix(indentSpaces) {
+                    removed = indentWidth
+                    newLines.append(String(line.dropFirst(indentWidth)))
                 } else if line.hasPrefix("\t") {
                     removed = 1
                     newLines.append(String(line.dropFirst(1)))
                 } else {
                     let leadingSpaces = line.prefix(while: { $0 == " " }).count
-                    removed = min(leadingSpaces, 4)
+                    removed = min(leadingSpaces, indentWidth)
                     newLines.append(String(line.dropFirst(removed)))
                 }
                 if idx == 0 { firstLineDelta = -removed }
             } else {
-                newLines.append("    " + line)
-                if idx == 0 { firstLineDelta = 4 }
+                newLines.append(indentUnit + line)
+                if idx == 0 { firstLineDelta = (indentUnit as NSString).length }
             }
         }
 

@@ -638,7 +638,21 @@ final class LocalizationManager: ObservableObject {
         "commandPalette.placeholder": "Type a command to run...",
         "commandPalette.empty": "No matching commands",
         "command.toggleFormatOnSave": "Toggle Format on Save",
-        "settings.formatOnSave": "Format Document on Save"
+        "command.installFlashCLI": "Install 'flash' Command in PATH",
+        "settings.formatOnSave": "Format Document on Save",
+        "statusbar.indent.spacesFormat": "Spaces: %d",
+        "statusbar.indent.tabsFormat": "Tabs: %d",
+        "statusbar.indent.help": "Select Indentation",
+        "statusbar.lineEnding.help": "Select End of Line Sequence",
+        "statusbar.encoding.help": "Select Encoding",
+        "statusbar.encoding.reopen": "Reopen with Encoding",
+        "statusbar.encoding.saveWith": "Save with Encoding",
+        "status.indentChangedFormat": "Indentation set to %@",
+        "status.lineEndingChangedFormat": "Line endings set to %@",
+        "status.encodingFailedFormat": "Failed to decode file as %@",
+        "status.reopenedEncodingFormat": "Reopened %@ as %@",
+        "status.cliInstalledFormat": "Installed 'flash' CLI at %@",
+        "status.cliInstallFailedFormat": "Failed to install 'flash' CLI: %@"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -824,6 +838,20 @@ final class LocalizationManager: ObservableObject {
         "commandPalette.placeholder": "输入要执行的命令...",
         "commandPalette.empty": "没有匹配的命令",
         "command.toggleFormatOnSave": "切换保存时自动格式化",
-        "settings.formatOnSave": "保存时自动格式化文档"
+        "command.installFlashCLI": "安装 'flash' 命令行工具到 PATH",
+        "settings.formatOnSave": "保存时自动格式化文档",
+        "statusbar.indent.spacesFormat": "空格: %d",
+        "statusbar.indent.tabsFormat": "制表符: %d",
+        "statusbar.indent.help": "切换缩进方式",
+        "statusbar.lineEnding.help": "切换换行符格式 (LF / CRLF)",
+        "statusbar.encoding.help": "重新打开或转换文件编码",
+        "statusbar.encoding.reopen": "以指定编码重新打开",
+        "statusbar.encoding.saveWith": "转换编码并保存",
+        "status.indentChangedFormat": "缩进已切换为 %@",
+        "status.lineEndingChangedFormat": "换行符已切换为 %@",
+        "status.encodingFailedFormat": "无法以 %@ 编码解码该文件",
+        "status.reopenedEncodingFormat": "已使用 %2$@ 重新打开 %1$@",
+        "status.cliInstalledFormat": "已将 'flash' 命令安装至 %@",
+        "status.cliInstallFailedFormat": "安装 'flash' 命令失败：%@"
     ]
 }

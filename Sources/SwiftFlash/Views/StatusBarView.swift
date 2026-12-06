@@ -167,13 +167,69 @@ struct StatusBarView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
 
-                Text(L10n("statusbar.spacesFormat"))
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                Menu {
+                    Button(L10n("statusbar.indent.spacesFormat", 2)) {
+                        workspace.setIndentStyle(.spaces(2), for: tab.id)
+                    }
+                    Button(L10n("statusbar.indent.spacesFormat", 4)) {
+                        workspace.setIndentStyle(.spaces(4), for: tab.id)
+                    }
+                    Button(L10n("statusbar.indent.tabsFormat", 4)) {
+                        workspace.setIndentStyle(.tabs(4), for: tab.id)
+                    }
+                } label: {
+                    Text(tab.indentStyle.displayLabel)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n("statusbar.indent.help"))
 
-                Text("UTF-8")
-                    .font(.system(size: 11))
-                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                Menu {
+                    Button("LF (\\n)") {
+                        workspace.convertLineEnding(to: .lineFeed, for: tab.id)
+                    }
+                    Button("CRLF (\\r\\n)") {
+                        workspace.convertLineEnding(to: .carriageReturnLineFeed, for: tab.id)
+                    }
+                } label: {
+                    Text(tab.lineEnding.shortLabel)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n("statusbar.lineEnding.help"))
+
+                Menu {
+                    if tab.url != nil {
+                        Menu(L10n("statusbar.encoding.reopen")) {
+                            ForEach(String.Encoding.supportedFlashEncodings, id: \.name) { item in
+                                Button(item.name) {
+                                    workspace.reopenTab(id: tab.id, withEncoding: item.encoding)
+                                }
+                            }
+                        }
+                    }
+                    Menu(L10n("statusbar.encoding.saveWith")) {
+                        ForEach(String.Encoding.supportedFlashEncodings, id: \.name) { item in
+                            Button(item.name) {
+                                workspace.saveTabWithEncoding(item.encoding, for: tab.id)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(tab.encoding.flashDisplayName)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n("statusbar.encoding.help"))
 
                 Text(tab.language.rawValue)
                     .font(.system(size: 11, weight: .medium))

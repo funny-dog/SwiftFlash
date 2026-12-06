@@ -374,9 +374,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             if exists {
                 urls.append(fileURL)
+                continue
+            }
+            // Support `path/to/file.swift:42` and `path/to/file.swift:42:10` CLI syntax.
+            let resolved = WorkspaceState.resolvePathAndLineSuffix(fileURL.path)
+            if resolved.line != nil, fm.fileExists(atPath: resolved.path) {
+                var components = URLComponents()
+                components.scheme = "swiftflash"
+                components.host = "open"
+                var items = [URLQueryItem(name: "path", value: resolved.path)]
+                if let line = resolved.line {
+                    items.append(URLQueryItem(name: "line", value: String(line)))
+                }
+                if let col = resolved.column {
+                    items.append(URLQueryItem(name: "column", value: String(col)))
+                }
+                components.queryItems = items
+                if let schemeURL = components.url {
+                    urls.append(schemeURL)
+                }
             }
         }
         return urls
+    }
+
+    // MARK: - `flash` CLI Installer
+
+    nonisolated static func flashCLIWrapperScript(appBundlePath: String = "/Applications/SwiftFlash.app") -> String {
+        let escapedBundle = appBundlePath.replacingOccurrences(of: "\"", with: "\\\"")
+        return """
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        APP_BUNDLE="${SWIFTFLASH_APP_BUNDLE:-\(escapedBundle)}"
+        if [ ! -d "$APP_BUNDLE" ]; then
+          APP_BUNDLE="/Applications/SwiftFlash.app"
+        fi
+        if [ ! -d "$APP_BUNDLE" ]; then
+          echo "SwiftFlash.app not found at $APP_BUNDLE" >&2
+          exit 1
+        fi
+
+        if [ "$#" -eq 0 ]; then
+          open -a "$APP_BUNDLE"
+          exit 0
+        fi
+
+        ARGS=()
+        for raw in "$@"; do
+          if [[ "$raw" == swiftflash://* ]] || [[ "$raw" == file://* ]]; then
+            ARGS+=("$raw")
+            continue
+          fi
+          base="$raw"
+          line=""
+          col=""
+          if [ ! -e "$base" ] && [[ "$raw" =~ ^(.+):([0-9]+):([0-9]+)$ ]]; then
+            if [ -e "${BASH_REMATCH[1]}" ]; then
+              base="${BASH_REMATCH[1]}"
+              line="${BASH_REMATCH[2]}"
+              col="${BASH_REMATCH[3]}"
+            fi
+          elif [ ! -e "$base" ] && [[ "$raw" =~ ^(.+):([0-9]+)$ ]]; then
+            if [ -e "${BASH_REMATCH[1]}" ]; then
+              base="${BASH_REMATCH[1]}"
+              line="${BASH_REMATCH[2]}"
+            fi
+          fi
+          abs_path="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$base")"
+          if [ -n "$line" ]; then
+            encoded="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$abs_path")"
+            if [ -n "$col" ]; then
+              ARGS+=("swiftflash://file${encoded}:${line}:${col}")
+            else
+              ARGS+=("swiftflash://file${encoded}:${line}")
+            fi
+          else
+            ARGS+=("$abs_path")
+          fi
+        done
+
+        open -a "$APP_BUNDLE" "${ARGS[@]}"
+        """
+    }
+
+    static func installFlashCLI() -> Result<String, Error> {
+        let targetPath = "/usr/local/bin/flash"
+        let bundlePath = Bundle.main.bundleURL.pathExtension == "app"
+            ? Bundle.main.bundleURL.path
+            : "/Applications/SwiftFlash.app"
+        let script = flashCLIWrapperScript(appBundlePath: bundlePath)
+
+        let fm = FileManager.default
+        let binDir = URL(fileURLWithPath: "/usr/local/bin", isDirectory: true)
+        if fm.isWritableFile(atPath: binDir.path) {
+            do {
+                try script.write(toFile: targetPath, atomically: true, encoding: .utf8)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetPath)
+                return .success(targetPath)
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        // Write to a temporary script and elevate with macOS standard administrator authorization prompt.
+        let tempURL = fm.temporaryDirectory.appendingPathComponent("swiftflash-cli-\(UUID().uuidString).sh")
+        do {
+            try script.write(to: tempURL, atomically: true, encoding: .utf8)
+            defer { try? fm.removeItem(at: tempURL) }
+            let shellCmd = "mkdir -p /usr/local/bin && install -m 755 \(ProjectTaskDetector.shellQuoted(tempURL.path)) /usr/local/bin/flash"
+            let escapedAppleScript = shellCmd
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let res = ProcessRunner.run(
+                executablePath: "/usr/bin/osascript",
+                arguments: ["-e", "do shell script \"\(escapedAppleScript)\" with administrator privileges"],
+                timeoutSeconds: 60
+            )
+            if res.exitCode == 0 {
+                return .success(targetPath)
+            }
+            let errMsg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(NSError(
+                domain: "SwiftFlashCLI",
+                code: Int(res.exitCode),
+                userInfo: [NSLocalizedDescriptionKey: errMsg.isEmpty ? "Installation cancelled" : errMsg]
+            ))
+        } catch {
+            return .failure(error)
+        }
     }
 
     // MARK: - Menu Actions

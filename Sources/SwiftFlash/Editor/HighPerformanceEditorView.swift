@@ -645,6 +645,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         if textView.isEditable == isReadOnly {
             textView.isEditable = !isReadOnly
         }
+        if textView.indentStyle != tab.indentStyle {
+            textView.indentStyle = tab.indentStyle
+        }
 
         let isSameTabExternalReload = (currentTabID == tab.id) && (currentReloadRevision != tab.externalReloadRevision)
         let tabChanged = (currentTabID != tab.id) || isSameTabExternalReload

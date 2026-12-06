@@ -549,7 +549,7 @@ final class SwiftFlashTests: XCTestCase {
         let lineColSchemeURL = try XCTUnwrap(URL(string: "swiftflash://file\(encodedPath):42:8"))
         XCTAssertEqual(
             WorkspaceState.parseExternalURL(lineColSchemeURL),
-            ExternalOpenTarget(url: fileURL.standardized, line: 42)
+            ExternalOpenTarget(url: fileURL.standardized, line: 42, column: 8)
         )
 
         var openComponents = URLComponents()

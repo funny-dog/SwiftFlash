@@ -131,6 +131,22 @@ struct CommandPaletteModalView: View {
                 action: { workspace.createNewUntitledFile() }
             ),
             PaletteCommand(
+                id: "cli.installFlash",
+                title: L10n("command.installFlashCLI"),
+                category: "Shell",
+                shortcut: "",
+                icon: "terminal.fill",
+                keywords: "flash cli command path install shell terminal",
+                action: {
+                    switch AppDelegate.installFlashCLI() {
+                    case .success(let path):
+                        workspace.statusMessage = L10n("status.cliInstalledFormat", path)
+                    case .failure(let error):
+                        workspace.statusMessage = L10n("status.cliInstallFailedFormat", error.localizedDescription)
+                    }
+                }
+            ),
+            PaletteCommand(
                 id: "file.openFolder",
                 title: L10n("menu.file.openFolder"),
                 category: "File",

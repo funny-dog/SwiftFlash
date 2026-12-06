@@ -1,5 +1,151 @@
 import AppKit
+@preconcurrency import CodeEditTextView
 import Foundation
+
+// MARK: - Indentation, Line Ending & Encoding Helpers
+
+enum IndentStyle: Equatable, Hashable, Sendable {
+    case spaces(Int)
+    case tabs(Int)
+
+    var tabWidth: Int {
+        switch self {
+        case .spaces(let n), .tabs(let n):
+            return max(1, n)
+        }
+    }
+
+    var insertSpaces: Bool {
+        if case .spaces = self { return true }
+        return false
+    }
+
+    var indentUnit: String {
+        switch self {
+        case .spaces(let n):
+            return String(repeating: " ", count: max(1, n))
+        case .tabs:
+            return "\t"
+        }
+    }
+
+    @MainActor
+    var displayLabel: String {
+        switch self {
+        case .spaces(let n):
+            return L10n("statusbar.indent.spacesFormat", n)
+        case .tabs(let n):
+            return L10n("statusbar.indent.tabsFormat", n)
+        }
+    }
+
+    /// Scans up to the first 100 indented lines to infer Tabs vs 2-space vs 4-space indentation.
+    static func detect(in text: String) -> IndentStyle {
+        var tabLines = 0
+        var spaceLines = 0
+        var twoSpaceSignal = 0
+        var fourSpaceSignal = 0
+        var scannedIndented = 0
+        var prevSpaces = 0
+
+        text.enumerateLines { line, stop in
+            guard !line.isEmpty else { return }
+            if line.first == "\t" {
+                tabLines += 1
+                scannedIndented += 1
+            } else if line.first == " " {
+                var spaces = 0
+                for ch in line {
+                    if ch == " " { spaces += 1 } else { break }
+                }
+                if spaces > 0 && spaces < line.count {
+                    spaceLines += 1
+                    scannedIndented += 1
+                    let diff = abs(spaces - prevSpaces)
+                    if diff == 2 || (spaces % 4 == 2) {
+                        twoSpaceSignal += 1
+                    } else if diff == 4 || (spaces % 4 == 0) {
+                        fourSpaceSignal += 1
+                    }
+                    prevSpaces = spaces
+                }
+            } else {
+                prevSpaces = 0
+            }
+            if scannedIndented >= 100 {
+                stop = true
+            }
+        }
+
+        if tabLines > spaceLines && tabLines > 0 {
+            return .tabs(4)
+        }
+        if twoSpaceSignal > fourSpaceSignal && twoSpaceSignal > 0 {
+            return .spaces(2)
+        }
+        return .spaces(4)
+    }
+}
+
+extension LineEnding {
+    var shortLabel: String {
+        switch self {
+        case .lineFeed: return "LF"
+        case .carriageReturnLineFeed: return "CRLF"
+        case .carriageReturn: return "CR"
+        }
+    }
+
+    static func detect(in text: String) -> LineEnding {
+        let ns = text as NSString
+        let len = min(ns.length, 65_536)
+        var lfCount = 0
+        var crlfCount = 0
+        var crCount = 0
+        var i = 0
+        while i < len {
+            let ch = ns.character(at: i)
+            if ch == 0x000D {
+                if i + 1 < len && ns.character(at: i + 1) == 0x000A {
+                    crlfCount += 1
+                    i += 2
+                    continue
+                } else {
+                    crCount += 1
+                }
+            } else if ch == 0x000A {
+                lfCount += 1
+            }
+            i += 1
+        }
+        if crlfCount > lfCount && crlfCount >= crCount {
+            return .carriageReturnLineFeed
+        }
+        if crCount > lfCount && crCount > crlfCount {
+            return .carriageReturn
+        }
+        return .lineFeed
+    }
+}
+
+extension String.Encoding {
+    var flashDisplayName: String {
+        switch self {
+        case .utf8: return "UTF-8"
+        case .utf16LittleEndian, .utf16: return "UTF-16 LE"
+        case .utf16BigEndian: return "UTF-16 BE"
+        case .isoLatin1: return "ISO Latin-1"
+        default: return "UTF-8"
+        }
+    }
+
+    static let supportedFlashEncodings: [(name: String, encoding: String.Encoding)] = [
+        ("UTF-8", .utf8),
+        ("UTF-16 LE", .utf16LittleEndian),
+        ("UTF-16 BE", .utf16BigEndian),
+        ("ISO Latin-1", .isoLatin1)
+    ]
+}
 
 // MARK: - Language Definition
 
@@ -180,6 +326,8 @@ struct EditorTab: Identifiable, Equatable {
     var isDirty: Bool
     var language: CodeLanguage
     var encoding: String.Encoding = .utf8
+    var lineEnding: LineEnding = .lineFeed
+    var indentStyle: IndentStyle = .spaces(4)
     var pendingJumpLine: Int?
     var pendingJumpColumn: Int?
     var externalReloadRevision: Int = 0
@@ -201,6 +349,8 @@ struct EditorTab: Identifiable, Equatable {
         savedContent: String,
         language: CodeLanguage,
         encoding: String.Encoding = .utf8,
+        lineEnding: LineEnding? = nil,
+        indentStyle: IndentStyle? = nil,
         pendingJumpLine: Int? = nil,
         pendingJumpColumn: Int? = nil,
         externalReloadRevision: Int = 0,
@@ -215,6 +365,8 @@ struct EditorTab: Identifiable, Equatable {
         self.isDirty = (virtualKey == nil && content != savedContent)
         self.language = language
         self.encoding = encoding
+        self.lineEnding = lineEnding ?? LineEnding.detect(in: content)
+        self.indentStyle = indentStyle ?? IndentStyle.detect(in: content)
         self.pendingJumpLine = pendingJumpLine
         self.pendingJumpColumn = pendingJumpColumn
         self.externalReloadRevision = externalReloadRevision
@@ -385,6 +537,13 @@ struct GitBranchItem: Identifiable, Equatable, Sendable {
 struct ExternalOpenTarget: Equatable, Sendable {
     let url: URL
     let line: Int?
+    let column: Int?
+
+    init(url: URL, line: Int?, column: Int? = nil) {
+        self.url = url
+        self.line = line
+        self.column = column
+    }
 }
 
 // MARK: - NSColor Hex Helper
