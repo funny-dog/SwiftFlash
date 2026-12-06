@@ -212,7 +212,11 @@ extension TextLayoutManager {
     ///   - line: The line to calculate rects for.
     /// - Returns: Multiple bounding rects. Will return one rect for each line fragment that overlaps the given range.
     public func rectsFor(range: NSRange) -> [CGRect] {
-        return linesInRange(range).flatMap { self.rectsFor(range: range, in: $0) }
+        let storageLength = min(textStorage?.length ?? 0, lineStorage.length)
+        guard storageLength > 0 else { return [] }
+        let fullRange = NSRange(location: 0, length: storageLength)
+        guard let clamped = range.intersection(fullRange), clamped.length > 0 else { return [] }
+        return linesInRange(clamped).flatMap { self.rectsFor(range: clamped, in: $0) }
     }
 
     /// Calculates all text bounding rects that intersect with a given range, with a given line position.
@@ -221,17 +225,19 @@ extension TextLayoutManager {
     ///   - line: The line to calculate rects for.
     /// - Returns: Multiple bounding rects. Will return one rect for each line fragment that overlaps the given range.
     private func rectsFor(range: NSRange, in line: borrowing TextLineStorage<TextLine>.TextLinePosition) -> [CGRect] {
-        guard let textStorage = (textStorage?.string as? NSString) else { return [] }
+        guard let textStorage = (textStorage?.string as? NSString), textStorage.length > 0 else { return [] }
+        let storageRange = NSRange(location: 0, length: textStorage.length)
+        guard let clamped = range.intersection(storageRange), clamped.length > 0 else { return [] }
 
         // Don't make rects in between characters
-        let realRangeStart = textStorage.rangeOfComposedCharacterSequence(at: range.lowerBound)
-        let realRangeEnd = textStorage.rangeOfComposedCharacterSequence(at: range.upperBound - 1)
+        let realRangeStart = textStorage.rangeOfComposedCharacterSequence(at: clamped.lowerBound)
+        let realRangeEnd = textStorage.rangeOfComposedCharacterSequence(at: clamped.upperBound - 1)
 
         // Fragments are relative to the line
-        let relativeRange = NSRange(
-            start: realRangeStart.lowerBound - line.range.location,
-            end: realRangeEnd.upperBound - line.range.location
-        )
+        let relStart = max(0, realRangeStart.lowerBound - line.range.location)
+        let relEnd = min(line.range.length, max(relStart, realRangeEnd.upperBound - line.range.location))
+        let relativeRange = NSRange(start: relStart, end: relEnd)
+        guard relativeRange.length > 0 else { return [] }
 
         var rects: [CGRect] = []
         for fragmentPosition in line.data.lineFragments.linesInRange(relativeRange) {
@@ -258,9 +264,11 @@ extension TextLayoutManager {
     /// - Returns: An `NSBezierPath` representing the visual shape for the text range, or `nil` if the range is invalid.
     public func roundedPathForRange(_ range: NSRange, cornerRadius: CGFloat = 4) -> NSBezierPath? {
         // Ensure the range is within the bounds of the text storage
+        let maxLength = min(lineStorage.length, textStorage?.length ?? lineStorage.length)
+        let clampedStart = max(0, min(range.lowerBound, maxLength))
         let validRange = NSRange(
-            location: range.lowerBound,
-            length: min(range.length, lineStorage.length - range.lowerBound)
+            location: clampedStart,
+            length: max(0, min(range.length, maxLength - clampedStart))
         )
 
         guard validRange.length > 0 else { return rectForEndOffset().map { NSBezierPath(rect: $0) } }
@@ -268,7 +276,7 @@ extension TextLayoutManager {
         var rightSidePoints: [CGPoint] = [] // Points for Bottom-right → Top-right
         var leftSidePoints: [CGPoint] = []  // Points for Bottom-left → Top-left
 
-        for fragmentRect in rectsFor(range: range) {
+        for fragmentRect in rectsFor(range: validRange) {
             rightSidePoints.append(
                 contentsOf: [
                     CGPoint(x: fragmentRect.maxX, y: fragmentRect.minY), // Bottom-right

@@ -17,7 +17,9 @@ enum EditorFindEngine {
         let fullRange = NSRange(location: 0, length: nsText.length)
 
         if isRegex {
-            let options: NSRegularExpression.Options = isCaseSensitive ? [] : [.caseInsensitive]
+            let options: NSRegularExpression.Options = isCaseSensitive
+                ? [.anchorsMatchLines]
+                : [.caseInsensitive, .anchorsMatchLines]
             guard let regex = try? NSRegularExpression(pattern: query, options: options) else {
                 return []
             }
@@ -61,9 +63,11 @@ enum EditorFindEngine {
         guard matchRange.location >= 0, matchRange.location + matchRange.length <= nsText.length else {
             return replacement
         }
-        let options: NSRegularExpression.Options = isCaseSensitive ? [] : [.caseInsensitive]
+        let options: NSRegularExpression.Options = isCaseSensitive
+            ? [.anchorsMatchLines]
+            : [.caseInsensitive, .anchorsMatchLines]
         guard let regex = try? NSRegularExpression(pattern: query, options: options),
-              let match = regex.firstMatch(in: text, options: [], range: matchRange),
+              let match = regex.firstMatch(in: text, options: [.withTransparentBounds], range: matchRange),
               match.range == matchRange else {
             return replacement
         }
@@ -82,7 +86,9 @@ enum EditorFindEngine {
         let fullRange = NSRange(location: 0, length: nsText.length)
 
         if isRegex {
-            let options: NSRegularExpression.Options = isCaseSensitive ? [] : [.caseInsensitive]
+            let options: NSRegularExpression.Options = isCaseSensitive
+                ? [.anchorsMatchLines]
+                : [.caseInsensitive, .anchorsMatchLines]
             guard let regex = try? NSRegularExpression(pattern: query, options: options) else {
                 return (text, 0)
             }
@@ -149,6 +155,7 @@ final class EditorFindState: ObservableObject {
 
     @Published var matches: [NSRange] = []
     @Published var currentMatchIndex: Int = -1
+    private var hasNavigatedCurrentMatches: Bool = false
 
     func recomputeMatches(in text: String, cursorLocation: Int? = nil) {
         let computed = EditorFindEngine.findMatches(
@@ -158,6 +165,7 @@ final class EditorFindState: ObservableObject {
             isRegex: isRegex
         )
         matches = computed
+        hasNavigatedCurrentMatches = false
         if computed.isEmpty {
             currentMatchIndex = -1
         } else if let cursorLocation {
@@ -173,6 +181,18 @@ final class EditorFindState: ObservableObject {
 
     func stepMatch(forward: Bool, cursorLocation: Int) -> NSRange? {
         guard !matches.isEmpty else { return nil }
+        if !hasNavigatedCurrentMatches {
+            hasNavigatedCurrentMatches = true
+            if forward, currentMatchIndex >= 0 && currentMatchIndex < matches.count {
+                return matches[currentMatchIndex]
+            }
+            currentMatchIndex = EditorFindEngine.nextMatchIndex(
+                in: matches,
+                fromCursor: cursorLocation,
+                forward: forward
+            ) ?? 0
+            return matches[currentMatchIndex]
+        }
         if currentMatchIndex >= 0 && currentMatchIndex < matches.count {
             if forward {
                 currentMatchIndex = (currentMatchIndex + 1) % matches.count

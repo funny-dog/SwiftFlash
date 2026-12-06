@@ -28,6 +28,11 @@ extension TextView {
     }
 
     func setUpScrollListeners(scrollView: NSScrollView) {
+        for observer in scrollObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        scrollObservers.removeAll()
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(scrollViewWillStartScroll),
@@ -42,7 +47,7 @@ extension TextView {
             object: scrollView
         )
 
-        NotificationCenter.default.addObserver(
+        let boundsObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: scrollView.contentView,
             queue: .main
@@ -50,13 +55,15 @@ extension TextView {
             self?.updatedViewport(self?.visibleRect ?? .zero)
         }
 
-        NotificationCenter.default.addObserver(
+        let frameObserver = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: scrollView.contentView,
             queue: .main
         ) { [weak self] _ in
             self?.updatedViewport(self?.visibleRect ?? .zero)
         }
+
+        scrollObservers = [boundsObserver, frameObserver]
     }
 
     @objc func scrollViewWillStartScroll() {

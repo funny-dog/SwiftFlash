@@ -9,15 +9,19 @@ import AppKit
 
 extension TextView {
     /// Sets the text view's text to a new value.
-    /// - Parameter text: The new contents of the text view.
-    public func setText(_ text: String) {
+    /// - Parameters:
+    ///   - text: The new contents of the text view.
+    ///   - clearUndoStack: Whether to clear the currently attached undo manager stack. Defaults to `true`.
+    public func setText(_ text: String, clearUndoStack: Bool = true) {
         let newStorage = NSTextStorage(string: text)
-        self.setTextStorage(newStorage)
+        self.setTextStorage(newStorage, clearUndoStack: clearUndoStack)
     }
 
     /// Set a new text storage object for the view.
-    /// - Parameter textStorage: The new text storage to use.
-    public func setTextStorage(_ textStorage: NSTextStorage) {
+    /// - Parameters:
+    ///   - textStorage: The new text storage to use.
+    ///   - clearUndoStack: Whether to clear the currently attached undo manager stack. Defaults to `true`.
+    public func setTextStorage(_ textStorage: NSTextStorage, clearUndoStack: Bool = true) {
         self.textStorage = textStorage
 
         if let storageDelegate = textStorage.delegate as? MultiStorageDelegate {
@@ -42,7 +46,9 @@ extension TextView {
             )
         )
 
-        _undoManager?.clearStack()
+        if clearUndoStack {
+            _undoManager?.clearStack()
+        }
 
         textStorage.delegate = storageDelegate
         needsDisplay = true

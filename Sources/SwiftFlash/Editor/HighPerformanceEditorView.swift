@@ -136,6 +136,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
     private var gutterWidthConstraint: NSLayoutConstraint?
     private let resourceBag = EditorResourceBag()
     private var themeCancellables: Set<AnyCancellable> = []
+    private var tabUndoManagers: [UUID: CEUndoManager] = [:]
 
     let completionState = CompletionState()
     private var completionHostingView: NSHostingView<CompletionPopupView>?
@@ -371,7 +372,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
 
             if event.type == .leftMouseDown {
                 let ptInContainer = self.convert(event.locationInWindow, from: nil)
-                if self.bounds.contains(ptInContainer) {
+                let isInsideContainer = self.bounds.contains(ptInContainer)
+                if isInsideContainer {
                     if self.workspace?.focusedEditorPane != self.pane {
                         self.workspace?.focusPane(self.pane)
                     }
@@ -386,13 +388,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                         self.dismissHover()
                     }
                 }
-                let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                if flags.contains(.command), event.clickCount == 1 {
-                    let pt = self.textView.convert(event.locationInWindow, from: nil)
-                    if self.textView.bounds.contains(pt),
-                       let offset = self.textView.layoutManager.textOffsetAtPoint(pt) {
-                        DispatchQueue.main.async { [weak self] in
-                            self?.goToDefinition(atOffset: offset)
+                if isInsideContainer {
+                    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    let ptInClip = self.scrollView.contentView.convert(event.locationInWindow, from: nil)
+                    if flags.contains(.command),
+                       event.clickCount == 1,
+                       self.scrollView.contentView.bounds.contains(ptInClip) {
+                        let pt = self.textView.convert(event.locationInWindow, from: nil)
+                        if self.textView.bounds.contains(pt),
+                           let offset = self.textView.layoutManager.textOffsetAtPoint(pt) {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.goToDefinition(atOffset: offset)
+                            }
                         }
                     }
                 }
@@ -582,20 +589,52 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
     }
 
     func syncExternalBufferChange(tabID: UUID, newContent: String) {
-        guard currentTabID == tabID, textView.string != newContent else { return }
+        guard currentTabID == tabID else { return }
+        let oldContent = textView.string
+        guard oldContent != newContent else { return }
         let savedSel = textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
         isProgrammaticUpdate = true
-        textView.setText(newContent)
+        // Apply minimal incremental UTF-16 diff instead of setText so undo stack & layout stay intact.
+        let oldNS = oldContent as NSString
+        let newNS = newContent as NSString
+        let oldLen = oldNS.length
+        let newLen = newNS.length
+        let minLen = min(oldLen, newLen)
+        var prefix = 0
+        while prefix < minLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (minLen - prefix) &&
+            oldNS.character(at: oldLen - 1 - suffix) == newNS.character(at: newLen - 1 - suffix) {
+            suffix += 1
+        }
+        let replaceRange = NSRange(location: prefix, length: max(0, oldLen - prefix - suffix))
+        let insertRange = NSRange(location: prefix, length: max(0, newLen - prefix - suffix))
+        let replacementSlice = newNS.substring(with: insertRange)
+
+        textView._undoManager?.disable()
+        textView.replaceCharacters(in: replaceRange, with: replacementSlice, skipUpdateSelection: true)
+        textView._undoManager?.enable()
+
+        clampAllEmphasesToStorageLength()
         let safeLoc = min(savedSel.location, textView.textStorage.length)
         let safeLen = min(savedSel.length, max(0, textView.textStorage.length - safeLoc))
         textView.selectionManager.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
         isProgrammaticUpdate = false
+        if workspace?.findState.isFindBarVisible == true,
+           (workspace?.isSplitEditorActive != true || workspace?.focusedEditorPane == pane) {
+            workspace?.recomputeFindMatches()
+        }
         gutterView.needsDisplay = true
         scheduleViewportHighlight(debounceMs: 12)
     }
 
     func syncWithTab(_ tab: EditorTab?) {
         guard let tab else {
+            if let oldID = currentTabID, let existingUndo = textView._undoManager {
+                tabUndoManagers[oldID] = existingUndo
+            }
             currentTabID = nil
             currentTabURL = nil
             currentReloadRevision = 0
@@ -607,10 +646,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
             textView.isEditable = !isReadOnly
         }
 
-        let tabChanged = (currentTabID != tab.id) || (currentReloadRevision != tab.externalReloadRevision)
+        let isSameTabExternalReload = (currentTabID == tab.id) && (currentReloadRevision != tab.externalReloadRevision)
+        let tabChanged = (currentTabID != tab.id) || isSameTabExternalReload
         let languageChanged = (currentLanguage != tab.language)
 
         if tabChanged {
+            if let oldID = currentTabID, oldID != tab.id, let existingUndo = textView._undoManager {
+                tabUndoManagers[oldID] = existingUndo
+            }
             currentTabID = tab.id
             currentTabURL = tab.url
             currentReloadRevision = tab.externalReloadRevision
@@ -621,7 +664,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                 .font: editorFont,
                 .foregroundColor: ZedTheme.plainText
             ]
-            textView.setText(tab.content)
+            textView.emphasisManager?.removeAllEmphases()
+            textView.setText(tab.content, clearUndoStack: false)
+            if isSameTabExternalReload {
+                tabUndoManagers[tab.id]?.clearStack()
+            }
+            let manager = tabUndoManagers[tab.id] ?? CEUndoManager()
+            tabUndoManagers[tab.id] = manager
+            textView.setUndoManager(manager)
+            if let openIDs = workspace?.openTabs.map(\.id) {
+                let validIDs = Set(openIDs)
+                tabUndoManagers = tabUndoManagers.filter { validIDs.contains($0.key) }
+            }
             textView.updateFrameIfNeeded()
 
             if let jumpLine = tab.pendingJumpLine {
@@ -640,6 +694,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
             isProgrammaticUpdate = false
             dismissCompletion()
             dismissHover()
+            if workspace?.findState.isFindBarVisible == true,
+               (workspace?.isSplitEditorActive != true || workspace?.focusedEditorPane == pane) {
+                let cursor = textView.selectionManager.textSelections.first?.range.location ?? 0
+                workspace?.findState.recomputeMatches(in: tab.content, cursorLocation: cursor)
+            }
             refreshDiagnosticsOverlay()
             applyOverlayAttributes()
             updateGutterWidthIfNeeded()
@@ -709,6 +768,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
     nonisolated func textView(_ textView: TextView, didReplaceContentsIn range: NSRange, with string: String) {
         MainActor.assumeIsolated {
             guard !isProgrammaticUpdate else { return }
+            clampAllEmphasesToStorageLength()
             if let tabID = currentTabID {
                 workspace?.updateTabContent(tabID: tabID, newContent: textView.string, sourcePane: pane)
             } else {
@@ -716,7 +776,51 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
             }
             gutterView.needsDisplay = true
             scheduleViewportHighlight(debounceMs: 18)
-            pendingCompletionInsertedString = string
+            let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
+            let isLikelyPasteOrBulk = (string as NSString).length > 1
+            if !isUndoOrRedo && !isLikelyPasteOrBulk {
+                pendingCompletionInsertedString = string
+            } else {
+                pendingCompletionInsertedString = nil
+                dismissCompletion()
+            }
+        }
+    }
+
+    func clampAllEmphasesToStorageLength() {
+        guard let emphasisManager = textView.emphasisManager,
+              let storage = textView.textStorage else { return }
+        let fullRange = NSRange(location: 0, length: storage.length)
+        for groupID in ["lsp-diagnostics", "find-matches"] {
+            let existing = emphasisManager.getEmphases(for: groupID)
+            guard !existing.isEmpty else { continue }
+            var changed = false
+            var clamped: [Emphasis] = []
+            clamped.reserveCapacity(existing.count)
+            for item in existing {
+                guard let intersection = item.range.intersection(fullRange), intersection.length > 0 else {
+                    changed = true
+                    continue
+                }
+                if intersection != item.range {
+                    changed = true
+                    clamped.append(
+                        Emphasis(
+                            range: intersection,
+                            style: item.style,
+                            flash: false,
+                            inactive: item.inactive,
+                            selectInDocument: false
+                        )
+                    )
+                } else {
+                    clamped.append(item)
+                }
+            }
+            if changed {
+                emphasisManager.replaceEmphases(clamped, for: groupID)
+                emphasisManager.updateLayerBackgrounds()
+            }
         }
     }
 
@@ -854,12 +958,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         textView.layoutManager.layoutLines()
         let matches = findState.matches
         let activeIdx = findState.currentMatchIndex
-        let visibleRange = textView.visibleTextRange ?? NSRange(location: 0, length: textView.textStorage.length)
+        let storageLength = textView.textStorage.length
+        let fullStorageRange = NSRange(location: 0, length: storageLength)
+        let visibleRange = textView.visibleTextRange ?? fullStorageRange
 
         var emphases: [Emphasis] = []
         emphases.reserveCapacity(min(matches.count, 250))
 
-        for (idx, range) in matches.enumerated() {
+        for (idx, rawRange) in matches.enumerated() {
+            guard let range = rawRange.intersection(fullStorageRange), range.length > 0 else { continue }
             let isActive = (idx == activeIdx)
             if isActive || NSIntersectionRange(range, visibleRange).length > 0 || matches.count <= 200 {
                 emphases.append(
@@ -1034,7 +1141,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         }
 
         guard let workspace,
-              let fileURL = workspace.activeTab?.url,
+              let fileURL = displayedTab?.url,
               let pos = lspPosition(for: cursor) else {
             return
         }

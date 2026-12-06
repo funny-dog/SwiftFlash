@@ -47,16 +47,13 @@ final class EditorGutterView: NSView {
         ZedTheme.border.setFill()
         NSRect(x: bounds.width - 1, y: dirtyRect.minY, width: 1, height: dirtyRect.height).fill()
 
-        guard let textView, let scrollView, let layoutManager = textView.layoutManager else { return }
+        guard let textView, let layoutManager = textView.layoutManager else { return }
         let context = NSGraphicsContext.current?.cgContext
         context?.saveGState()
 
-        let scrollY = scrollView.documentVisibleRect.origin.y
-        let topInset = scrollView.contentInsets.top
-
         // Iterate only visible lines from CodeEditTextView's B-Tree LineStorage (O(log N + visible))
         for linePos in layoutManager.visibleLines() {
-            let yInGutter = linePos.yPos - scrollY + topInset
+            let yInGutter = textView.convert(NSPoint(x: 0, y: linePos.yPos), to: self).y
             if yInGutter + linePos.height < 0 || yInGutter > bounds.height {
                 continue
             }

@@ -285,6 +285,7 @@ open class TextView: NSView, NSTextContent {
     }
 
     var storageDelegate: MultiStorageDelegate!
+    var scrollObservers: [NSObjectProtocol] = []
 
     // MARK: - Init
 
@@ -378,6 +379,10 @@ open class TextView: NSView, NSTextContent {
     }
 
     deinit {
+        for observer in scrollObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        scrollObservers.removeAll()
         layoutManager = nil
         selectionManager = nil
         textStorage = nil
