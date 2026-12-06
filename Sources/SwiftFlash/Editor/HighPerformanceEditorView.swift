@@ -1221,10 +1221,36 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         completionHostingView?.isHidden = true
     }
 
+    private func exactNSRange(for lspRange: LSPRange) -> NSRange? {
+        guard let storage = textView.textStorage else { return nil }
+        guard let startLine = textView.layoutManager.textLineForIndex(lspRange.start.line) else { return nil }
+        let startOffset = min(startLine.range.max, startLine.range.location + max(0, lspRange.start.character))
+
+        let endOffset: Int
+        if let endLine = textView.layoutManager.textLineForIndex(lspRange.end.line) {
+            endOffset = min(endLine.range.max, endLine.range.location + max(0, lspRange.end.character))
+        } else {
+            endOffset = storage.length
+        }
+
+        let safeStart = max(0, min(startOffset, storage.length))
+        let safeEnd = max(safeStart, min(endOffset, storage.length))
+        return NSRange(location: safeStart, length: safeEnd - safeStart)
+    }
+
     private func acceptCompletion(_ item: LSPCompletionItem) {
-        let range = completionState.prefixRange
+        let fallbackRange = completionState.prefixRange
         dismissCompletion()
-        guard textView.isEditable, let storage = textView.textStorage, range.max <= storage.length else { return }
+        guard textView.isEditable, let storage = textView.textStorage else { return }
+        let range: NSRange
+        if let editRange = item.textEditRange,
+           let resolved = exactNSRange(for: editRange),
+           resolved.max <= storage.length {
+            range = resolved
+        } else {
+            range = fallbackRange
+        }
+        guard range.location >= 0, range.max <= storage.length else { return }
         isProgrammaticUpdate = true
         textView.replaceCharacters(in: range, with: item.insertText)
         let newLoc = min(storage.length, range.location + (item.insertText as NSString).length)

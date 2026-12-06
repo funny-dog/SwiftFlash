@@ -80,6 +80,7 @@ struct LSPMessageFramer: Sendable {
 enum LSPPayloadParser {
     private static let placeholderWithDefaultRegex = try! NSRegularExpression(pattern: #"\$\{\d+:([^}]*)\}"#)
     private static let choicePlaceholderRegex = try! NSRegularExpression(pattern: #"\$\{\d+\|([^|,}]*)[^}]*\|\}"#)
+    private static let bracedBarePlaceholderRegex = try! NSRegularExpression(pattern: #"\$\{\d+\}"#)
     private static let barePlaceholderRegex = try! NSRegularExpression(pattern: #"\$\d+"#)
 
     static func parseDiagnostics(from params: [String: Any]) -> (uri: String, diagnostics: [LSPDiagnostic])? {
@@ -141,9 +142,15 @@ enum LSPPayloadParser {
             }
 
             let rawInsert: String
+            var textEditRange: LSPRange?
             if let textEdit = dict["textEdit"] as? [String: Any],
                let newText = textEdit["newText"] as? String {
                 rawInsert = newText
+                if let rangeDict = textEdit["range"] as? [String: Any] {
+                    textEditRange = parseRange(rangeDict)
+                } else if let replaceDict = textEdit["replace"] as? [String: Any] {
+                    textEditRange = parseRange(replaceDict)
+                }
             } else if let insertText = dict["insertText"] as? String, !insertText.isEmpty {
                 rawInsert = insertText
             } else {
@@ -161,7 +168,8 @@ enum LSPPayloadParser {
                 insertText: sanitizedInsert,
                 filterText: filterText,
                 sortText: sortText,
-                isLocalFallback: false
+                isLocalFallback: false,
+                textEditRange: textEditRange
             )
         }
     }
@@ -381,6 +389,8 @@ enum LSPPayloadParser {
         range = NSRange(location: 0, length: (output as NSString).length)
         output = placeholderWithDefaultRegex.stringByReplacingMatches(in: output, range: range, withTemplate: "$1")
         range = NSRange(location: 0, length: (output as NSString).length)
+        output = bracedBarePlaceholderRegex.stringByReplacingMatches(in: output, range: range, withTemplate: "")
+        range = NSRange(location: 0, length: (output as NSString).length)
         output = barePlaceholderRegex.stringByReplacingMatches(in: output, range: range, withTemplate: "")
         return output
     }
@@ -410,11 +420,13 @@ final class LSPServerConnection: @unchecked Sendable {
     private let stdoutHandle: FileHandle
     private let stderrHandle: FileHandle
 
-    private let ioQueue = DispatchQueue(label: "dev.swiftflash.lsp.io")
+    private let readQueue = DispatchQueue(label: "dev.swiftflash.lsp.read")
+    private let writeQueue = DispatchQueue(label: "dev.swiftflash.lsp.write")
     private let stateLock = NSLock()
     private var framer = LSPMessageFramer()
     private var nextRequestID: Int = 1
     private var pendingRequests: [Int: CheckedContinuation<Data, Error>] = [:]
+    private var cancelledRequestIDs: Set<Int> = []
     private var isClosedFlag = false
     private var isInitializedFlag = false
 
@@ -498,7 +510,7 @@ final class LSPServerConnection: @unchecked Sendable {
                 return
             }
             guard let client = self else { return }
-            client.ioQueue.async { [weak client] in
+            client.readQueue.async { [weak client] in
                 guard let client, !client.isClosed else { return }
                 let payloads = client.framer.append(data)
                 for payload in payloads {
@@ -529,6 +541,7 @@ final class LSPServerConnection: @unchecked Sendable {
         isClosedFlag = true
         let pending = pendingRequests
         pendingRequests.removeAll()
+        cancelledRequestIDs.removeAll()
         let onTerm = terminatedCallback
         stateLock.unlock()
 
@@ -553,7 +566,7 @@ final class LSPServerConnection: @unchecked Sendable {
                     reply = ["jsonrpc": "2.0", "id": rawID, "result": NSNull()]
                 }
                 if let replyData = try? JSONSerialization.data(withJSONObject: reply) {
-                    writeFrameOnIOQueue(LSPMessageFramer.encode(replyData))
+                    enqueueWrite(LSPMessageFramer.encode(replyData))
                 }
                 return
             }
@@ -561,6 +574,7 @@ final class LSPServerConnection: @unchecked Sendable {
             if let id = rawID as? Int {
                 stateLock.lock()
                 let cont = pendingRequests.removeValue(forKey: id)
+                cancelledRequestIDs.remove(id)
                 stateLock.unlock()
 
                 if let cont {
@@ -582,7 +596,13 @@ final class LSPServerConnection: @unchecked Sendable {
         }
     }
 
-    private func writeFrameOnIOQueue(_ frame: Data) {
+    private func enqueueWrite(_ frame: Data) {
+        writeQueue.async { [weak self] in
+            self?.writeFrameOnWriteQueue(frame)
+        }
+    }
+
+    private func writeFrameOnWriteQueue(_ frame: Data) {
         guard !isClosed else { return }
         do {
             try stdinHandle.write(contentsOf: frame)
@@ -603,9 +623,23 @@ final class LSPServerConnection: @unchecked Sendable {
             "params": params
         ]
         guard let frame = encodeMessage(message) else { return }
-        ioQueue.async { [weak self] in
-            self?.writeFrameOnIOQueue(frame)
+        enqueueWrite(frame)
+    }
+
+    private func failPendingRequest(id: Int, error: Error, sendCancelNotification: Bool, markPreCancelledIfMissing: Bool = false) {
+        stateLock.lock()
+        let pending = pendingRequests.removeValue(forKey: id)
+        if pending == nil && markPreCancelledIfMissing && !isClosedFlag {
+            cancelledRequestIDs.insert(id)
         }
+        let shouldSendCancel = (pending != nil) && sendCancelNotification && !isClosedFlag && process.isRunning
+        stateLock.unlock()
+
+        guard let pending else { return }
+        if shouldSendCancel {
+            sendNotification(method: "$/cancelRequest", params: ["id": id])
+        }
+        pending.resume(throwing: error)
     }
 
     private func sendRequestPayload(
@@ -633,27 +667,46 @@ final class LSPServerConnection: @unchecked Sendable {
             throw LSPClientError.serverError("Failed to serialize LSP request")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            stateLock.lock()
-            guard !isClosedFlag, process.isRunning else {
+        let timeoutNanos = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
+        var timeoutTask: Task<Void, Never>?
+        defer { timeoutTask?.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                stateLock.lock()
+                if isClosedFlag || !process.isRunning {
+                    cancelledRequestIDs.remove(requestID)
+                    stateLock.unlock()
+                    continuation.resume(throwing: LSPClientError.processNotRunning)
+                    return
+                }
+                if cancelledRequestIDs.remove(requestID) != nil || Task.isCancelled {
+                    stateLock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pendingRequests[requestID] = continuation
                 stateLock.unlock()
-                continuation.resume(throwing: LSPClientError.processNotRunning)
-                return
-            }
-            pendingRequests[requestID] = continuation
-            stateLock.unlock()
 
-            ioQueue.async { [weak self] in
-                self?.writeFrameOnIOQueue(frame)
-            }
+                enqueueWrite(frame)
 
-            ioQueue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let timedOut = self.pendingRequests.removeValue(forKey: requestID)
-                self.stateLock.unlock()
-                timedOut?.resume(throwing: LSPClientError.timeout)
+                timeoutTask = Task.detached(priority: .utility) { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanos)
+                    guard !Task.isCancelled else { return }
+                    self?.failPendingRequest(
+                        id: requestID,
+                        error: LSPClientError.timeout,
+                        sendCancelNotification: true
+                    )
+                }
             }
+        } onCancel: { [weak self] in
+            self?.failPendingRequest(
+                id: requestID,
+                error: CancellationError(),
+                sendCancelNotification: true,
+                markPreCancelledIfMissing: true
+            )
         }
     }
 
@@ -680,7 +733,7 @@ final class LSPServerConnection: @unchecked Sendable {
                     ],
                     "completion": [
                         "completionItem": [
-                            "snippetSupport": true,
+                            "snippetSupport": false,
                             "documentationFormat": ["plaintext", "markdown"]
                         ]
                     ],
@@ -844,6 +897,7 @@ final class LSPServerConnection: @unchecked Sendable {
         isInitializedFlag = false
         let pending = pendingRequests
         pendingRequests.removeAll()
+        cancelledRequestIDs.removeAll()
         diagnosticsCallback = nil
         terminatedCallback = nil
         stateLock.unlock()

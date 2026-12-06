@@ -236,6 +236,29 @@ struct LSPCompletionItem: Identifiable, Equatable, Sendable {
     let filterText: String
     let sortText: String
     let isLocalFallback: Bool
+    let textEditRange: LSPRange?
+
+    init(
+        label: String,
+        kind: LSPCompletionKind,
+        detail: String?,
+        documentation: String?,
+        insertText: String,
+        filterText: String,
+        sortText: String,
+        isLocalFallback: Bool,
+        textEditRange: LSPRange? = nil
+    ) {
+        self.label = label
+        self.kind = kind
+        self.detail = detail
+        self.documentation = documentation
+        self.insertText = insertText
+        self.filterText = filterText
+        self.sortText = sortText
+        self.isLocalFallback = isLocalFallback
+        self.textEditRange = textEditRange
+    }
 }
 
 // MARK: - Server Catalog & Status

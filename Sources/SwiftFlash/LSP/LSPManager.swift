@@ -38,6 +38,11 @@ final class LSPManager: ObservableObject {
     private var lastSentDocumentContentsBySession: [String: [String: String]] = [:]
     private var latestDocumentContents: [String: String] = [:]
     private var pendingChangeTasks: [String: Task<Void, Never>] = [:]
+    private var openDocumentOwners: [String: Set<UUID>] = [:]
+    private var openDocumentManualRefCounts: [String: Int] = [:]
+    private var activeWorkspaceOwners: [String: Set<UUID>] = [:]
+    private var publishedDiagnosticURLsBySession: [String: Set<URL>] = [:]
+    private var sessionWorkspaceRoots: [String: URL] = [:]
 
     private var hasScannedInitialStatuses = false
     private var refreshTask: Task<Void, Never>?
@@ -107,6 +112,46 @@ final class LSPManager: ObservableObject {
 
     func status(for serverID: String) -> LSPServerStatus {
         statuses[serverID] ?? .notInstalled
+    }
+
+    func hasActiveServer(id: String, workspaceRoot: URL) -> Bool {
+        let key = sessionKey(serverID: id, workspaceRoot: workspaceRoot)
+        return sessions[key]?.isInitialized == true
+    }
+
+    func openDocumentReferenceCount(for url: URL) -> Int {
+        let dKey = documentKey(url: url)
+        return (openDocumentOwners[dKey]?.count ?? 0) + (openDocumentManualRefCounts[dKey] ?? 0)
+    }
+
+    func retainOpenDocument(url: URL, ownerID: UUID? = nil) {
+        let dKey = documentKey(url: url)
+        if let ownerID {
+            openDocumentOwners[dKey, default: []].insert(ownerID)
+        } else {
+            openDocumentManualRefCounts[dKey, default: 0] += 1
+        }
+    }
+
+    func registerWorkspaceOwner(_ workspaceRoot: URL, ownerID: UUID) {
+        let wKey = workspaceRoot.standardized.path
+        activeWorkspaceOwners[wKey, default: []].insert(ownerID)
+    }
+
+    func unregisterWorkspaceOwner(_ workspaceRoot: URL, ownerID: UUID) {
+        let wKey = workspaceRoot.standardized.path
+        guard var owners = activeWorkspaceOwners[wKey] else { return }
+        owners.remove(ownerID)
+        if owners.isEmpty {
+            activeWorkspaceOwners.removeValue(forKey: wKey)
+            shutdownWorkspaceSessions(for: workspaceRoot)
+        } else {
+            activeWorkspaceOwners[wKey] = owners
+        }
+    }
+
+    func latestCachedContent(for url: URL) -> String? {
+        latestDocumentContents[documentKey(url: url)]
     }
 
     func serverDefinition(for language: CodeLanguage, url: URL? = nil) -> LSPServerDefinition? {
@@ -309,9 +354,13 @@ final class LSPManager: ObservableObject {
         url: URL,
         language: CodeLanguage,
         content: String,
-        workspaceRoot: URL
+        workspaceRoot: URL,
+        ownerID: UUID? = nil
     ) async {
         let dKey = documentKey(url: url)
+        if let ownerID {
+            retainOpenDocument(url: url, ownerID: ownerID)
+        }
         latestDocumentContents[dKey] = content
 
         await ensureStatusesScanned()
@@ -383,8 +432,28 @@ final class LSPManager: ObservableObject {
         conn.didSave(url: url, text: content)
     }
 
-    func notifyDocumentClosed(url: URL, language: CodeLanguage, workspaceRoot: URL) {
+    func notifyDocumentClosed(url: URL, language: CodeLanguage, workspaceRoot: URL, ownerID: UUID? = nil) {
         let dKey = documentKey(url: url)
+        if let ownerID {
+            if var owners = openDocumentOwners[dKey] {
+                owners.remove(ownerID)
+                if owners.isEmpty {
+                    openDocumentOwners.removeValue(forKey: dKey)
+                } else {
+                    openDocumentOwners[dKey] = owners
+                }
+            }
+        } else if let current = openDocumentManualRefCounts[dKey] {
+            if current <= 1 {
+                openDocumentManualRefCounts.removeValue(forKey: dKey)
+            } else {
+                openDocumentManualRefCounts[dKey] = current - 1
+            }
+        }
+
+        // Another window still has this document open; keep session & latest buffer alive.
+        guard openDocumentReferenceCount(for: url) == 0 else { return }
+
         latestDocumentContents.removeValue(forKey: dKey)
         for (sKey, conn) in sessions {
             let taskKey = "\(sKey)::\(dKey)"
@@ -579,14 +648,51 @@ final class LSPManager: ObservableObject {
             task.cancel()
         }
         startingTasks.removeAll()
-        for (_, conn) in sessions {
-            conn.shutdownNow()
+        let sessionKeys = Array(sessions.keys)
+        for key in sessionKeys {
+            sessions[key]?.shutdownNow()
+            clearDiagnostics(forSessionKey: key)
         }
         sessions.removeAll()
+        sessionWorkspaceRoots.removeAll()
+        publishedDiagnosticURLsBySession.removeAll()
         openDocumentVersionsBySession.removeAll()
         lastSentDocumentContentsBySession.removeAll()
         latestDocumentContents.removeAll()
+        openDocumentOwners.removeAll()
+        openDocumentManualRefCounts.removeAll()
+        activeWorkspaceOwners.removeAll()
         activeServerIDs.removeAll()
+    }
+
+    func shutdownWorkspaceSessions(for workspaceRoot: URL) {
+        let normalizedRoot = workspaceRoot.standardized
+        let suffix = "::" + normalizedRoot.path
+        let keysToRemove = sessions.keys.filter { $0.hasSuffix(suffix) }
+        for key in keysToRemove {
+            sessions[key]?.shutdownNow()
+            clearDiagnostics(forSessionKey: key)
+            clearSessionState(forSessionKey: key)
+        }
+        for key in startingTasks.keys where key.hasSuffix(suffix) {
+            startingTasks[key]?.cancel()
+            startingTasks.removeValue(forKey: key)
+        }
+        // Clear any leftover diagnostic records for keys that weren't in `sessions` (e.g. failed during startup).
+        for key in publishedDiagnosticURLsBySession.keys where key.hasSuffix(suffix) {
+            clearDiagnostics(forSessionKey: key)
+        }
+        activeServerIDs = Set(sessions.values.map(\.serverID))
+
+        // Drop cached contents for documents under this workspace that no longer have open references.
+        let rootPrefix = normalizedRoot.path.hasSuffix("/") ? normalizedRoot.path : normalizedRoot.path + "/"
+        for dKey in Array(latestDocumentContents.keys) {
+            if (dKey == normalizedRoot.path || dKey.hasPrefix(rootPrefix)),
+               (openDocumentOwners[dKey]?.isEmpty ?? true),
+               (openDocumentManualRefCounts[dKey] ?? 0) == 0 {
+                latestDocumentContents.removeValue(forKey: dKey)
+            }
+        }
     }
 
     private func shutdownSessions(forServerID serverID: String) {
@@ -594,17 +700,41 @@ final class LSPManager: ObservableObject {
         let keysToRemove = sessions.keys.filter { $0.hasPrefix(prefix) }
         for key in keysToRemove {
             sessions[key]?.shutdownNow()
+            clearDiagnostics(forSessionKey: key)
             clearSessionState(forSessionKey: key)
         }
         for key in startingTasks.keys where key.hasPrefix(prefix) {
             startingTasks[key]?.cancel()
             startingTasks.removeValue(forKey: key)
         }
+        for key in publishedDiagnosticURLsBySession.keys where key.hasPrefix(prefix) {
+            clearDiagnostics(forSessionKey: key)
+        }
         activeServerIDs = Set(sessions.values.map(\.serverID))
+    }
+
+    private func clearDiagnostics(forSessionKey sKey: String) {
+        guard let urls = publishedDiagnosticURLsBySession.removeValue(forKey: sKey), !urls.isEmpty else {
+            return
+        }
+        let workspaceRoot = sessionWorkspaceRoots[sKey]
+        for stdURL in urls {
+            onDiagnosticsReceived?(stdURL, [])
+            var userInfo: [String: Any] = ["url": stdURL, "diagnostics": [LSPDiagnostic]()]
+            if let workspaceRoot {
+                userInfo["workspaceRoot"] = workspaceRoot
+            }
+            NotificationCenter.default.post(
+                name: Self.diagnosticsDidUpdateNotification,
+                object: self,
+                userInfo: userInfo
+            )
+        }
     }
 
     private func clearSessionState(forSessionKey sKey: String) {
         sessions.removeValue(forKey: sKey)
+        sessionWorkspaceRoots.removeValue(forKey: sKey)
         openDocumentVersionsBySession.removeValue(forKey: sKey)
         lastSentDocumentContentsBySession.removeValue(forKey: sKey)
         let pendingPrefix = sKey + "::"
@@ -684,22 +814,34 @@ final class LSPManager: ObservableObject {
                     arguments: def.arguments,
                     workspaceRoot: workspaceRoot
                 )
+                let normalizedRoot = workspaceRoot.standardized
+                self.sessionWorkspaceRoots[key] = normalizedRoot
                 conn.onDiagnostics = { [weak self] uriString, diagnostics in
                     guard let fileURL = URL(string: uriString) else { return }
                     let stdURL = fileURL.standardized
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        if diagnostics.isEmpty {
+                            self.publishedDiagnosticURLsBySession[key]?.remove(stdURL)
+                        } else {
+                            self.publishedDiagnosticURLsBySession[key, default: []].insert(stdURL)
+                        }
                         self.onDiagnosticsReceived?(stdURL, diagnostics)
                         NotificationCenter.default.post(
                             name: Self.diagnosticsDidUpdateNotification,
                             object: self,
-                            userInfo: ["url": stdURL, "diagnostics": diagnostics]
+                            userInfo: [
+                                "url": stdURL,
+                                "diagnostics": diagnostics,
+                                "workspaceRoot": normalizedRoot
+                            ]
                         )
                     }
                 }
                 conn.onTerminated = { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.clearDiagnostics(forSessionKey: key)
                         self.clearSessionState(forSessionKey: key)
                         self.activeServerIDs = Set(self.sessions.values.map(\.serverID))
                     }
@@ -1070,10 +1212,12 @@ final class LSPManager: ObservableObject {
 
     private nonisolated static func runProcessStreamingOutput(
         _ proc: Process,
+        timeoutSeconds: TimeInterval = 300,
         onLogLine: @escaping @Sendable (String) -> Void
     ) throws -> String {
         let outPipe = Pipe()
         let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
@@ -1082,6 +1226,19 @@ final class LSPManager: ObservableObject {
             private var outDecoder = IncrementalLineDecoder()
             private var errDecoder = IncrementalLineDecoder()
             private var errLines: [String] = []
+            private var timedOutFlag = false
+
+            var didTimeOut: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return timedOutFlag
+            }
+
+            func markTimedOut() {
+                lock.lock()
+                timedOutFlag = true
+                lock.unlock()
+            }
 
             func append(_ data: Data, isError: Bool) -> [String] {
                 lock.lock()
@@ -1110,40 +1267,54 @@ final class LSPManager: ObservableObject {
             }
         }
 
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            forward(collector.append(data, isError: false))
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            forward(collector.append(data, isError: true))
-        }
+        let readGroup = DispatchGroup()
+        let outReadHandle = outPipe.fileHandleForReading
+        let errReadHandle = errPipe.fileHandleForReading
 
         try proc.run()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+
+        let timeoutItem = DispatchWorkItem {
+            if proc.isRunning {
+                collector.markTimedOut()
+                ProcessRunner.terminateProcessTree(rootPID: proc.processIdentifier)
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { readGroup.leave() }
+            while let chunk = try? outReadHandle.read(upToCount: 16384), !chunk.isEmpty {
+                forward(collector.append(chunk, isError: false))
+            }
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { readGroup.leave() }
+            while let chunk = try? errReadHandle.read(upToCount: 16384), !chunk.isEmpty {
+                forward(collector.append(chunk, isError: true))
+            }
+        }
+
         proc.waitUntilExit()
-
-        outPipe.fileHandleForReading.readabilityHandler = nil
-        errPipe.fileHandleForReading.readabilityHandler = nil
-
-        let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if !remOut.isEmpty {
-            forward(collector.append(remOut, isError: false))
-        }
-        let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-        if !remErr.isEmpty {
-            forward(collector.append(remErr, isError: true))
-        }
+        timeoutItem.cancel()
+        _ = readGroup.wait(timeout: .now() + 2.0)
+        try? outReadHandle.close()
+        try? errReadHandle.close()
 
         let (tailLines, errSummary) = collector.flushAll()
         forward(tailLines)
+
+        if collector.didTimeOut {
+            throw NSError(
+                domain: "SwiftFlashLSP",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "Installation timed out after \(Int(timeoutSeconds))s"]
+            )
+        }
         return errSummary
     }
 }
