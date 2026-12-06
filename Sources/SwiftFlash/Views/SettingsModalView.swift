@@ -201,6 +201,14 @@ struct ThemeAndFontSettingsModalView: View {
                             }
                             .toggleStyle(.switch)
                             .controlSize(.small)
+
+                            Toggle(isOn: $themeManager.showInvisibleCharacters) {
+                                Text(L10n("settings.showInvisibles"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         }
 
                         // Live Editor Preview

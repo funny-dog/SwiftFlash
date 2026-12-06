@@ -89,4 +89,100 @@ final class Milestone2Tests: XCTestCase {
         let check = ProcessRunner.run(executablePath: "/bin/bash", arguments: ["-n", scriptURL.path], timeoutSeconds: 5)
         XCTAssertEqual(check.exitCode, 0, "Generated flash CLI wrapper failed bash -n: \(check.stderr)")
     }
+
+    // MARK: - Task 2.2: Bracket Matching, Invisible Characters & Code Folding
+
+    func testBracketMatcherSkipsStringsAndComments() {
+        let code = """
+        func demo() {
+            let s = "}" // }
+            /* } */
+            return
+        }
+        """ as NSString
+        let openBraceIdx = code.range(of: "{").location
+        let closeBraceIdx = code.length - 1
+        let pair = BracketMatcher.matchingPair(in: code, cursorOffset: openBraceIdx + 1)
+        XCTAssertEqual(pair?.0, NSRange(location: openBraceIdx, length: 1))
+        XCTAssertEqual(pair?.1, NSRange(location: closeBraceIdx, length: 1))
+
+        let reversePair = BracketMatcher.matchingPair(in: code, cursorOffset: closeBraceIdx + 1)
+        XCTAssertEqual(reversePair?.0, NSRange(location: openBraceIdx, length: 1))
+        XCTAssertEqual(reversePair?.1, NSRange(location: closeBraceIdx, length: 1))
+    }
+
+    @MainActor
+    func testCodeFoldingAndUnfoldingRestoresLineHeightsSafely() {
+        var lines = ["func huge() {"]
+        for i in 1...60 {
+            lines.append("    let x\(i) = \(i)")
+        }
+        lines.append("}")
+        let source = lines.joined(separator: "\n")
+
+        let tv = FlashTextView(
+            string: source,
+            font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+            textColor: .white,
+            lineHeightMultiplier: 1.4,
+            wrapLines: false,
+            isEditable: true,
+            isSelectable: true,
+            letterSpacing: 1.0,
+            useSystemCursor: false,
+            delegate: nil
+        )
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        tv.layoutManager.layoutLines()
+
+        let unfoldedHeight = tv.layoutManager.estimatedHeight()
+        let folds = CodeFoldEngine.computeFoldableRanges(in: source as NSString)
+        XCTAssertEqual(folds.count, 1)
+        XCTAssertEqual(folds[0].startLine, 0)
+        XCTAssertEqual(folds[0].endLine, 61)
+
+        let attachment = FoldPlaceholderAttachment(startLine: folds[0].startLine)
+        tv.layoutManager.attachments.add(attachment, for: folds[0].foldCharacterRange)
+        tv.layoutManager.layoutLines()
+
+        // Interior lines must collapse so total document height shrinks dramatically
+        // and visibleLines skips folded interior indices (preventing gutter overlap).
+        let foldedHeight = tv.layoutManager.estimatedHeight()
+        XCTAssertLessThan(foldedHeight, unfoldedHeight * 0.25)
+        let visibleIndicesWhenFolded = Set(tv.layoutManager.visibleLines().map(\.index))
+        XCTAssertTrue(visibleIndicesWhenFolded.contains(0))
+        XCTAssertFalse(visibleIndicesWhenFolded.contains(5))
+        XCTAssertEqual(tv.layoutManager.textLineForIndex(5)?.index, 0)
+
+        // Removing fold restores full document height and interior line visibility
+        tv.layoutManager.attachments.remove(atOffset: folds[0].foldCharacterRange.location)
+        tv.layoutManager.layoutLines()
+        XCTAssertEqual(tv.layoutManager.estimatedHeight(), unfoldedHeight, accuracy: 2.0)
+        XCTAssertEqual(tv.layoutManager.textLineForIndex(5)?.index, 5)
+        XCTAssertGreaterThan(tv.layoutManager.textLineForIndex(5)?.height ?? 0, 0)
+
+        // Fold again and delete overlapping text: must auto-remove fold and restore heights without crash
+        tv.layoutManager.attachments.add(FoldPlaceholderAttachment(startLine: 0), for: folds[0].foldCharacterRange)
+        tv.layoutManager.layoutLines()
+        XCTAssertLessThan(tv.layoutManager.estimatedHeight(), unfoldedHeight * 0.25)
+        tv.replaceCharacters(in: NSRange(location: folds[0].foldCharacterRange.location + 2, length: 10), with: "")
+        tv.layoutManager.layoutLines()
+        XCTAssertTrue(tv.layoutManager.attachments.allAttachments.isEmpty)
+        XCTAssertGreaterThan(tv.layoutManager.estimatedHeight(), unfoldedHeight * 0.8)
+        XCTAssertEqual(tv.layoutManager.textLineForIndex(5)?.index, 5)
+        XCTAssertGreaterThan(tv.layoutManager.textLineForIndex(5)?.height ?? 0, 0)
+    }
+
+    @MainActor
+    func testInvisibleCharactersDelegateTogglesCleanly() {
+        let delegate = FlashInvisibleCharactersDelegate()
+        let r = NSRange(location: 0, length: 1)
+        XCTAssertNil(delegate.invisibleStyle(for: 0x0020, at: r, lineRange: r))
+
+        delegate.isEnabled = true
+        XCTAssertTrue(delegate.invisibleStyleShouldClearCache())
+        XCTAssertNotNil(delegate.invisibleStyle(for: 0x0020, at: r, lineRange: r))
+        XCTAssertNotNil(delegate.invisibleStyle(for: 0x0009, at: r, lineRange: r))
+        XCTAssertNotNil(delegate.invisibleStyle(for: 0x000A, at: r, lineRange: r))
+    }
 }

@@ -107,10 +107,314 @@ struct HoverPopupView: View {
     }
 }
 
+// MARK: - Bracket Matching, Code Folding & Invisible Characters Primitives
+
+enum BracketMatcher {
+    private static let openToClose: [unichar: unichar] = [
+        0x0028: 0x0029, // ( )
+        0x005B: 0x005D, // [ ]
+        0x007B: 0x007D  // { }
+    ]
+    private static let closeToOpen: [unichar: unichar] = [
+        0x0029: 0x0028,
+        0x005D: 0x005B,
+        0x007D: 0x007B
+    ]
+
+    /// Finds the matching bracket pair adjacent to `cursorOffset`, skipping string literals and comments.
+    static func matchingPair(in text: NSString, cursorOffset: Int) -> (NSRange, NSRange)? {
+        let len = text.length
+        guard len >= 2 else { return nil }
+
+        let candidates: [Int] = [cursorOffset - 1, cursorOffset].filter { $0 >= 0 && $0 < len }
+        var targetPos: Int?
+        var targetChar: unichar = 0
+        for pos in candidates {
+            let ch = text.character(at: pos)
+            if openToClose[ch] != nil || closeToOpen[ch] != nil {
+                targetPos = pos
+                targetChar = ch
+                break
+            }
+        }
+        guard let anchorPos = targetPos else { return nil }
+
+        // Single forward lexical scan over a bounded window handles strings, `//` line comments,
+        // and `/* ... */` block comments accurately in both forward and backward matching directions.
+        let windowStart = max(0, anchorPos - 120_000)
+        let windowEnd = min(len, anchorPos + 120_000)
+
+        var stack: [(char: unichar, pos: Int)] = []
+        var i = windowStart
+        var inString: unichar = 0
+        var inLineComment = false
+        var inBlockComment = false
+        var anchorWasInsideCode = false
+
+        while i < windowEnd {
+            let c = text.character(at: i)
+            if c == 0x000A {
+                inLineComment = false
+                if inString != 0 { inString = 0 }
+                i += 1
+                continue
+            }
+            if inLineComment {
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if c == 0x002A && i + 1 < windowEnd && text.character(at: i + 1) == 0x002F {
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inString != 0 {
+                if c == 0x005C {
+                    i += 2
+                    continue
+                }
+                if c == inString {
+                    inString = 0
+                }
+                i += 1
+                continue
+            }
+
+            if c == 0x002F && i + 1 < windowEnd {
+                let next = text.character(at: i + 1)
+                if next == 0x002F {
+                    inLineComment = true
+                    i += 2
+                    continue
+                } else if next == 0x002A {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+            }
+            if c == 0x0022 || c == 0x0027 {
+                inString = c
+                i += 1
+                continue
+            }
+
+            if openToClose[c] != nil {
+                if i == anchorPos { anchorWasInsideCode = true }
+                stack.append((c, i))
+            } else if let expectedOpen = closeToOpen[c] {
+                if i == anchorPos { anchorWasInsideCode = true }
+                // Pop matching opener
+                var matchedOpenPos: Int?
+                while let top = stack.popLast() {
+                    if top.char == expectedOpen {
+                        matchedOpenPos = top.pos
+                        break
+                    }
+                }
+                if let openPos = matchedOpenPos {
+                    if openPos == anchorPos || i == anchorPos {
+                        return (NSRange(location: openPos, length: 1), NSRange(location: i, length: 1))
+                    }
+                } else if i == anchorPos {
+                    return nil
+                }
+            }
+            i += 1
+        }
+        _ = (targetChar, anchorWasInsideCode)
+        return nil
+    }
+}
+
+enum CodeFoldEngine {
+    struct FoldRange: Equatable, Sendable {
+        let startLine: Int
+        let endLine: Int
+        let foldCharacterRange: NSRange
+    }
+
+    /// Computes multi-line brace-delimited foldable regions in O(N) while skipping strings and comments.
+    static func computeFoldableRanges(in text: NSString, maxLength: Int = 500_000) -> [FoldRange] {
+        let len = min(text.length, maxLength)
+        guard len > 2 else { return [] }
+
+        var stack: [(line: Int, offset: Int)] = []
+        var results: [FoldRange] = []
+        var line = 0
+        var i = 0
+        var inString: unichar = 0
+        var inLineComment = false
+        var inBlockComment = false
+
+        while i < len {
+            let c = text.character(at: i)
+            if c == 0x000A {
+                line += 1
+                inLineComment = false
+                if inString != 0 { inString = 0 }
+                i += 1
+                continue
+            }
+            if inLineComment {
+                i += 1
+                continue
+            }
+            if inBlockComment {
+                if c == 0x002A && i + 1 < len && text.character(at: i + 1) == 0x002F {
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inString != 0 {
+                if c == 0x005C {
+                    i += 2
+                    continue
+                }
+                if c == inString {
+                    inString = 0
+                }
+                i += 1
+                continue
+            }
+
+            if c == 0x002F && i + 1 < len {
+                let next = text.character(at: i + 1)
+                if next == 0x002F {
+                    inLineComment = true
+                    i += 2
+                    continue
+                } else if next == 0x002A {
+                    inBlockComment = true
+                    i += 2
+                    continue
+                }
+            }
+            if c == 0x0022 || c == 0x0027 {
+                inString = c
+                i += 1
+                continue
+            }
+
+            if c == 0x007B { // '{'
+                stack.append((line, i))
+            } else if c == 0x007D, let open = stack.popLast() { // '}'
+                if line > open.line && i > open.offset + 1 {
+                    results.append(
+                        FoldRange(
+                            startLine: open.line,
+                            endLine: line,
+                            foldCharacterRange: NSRange(location: open.offset + 1, length: i - open.offset - 1)
+                        )
+                    )
+                }
+            }
+            i += 1
+        }
+        return results.sorted { $0.startLine < $1.startLine }
+    }
+}
+
+@MainActor
+final class FlashInvisibleCharactersDelegate: @preconcurrency InvisibleCharactersDelegate {
+    var isEnabled: Bool = false {
+        didSet {
+            if oldValue != isEnabled {
+                needsCacheClear = true
+            }
+        }
+    }
+    private var needsCacheClear = false
+
+    let triggerCharacters: Set<UInt16> = [0x0020, 0x0009, 0x000A, 0x000D]
+
+    func markNeedsRefresh() {
+        needsCacheClear = true
+    }
+
+    func invisibleStyleShouldClearCache() -> Bool {
+        if needsCacheClear {
+            needsCacheClear = false
+            return true
+        }
+        return false
+    }
+
+    func invisibleStyle(for character: UInt16, at range: NSRange, lineRange: NSRange) -> InvisibleCharacterStyle? {
+        guard isEnabled else { return nil }
+        let color = ZedTheme.comment.withAlphaComponent(0.55)
+        let font = ThemeManager.shared.editorFont
+        switch character {
+        case 0x0020: // Space
+            return .replace(replacementCharacter: "·", color: color, font: font)
+        case 0x0009: // Tab
+            return .replace(replacementCharacter: "→", color: color, font: font)
+        case 0x000A: // LF
+            return .replace(replacementCharacter: "¬", color: color, font: font)
+        default:
+            return nil
+        }
+    }
+}
+
+final class FoldPlaceholderAttachment: TextAttachment {
+    let startLine: Int
+    var width: CGFloat { 28 }
+    var isSelected: Bool = false
+
+    init(startLine: Int) {
+        self.startLine = startLine
+    }
+
+    func draw(in context: CGContext, rect: NSRect) {
+        context.saveGState()
+        let pillRect = rect.insetBy(dx: 2, dy: max(1, rect.height * 0.14))
+        let radius = min(4.0, pillRect.height / 2.0)
+        let path = CGPath(roundedRect: pillRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        let fillColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.28)
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.16)
+        let strokeColor = isSelected
+            ? NSColor.controlAccentColor.withAlphaComponent(0.8)
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.45)
+
+        context.setFillColor(fillColor.cgColor)
+        context.addPath(path)
+        context.fillPath()
+
+        context.setStrokeColor(strokeColor.cgColor)
+        context.setLineWidth(0.75)
+        context.addPath(path)
+        context.strokePath()
+
+        // Draw three crisp ellipsis dots centered in the pill
+        let dotR: CGFloat = 1.25
+        let cy = pillRect.midY
+        let cx = pillRect.midX
+        context.setFillColor(NSColor.labelColor.withAlphaComponent(0.75).cgColor)
+        for dx in [-4.5, 0.0, 4.5] as [CGFloat] {
+            let dotRect = CGRect(x: cx + dx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)
+            context.fillEllipse(in: dotRect)
+        }
+        context.restoreGState()
+    }
+
+    func attachmentAction() -> TextAttachmentAction {
+        .discard
+    }
+}
+
 // MARK: - Container View (Gutter + ScrollView + FlashTextView + Incremental Async Highlighter)
 
 @MainActor
-final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
+final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAttachmentManagerDelegate {
     let pane: EditorPane
     let gutterView = EditorGutterView()
     let scrollView = NSScrollView()
@@ -137,6 +441,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
     private let resourceBag = EditorResourceBag()
     private var themeCancellables: Set<AnyCancellable> = []
     private var tabUndoManagers: [UUID: CEUndoManager] = [:]
+    private let invisibleCharactersDelegate = FlashInvisibleCharactersDelegate()
+    private var foldableRanges: [CodeFoldEngine.FoldRange] = []
+    private var foldComputeTask: Task<Void, Never>?
 
     let completionState = CompletionState()
     private var completionHostingView: NSHostingView<CompletionPopupView>?
@@ -167,7 +474,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         )
         super.init(frame: .zero)
         self.textView.delegate = self
+        self.textView.layoutManager.attachments.delegate = self
+        self.invisibleCharactersDelegate.isEnabled = ThemeManager.shared.showInvisibleCharacters
+        self.textView.layoutManager.invisibleCharacterDelegate = self.invisibleCharactersDelegate
         self.gutterView.updateFontSize(ThemeManager.shared.editorFontSize)
+        self.gutterView.onToggleFoldLine = { [weak self] lineIndex in
+            self?.toggleFold(atLine: lineIndex)
+        }
         setupUI()
         setupObservers()
     }
@@ -180,6 +493,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         highlightTask?.cancel()
         completionTask?.cancel()
         hoverTask?.cancel()
+        foldComputeTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -187,6 +501,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         highlightTask?.cancel()
         completionTask?.cancel()
         hoverTask?.cancel()
+        foldComputeTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -490,6 +805,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                 }
             }
 
+            // Option+Cmd+[ (33) Fold block | Option+Cmd+] (30) Unfold block
+            if modifiers == [.option, .command] {
+                if Int(event.keyCode) == 33 {
+                    self.foldAtCursor()
+                    return nil
+                }
+                if Int(event.keyCode) == 30 {
+                    self.unfoldAtCursor()
+                    return nil
+                }
+            }
+
             // Tab (48) & Shift+Tab
             if Int(event.keyCode) == 48 && !modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) {
                 if modifiers.contains(.shift) {
@@ -533,6 +860,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyThemeAndFont() }
             .store(in: &themeCancellables)
+
+        tm.$showInvisibleCharacters.dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                self.invisibleCharactersDelegate.isEnabled = enabled
+                self.textView.layoutManager.setNeedsLayout()
+                self.textView.layoutManager.layoutLines()
+                self.textView.needsDisplay = true
+            }
+            .store(in: &themeCancellables)
     }
 
     private func updateGutterWidthIfNeeded() {
@@ -571,6 +909,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         }
 
         textView.layoutManager.renderDelegate = textView.layoutManager.renderDelegate
+        invisibleCharactersDelegate.markNeedsRefresh()
         textView.layoutManager.setNeedsLayout()
         textView.updateFrameIfNeeded()
         textView.layoutManager.layoutLines()
@@ -668,6 +1007,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                 .foregroundColor: ZedTheme.plainText
             ]
             textView.emphasisManager?.removeAllEmphases()
+            textView.layoutManager.attachments.removeAll()
+            gutterView.foldedLineStarts = []
             textView.setText(tab.content, clearUndoStack: false)
             if isSameTabExternalReload {
                 tabUndoManagers[tab.id]?.clearStack()
@@ -707,6 +1048,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
             updateGutterWidthIfNeeded()
             gutterView.needsDisplay = true
             updateCursorStatus()
+            scheduleFoldableRangesRecompute(debounceMs: 0)
             scheduleViewportHighlight(debounceMs: 0)
             if workspace?.focusedEditorPane == pane || workspace?.isSplitEditorActive != true {
                 focusEditor()
@@ -758,12 +1100,139 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
 
     func replaceRange(_ range: NSRange, with replacement: String) {
         guard textView.isEditable, let storage = textView.textStorage, range.max <= storage.length else { return }
+        unfoldOverlapping(range)
         textView.replaceCharacters(in: range, with: replacement)
     }
 
     func replaceEntireDocument(with newText: String) {
         guard textView.isEditable, let storage = textView.textStorage else { return }
+        unfoldAll()
         textView.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: newText)
+    }
+
+    // MARK: - Code Folding & TextAttachmentManagerDelegate
+
+    nonisolated func textAttachmentDidAdd(_ attachment: any TextAttachment, for range: NSRange) {
+        Task { @MainActor [weak self] in
+            self?.syncFoldedLinesToGutter()
+        }
+    }
+
+    nonisolated func textAttachmentDidRemove(_ attachment: any TextAttachment, for range: NSRange) {
+        Task { @MainActor [weak self] in
+            self?.syncFoldedLinesToGutter()
+        }
+    }
+
+    private func syncFoldedLinesToGutter() {
+        var folded: Set<Int> = []
+        for item in textView.layoutManager.attachments.allAttachments {
+            if let placeholder = item.attachment as? FoldPlaceholderAttachment {
+                folded.insert(placeholder.startLine)
+            } else if let line = textView.layoutManager.textLineForOffset(item.range.location) {
+                folded.insert(line.index)
+            }
+        }
+        gutterView.foldedLineStarts = folded
+        gutterView.needsDisplay = true
+    }
+
+    private func scheduleFoldableRangesRecompute(debounceMs: UInt64) {
+        foldComputeTask?.cancel()
+        foldComputeTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let snapshot: String? = await MainActor.run { [weak self] in
+                self?.textView.textStorage?.string
+            }
+            guard let text = snapshot, !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .utility) {
+                CodeFoldEngine.computeFoldableRanges(in: text as NSString)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.foldableRanges = computed
+                self.gutterView.foldableLineStarts = Set(computed.map(\.startLine))
+                self.syncFoldedLinesToGutter()
+            }
+        }
+    }
+
+    func toggleFold(atLine lineIndex: Int) {
+        if let existing = textView.layoutManager.attachments.allAttachments.first(where: {
+            ($0.attachment as? FoldPlaceholderAttachment)?.startLine == lineIndex
+        }) {
+            textView.layoutManager.attachments.remove(atOffset: existing.range.location)
+            textView.layoutManager.layoutLines()
+            textView.needsDisplay = true
+            syncFoldedLinesToGutter()
+            return
+        }
+
+        guard let fold = foldableRanges.first(where: { $0.startLine == lineIndex }),
+              let storage = textView.textStorage,
+              fold.foldCharacterRange.max <= storage.length else {
+            return
+        }
+        let attachment = FoldPlaceholderAttachment(startLine: lineIndex)
+        textView.layoutManager.attachments.add(attachment, for: fold.foldCharacterRange)
+        textView.layoutManager.layoutLines()
+        textView.needsDisplay = true
+        syncFoldedLinesToGutter()
+    }
+
+    func foldAtCursor() {
+        let lineIdx = gutterView.activeLineIndex
+        // Pick the innermost foldable range containing the active line
+        let candidates = foldableRanges.filter { $0.startLine <= lineIdx && $0.endLine >= lineIdx }
+        guard let innermost = candidates.min(by: { ($0.endLine - $0.startLine) < ($1.endLine - $1.startLine) }) else {
+            return
+        }
+        if !gutterView.foldedLineStarts.contains(innermost.startLine) {
+            toggleFold(atLine: innermost.startLine)
+        }
+    }
+
+    func unfoldAtCursor() {
+        let lineIdx = gutterView.activeLineIndex
+        if let existing = textView.layoutManager.attachments.allAttachments.first(where: { item in
+            if let placeholder = item.attachment as? FoldPlaceholderAttachment, placeholder.startLine == lineIdx {
+                return true
+            }
+            if let startLine = textView.layoutManager.textLineForOffset(item.range.location)?.index,
+               let endLine = textView.layoutManager.textLineForOffset(max(item.range.location, item.range.max - 1))?.index {
+                return lineIdx >= startLine && lineIdx <= endLine
+            }
+            return false
+        }) {
+            textView.layoutManager.attachments.remove(atOffset: existing.range.location)
+            textView.layoutManager.layoutLines()
+            textView.needsDisplay = true
+            syncFoldedLinesToGutter()
+        } else {
+            unfoldAll()
+        }
+    }
+
+    func unfoldOverlapping(_ range: NSRange) {
+        let overlapping = textView.layoutManager.attachments.getAttachmentsOverlapping(range)
+        guard !overlapping.isEmpty else { return }
+        for item in overlapping.reversed() {
+            textView.layoutManager.attachments.remove(atOffset: item.range.location)
+        }
+        textView.layoutManager.layoutLines()
+        syncFoldedLinesToGutter()
+    }
+
+    func unfoldAll() {
+        guard !textView.layoutManager.attachments.allAttachments.isEmpty else { return }
+        textView.layoutManager.attachments.removeAll()
+        textView.layoutManager.layoutLines()
+        textView.needsDisplay = true
+        syncFoldedLinesToGutter()
     }
 
     // MARK: - TextViewDelegate
@@ -778,6 +1247,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                 workspace?.updateActiveTabContent(textView.string)
             }
             gutterView.needsDisplay = true
+            scheduleFoldableRangesRecompute(debounceMs: 180)
             scheduleViewportHighlight(debounceMs: 18)
             let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
             let isLikelyPasteOrBulk = (string as NSString).length > 1
@@ -794,7 +1264,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
         guard let emphasisManager = textView.emphasisManager,
               let storage = textView.textStorage else { return }
         let fullRange = NSRange(location: 0, length: storage.length)
-        for groupID in ["lsp-diagnostics", "find-matches"] {
+        for groupID in ["lsp-diagnostics", "find-matches", "bracket-pair"] {
             let existing = emphasisManager.getEmphases(for: groupID)
             guard !existing.isEmpty else { continue }
             var changed = false
@@ -849,9 +1319,25 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate {
                 workspace?.updateActiveTabCursor(line: 1, column: 1, range: sel)
             }
         }
+        updateBracketPairEmphasis(at: offset)
     }
 
-    // MARK: - Async Incremental Viewport Syntax Highlighting
+    private func updateBracketPairEmphasis(at offset: Int) {
+        guard let emphasisManager = textView.emphasisManager,
+              let storage = textView.textStorage else { return }
+        let nsText = storage.string as NSString
+        guard let (openRange, closeRange) = BracketMatcher.matchingPair(in: nsText, cursorOffset: offset) else {
+            emphasisManager.removeEmphases(for: "bracket-pair")
+            return
+        }
+        let outlineColor = ZedTheme.function.withAlphaComponent(0.75)
+        let emphases = [
+            Emphasis(range: openRange, style: .outline(color: outlineColor, fill: false), flash: false, inactive: false, selectInDocument: false),
+            Emphasis(range: closeRange, style: .outline(color: outlineColor, fill: false), flash: false, inactive: false, selectInDocument: false)
+        ]
+        emphasisManager.replaceEmphases(emphases, for: "bracket-pair")
+        emphasisManager.updateLayerBackgrounds()
+    }
 
     private func scheduleViewportHighlight(debounceMs: UInt64) {
         highlightTask?.cancel()

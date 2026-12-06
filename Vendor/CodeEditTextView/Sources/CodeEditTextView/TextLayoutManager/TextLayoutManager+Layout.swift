@@ -91,6 +91,17 @@ extension TextLayoutManager {
         // Layout all lines, fetching lines lazily as they are laid out.
         for linePosition in linesStartingAt(minY, until: maxY).lazy {
             guard linePosition.yPos < maxY else { continue }
+            if attachments.isLineCollapsed(linePosition.range) {
+                if linePosition.height != 0 {
+                    lineStorage.update(
+                        atOffset: linePosition.range.location,
+                        delta: 0,
+                        deltaHeight: -linePosition.height
+                    )
+                    didLayoutChange = true
+                }
+                continue
+            }
             // Three ways to determine if a line needs to be re-calculated.
             let linePositionNeedsLayout = linePosition.data.needsLayout(maxWidth: maxLineLayoutWidth)
             let wasNotVisible = !visibleLineIds.contains(linePosition.data.id)

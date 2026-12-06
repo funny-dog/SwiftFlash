@@ -652,7 +652,11 @@ final class LocalizationManager: ObservableObject {
         "status.encodingFailedFormat": "Failed to decode file as %@",
         "status.reopenedEncodingFormat": "Reopened %@ as %@",
         "status.cliInstalledFormat": "Installed 'flash' CLI at %@",
-        "status.cliInstallFailedFormat": "Failed to install 'flash' CLI: %@"
+        "status.cliInstallFailedFormat": "Failed to install 'flash' CLI: %@",
+        "command.toggleInvisibles": "Toggle Invisible Characters",
+        "settings.showInvisibles": "Show Invisible Characters (Spaces, Tabs, Newlines)",
+        "status.invisiblesEnabled": "Invisible characters shown",
+        "status.invisiblesDisabled": "Invisible characters hidden"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -852,6 +856,10 @@ final class LocalizationManager: ObservableObject {
         "status.encodingFailedFormat": "无法以 %@ 编码解码该文件",
         "status.reopenedEncodingFormat": "已使用 %2$@ 重新打开 %1$@",
         "status.cliInstalledFormat": "已将 'flash' 命令安装至 %@",
-        "status.cliInstallFailedFormat": "安装 'flash' 命令失败：%@"
+        "status.cliInstallFailedFormat": "安装 'flash' 命令失败：%@",
+        "command.toggleInvisibles": "切换显示不可见字符",
+        "settings.showInvisibles": "显示不可见字符（空格、制表符、换行符）",
+        "status.invisiblesEnabled": "已显示不可见字符",
+        "status.invisiblesDisabled": "已隐藏不可见字符"
     ]
 }

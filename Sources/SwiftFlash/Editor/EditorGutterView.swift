@@ -8,6 +8,22 @@ final class EditorGutterView: NSView {
     weak var textView: FlashTextView?
     weak var scrollView: NSScrollView?
     var lineSeverities: [Int: LSPDiagnosticSeverity] = [:]
+    var foldableLineStarts: Set<Int> = [] {
+        didSet {
+            if oldValue != foldableLineStarts {
+                needsDisplay = true
+            }
+        }
+    }
+    var foldedLineStarts: Set<Int> = [] {
+        didSet {
+            if oldValue != foldedLineStarts {
+                needsDisplay = true
+            }
+        }
+    }
+    var onToggleFoldLine: ((Int) -> Void)?
+
     var activeLineIndex: Int = 0 {
         didSet {
             if oldValue != activeLineIndex {
@@ -18,6 +34,55 @@ final class EditorGutterView: NSView {
 
     private var gutterFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private var activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+    private var isMouseInside = false
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isMouseInside = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isMouseInside = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let textView, let layoutManager = textView.layoutManager else {
+            super.mouseDown(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        for linePos in layoutManager.visibleLines() {
+            guard linePos.height > 0 else { continue }
+            let yInGutter = textView.convert(NSPoint(x: 0, y: linePos.yPos), to: self).y
+            if pt.y >= yInGutter && pt.y <= yInGutter + linePos.height {
+                if foldableLineStarts.contains(linePos.index) || foldedLineStarts.contains(linePos.index) {
+                    if pt.x >= bounds.width - 18 {
+                        onToggleFoldLine?(linePos.index)
+                        return
+                    }
+                }
+                break
+            }
+        }
+        super.mouseDown(with: event)
+    }
 
     func updateFontSize(_ editorSize: CGFloat) {
         let size = max(10, editorSize - 1.5)
@@ -27,14 +92,14 @@ final class EditorGutterView: NSView {
     }
 
     /// Computes dynamic gutter width so large files (10,000+ lines) or large fonts
-    /// never clip line numbers or collide with diagnostic severity dots.
+    /// never clip line numbers or collide with diagnostic severity dots or fold chevrons.
     func requiredWidth(forLineCount lineCount: Int) -> CGFloat {
         let digits = max(3, String(max(1, lineCount)).count)
         let sample = String(repeating: "8", count: digits)
         let attrs: [NSAttributedString.Key: Any] = [.font: activeGutterFont]
         let textWidth = ceil((sample as NSString).size(withAttributes: attrs).width)
-        // Left dot area (14pt) + digits + right padding (14pt)
-        return max(54, textWidth + 28)
+        // Left dot area (14pt) + digits + fold chevron area (20pt)
+        return max(60, textWidth + 34)
     }
 
     override var isFlipped: Bool { true }
@@ -53,6 +118,7 @@ final class EditorGutterView: NSView {
 
         // Iterate only visible lines from CodeEditTextView's B-Tree LineStorage (O(log N + visible))
         for linePos in layoutManager.visibleLines() {
+            guard linePos.height > 0 else { continue }
             let yInGutter = textView.convert(NSPoint(x: 0, y: linePos.yPos), to: self).y
             if yInGutter + linePos.height < 0 || yInGutter > bounds.height {
                 continue
@@ -86,12 +152,38 @@ final class EditorGutterView: NSView {
                 context.saveGState()
                 let baselineY = yInGutter + (linePos.height + ascent - descent) / 2.0
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-                context.textPosition = CGPoint(x: bounds.width - 14 - textWidth, y: baselineY)
+                context.textPosition = CGPoint(x: bounds.width - 18 - textWidth, y: baselineY)
                 CTLineDraw(ctLine, context)
                 context.restoreGState()
+            }
+
+            let isFolded = foldedLineStarts.contains(linePos.index)
+            if isFolded || (isMouseInside && foldableLineStarts.contains(linePos.index)) {
+                drawFoldChevron(
+                    collapsed: isFolded,
+                    centerX: bounds.width - 9.5,
+                    centerY: yInGutter + linePos.height / 2.0
+                )
             }
         }
 
         context?.restoreGState()
+    }
+
+    private func drawFoldChevron(collapsed: Bool, centerX: CGFloat, centerY: CGFloat) {
+        let path = NSBezierPath()
+        let r: CGFloat = 2.8
+        if collapsed {
+            path.move(to: NSPoint(x: centerX - r * 0.6, y: centerY - r))
+            path.line(to: NSPoint(x: centerX + r * 0.9, y: centerY))
+            path.line(to: NSPoint(x: centerX - r * 0.6, y: centerY + r))
+        } else {
+            path.move(to: NSPoint(x: centerX - r, y: centerY - r * 0.6))
+            path.line(to: NSPoint(x: centerX + r, y: centerY - r * 0.6))
+            path.line(to: NSPoint(x: centerX, y: centerY + r * 0.9))
+        }
+        path.close()
+        (collapsed ? ZedTheme.function : ZedTheme.gutterText).setFill()
+        path.fill()
     }
 }

@@ -360,6 +360,20 @@ struct CommandPaletteModalView: View {
                 action: { workspace.openSettings(section: .languageServers) }
             ),
             PaletteCommand(
+                id: "settings.toggleInvisibles",
+                title: L10n("command.toggleInvisibles"),
+                category: "View",
+                shortcut: "",
+                icon: "paragraphsign",
+                keywords: "invisible characters whitespace spaces tabs",
+                action: {
+                    ThemeManager.shared.showInvisibleCharacters.toggle()
+                    workspace.statusMessage = ThemeManager.shared.showInvisibleCharacters
+                        ? L10n("status.invisiblesEnabled")
+                        : L10n("status.invisiblesDisabled")
+                }
+            ),
+            PaletteCommand(
                 id: "settings.toggleFormatOnSave",
                 title: L10n("command.toggleFormatOnSave"),
                 category: "Settings",

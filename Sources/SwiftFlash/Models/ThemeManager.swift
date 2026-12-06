@@ -361,6 +361,7 @@ final class ThemeManager: ObservableObject {
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
         static let uiFontSize = "swiftflash.uiFontSize"
         static let formatOnSave = "swiftflash.formatOnSave"
+        static let showInvisibleCharacters = "swiftflash.showInvisibleCharacters"
     }
 
     private static let preferredFontOrder = [
@@ -425,6 +426,12 @@ final class ThemeManager: ObservableObject {
     @Published var formatOnSave: Bool {
         didSet {
             UserDefaults.standard.set(formatOnSave, forKey: Keys.formatOnSave)
+        }
+    }
+
+    @Published var showInvisibleCharacters: Bool {
+        didSet {
+            UserDefaults.standard.set(showInvisibleCharacters, forKey: Keys.showInvisibleCharacters)
         }
     }
 
@@ -521,6 +528,7 @@ final class ThemeManager: ObservableObject {
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 12.5
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
+        self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
     }
 
     func increaseFontSize() {

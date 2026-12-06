@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // MARK: - JSON-RPC Content-Length Framer
@@ -491,6 +492,7 @@ final class LSPServerConnection: @unchecked Sendable {
         self.stdinHandle = inPipe.fileHandleForWriting
         self.stdoutHandle = outPipe.fileHandleForReading
         self.stderrHandle = errPipe.fileHandleForReading
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         try proc.run()
         startReading()
@@ -904,7 +906,10 @@ final class LSPServerConnection: @unchecked Sendable {
 
         stdoutHandle.readabilityHandler = nil
         stderrHandle.readabilityHandler = nil
-        try? stdinHandle.close()
+        let handleToClose = stdinHandle
+        writeQueue.async {
+            try? handleToClose.close()
+        }
 
         for (_, cont) in pending {
             cont.resume(throwing: LSPClientError.processNotRunning)

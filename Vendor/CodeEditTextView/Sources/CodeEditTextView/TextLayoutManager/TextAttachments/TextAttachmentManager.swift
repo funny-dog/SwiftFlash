@@ -27,30 +27,68 @@ public final class TextAttachmentManager {
         let insertIndex = findInsertionIndex(for: range.location)
         orderedAttachments.insert(attachment, at: insertIndex)
 
-        // This is ugly, but if our attachment meets the end of the next line, we need to merge that line with this
-        // one.
-        var getNextOne = false
+        // Collapse lines strictly covered by this multi-line attachment.
         layoutManager?.lineStorage.linesInRange(range).dropFirst().forEach {
-            if $0.height != 0 {
+            if isLineCollapsed($0.range), $0.height != 0 {
                 layoutManager?.lineStorage.update(atOffset: $0.range.location, delta: 0, deltaHeight: -$0.height)
             }
-
-            // Only do this if it's not the end of the document
-            if range.max == $0.range.max && range.max != layoutManager?.lineStorage.length {
-                getNextOne = true
-            }
-        }
-
-        if getNextOne,
-            let trailingLine = layoutManager?.lineStorage.getLine(atOffset: range.max),
-           trailingLine.height != 0 {
-            // Update the one trailing line.
-            layoutManager?.lineStorage.update(atOffset: range.max, delta: 0, deltaHeight: -trailingLine.height)
         }
 
         layoutManager?.setNeedsLayout()
 
         delegate?.textAttachmentDidAdd(attachment.attachment, for: range)
+    }
+
+    /// Returns `true` when `lineRange` is fully enclosed inside an attachment that started on an earlier line.
+    public func isLineCollapsed(_ lineRange: NSRange) -> Bool {
+        guard !orderedAttachments.isEmpty else { return false }
+        for item in orderedAttachments {
+            if item.range.location >= lineRange.location {
+                break
+            }
+            if item.range.upperBound >= lineRange.upperBound && item.range.upperBound > lineRange.location {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns a snapshot of all currently registered attachments.
+    public var allAttachments: [AnyTextAttachment] {
+        orderedAttachments
+    }
+
+    /// Removes all attachments and restores line heights across the document.
+    public func removeAll() {
+        guard !orderedAttachments.isEmpty else { return }
+        let removed = orderedAttachments
+        orderedAttachments.removeAll()
+        for item in removed {
+            restoreLineHeights(for: item.range)
+            delegate?.textAttachmentDidRemove(item.attachment, for: item.range)
+        }
+    }
+
+    /// Restores zeroed-out line heights inside a removed/invalidated attachment range.
+    private func restoreLineHeights(for rawRange: NSRange) {
+        guard let layoutManager else { return }
+        let maxLen = layoutManager.lineStorage.length
+        guard maxLen > 0 else { return }
+        let start = max(0, min(rawRange.location, maxLen))
+        let end = max(start, min(rawRange.upperBound, maxLen))
+        let clamped = NSRange(location: start, length: end - start)
+        let estHeight = layoutManager.estimateLineHeight()
+
+        for line in layoutManager.lineStorage.linesInRange(clamped) where line.height == 0 {
+            layoutManager.lineStorage.update(atOffset: line.range.location, delta: 0, deltaHeight: estHeight)
+        }
+        if clamped.max < maxLen,
+           let trailingLine = layoutManager.lineStorage.getLine(atOffset: clamped.max),
+           trailingLine.height == 0 {
+            layoutManager.lineStorage.update(atOffset: trailingLine.range.location, delta: 0, deltaHeight: estHeight)
+        }
+        layoutManager.invalidateLayoutForRange(clamped)
+        layoutManager.setNeedsLayout()
     }
 
     /// Removes an attachment and invalidates layout for the removed range.
@@ -65,7 +103,7 @@ public final class TextAttachmentManager {
         }
 
         let attachment = orderedAttachments.remove(at: index)
-        layoutManager?.invalidateLayoutForRange(attachment.range)
+        restoreLineHeights(for: attachment.range)
 
         delegate?.textAttachmentDidRemove(attachment.attachment, for: attachment.range)
 
@@ -131,12 +169,23 @@ public final class TextAttachmentManager {
     ///   - atOffset: The offset text was updated at.
     ///   - delta: The change delta, positive is an insertion.
     package func textUpdated(atOffset: Int, delta: Int) {
+        let affectedEnd = delta < 0 ? atOffset - delta : atOffset
+        let editRange = NSRange(location: atOffset, length: max(0, affectedEnd - atOffset))
+        var removedRanges: [NSRange] = []
+
         for (idx, attachment) in orderedAttachments.enumerated().reversed() {
-            if attachment.range.contains(atOffset) {
-                orderedAttachments.remove(at: idx)
+            let intersectsDeletion = editRange.length > 0 && NSIntersectionRange(attachment.range, editRange).length > 0
+            if attachment.range.contains(atOffset) || intersectsDeletion {
+                let removed = orderedAttachments.remove(at: idx)
+                removedRanges.append(removed.range)
+                delegate?.textAttachmentDidRemove(removed.attachment, for: removed.range)
             } else if attachment.range.location > atOffset {
-                orderedAttachments[idx].range.location += delta
+                orderedAttachments[idx].range.location = max(0, orderedAttachments[idx].range.location + delta)
             }
+        }
+
+        for removedRange in removedRanges {
+            restoreLineHeights(for: removedRange)
         }
     }
 
