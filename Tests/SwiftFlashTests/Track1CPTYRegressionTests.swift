@@ -71,17 +71,24 @@ final class Track1CPTYRegressionTests: XCTestCase {
         final class OutputCollector: @unchecked Sendable {
             private let lock = NSLock()
             private var text = ""
-            private var fulfilled = false
+            private var readyFulfilled = false
+            private var markerFulfilled = false
 
-            func append(_ data: Data, marker: String) -> Bool {
+            func append(_ data: Data, readyMarker: String, finalMarker: String) -> (ready: Bool, final: Bool) {
                 lock.lock()
                 defer { lock.unlock() }
                 text.append(String(decoding: data, as: UTF8.self))
-                if !fulfilled && text.contains(marker) {
-                    fulfilled = true
-                    return true
+                var hitReady = false
+                var hitFinal = false
+                if !readyFulfilled && text.contains(readyMarker) {
+                    readyFulfilled = true
+                    hitReady = true
                 }
-                return false
+                if !markerFulfilled && text.contains(finalMarker) {
+                    markerFulfilled = true
+                    hitFinal = true
+                }
+                return (hitReady, hitFinal)
             }
 
             var byteCount: Int {
@@ -93,11 +100,17 @@ final class Track1CPTYRegressionTests: XCTestCase {
 
         let pty = PTYProcessController()
         let collector = OutputCollector()
+        let readyMarker = "__PTY_READY__"
         let marker = "__PTY_16KB_OK__"
+        let readyExp = expectation(description: "PTY interactive shell initializes and responds")
         let exp = expectation(description: "PTY drains >16KB write and executes trailing marker without deadlock")
 
         pty.onOutput = { chunk in
-            if collector.append(chunk, marker: marker) {
+            let hits = collector.append(chunk, readyMarker: readyMarker, finalMarker: marker)
+            if hits.ready {
+                readyExp.fulfill()
+            }
+            if hits.final {
                 exp.fulfill()
             }
         }
@@ -105,13 +118,17 @@ final class Track1CPTYRegressionTests: XCTestCase {
         try pty.start(workingDirectory: FileManager.default.temporaryDirectory, cols: 80, rows: 24)
         defer { pty.stop() }
 
-        // Build >16KB multi-line payload (each line < MAX_CANON 1024 bytes, total > 16KB >> TTYHOG)
-        let commentLine = "# " + String(repeating: "x", count: 80) + "\r"
-        let payload = String(repeating: commentLine, count: 220) + "printf '%s\\n' '\(marker)'\r"
+        // Wait for login shell startup before flooding the PTY so startup rc scripts / zle init cannot flush early input.
+        pty.write(Data("printf '%s\\n' '\(readyMarker)'\r".utf8))
+        wait(for: [readyExp], timeout: 10.0)
+
+        // Build >16KB multi-line payload using POSIX `:` no-op builtin (works in both zsh and bash without interactivecomments)
+        let noopLine = ": " + String(repeating: "x", count: 80) + "\r"
+        let payload = String(repeating: noopLine, count: 220) + "printf '%s\\n' '\(marker)'\r"
         XCTAssertGreaterThan(payload.utf8.count, 16_384)
         pty.write(Data(payload.utf8))
 
-        wait(for: [exp], timeout: 8.0)
+        wait(for: [exp], timeout: 10.0)
         XCTAssertGreaterThan(collector.byteCount, 0)
     }
 }
