@@ -11,6 +11,7 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
 
     private var titleCancellable: AnyCancellable?
     private var themeCancellable: AnyCancellable?
+    private var hasShutDown = false
     var onDidClose: ((IDEWindowController) -> Void)?
 
     init(
@@ -29,6 +30,10 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         )
         super.init()
 
+        // Critical: IDEWindowController owns `window` strongly via Swift ARC (not NSWindowController).
+        // Leaving NSWindow's default `isReleasedWhenClosed == true` causes AppKit to over-release
+        // the window in `AutoreleasePoolPage::releaseUntil` during close/quit (SIGSEGV).
+        window.isReleasedWhenClosed = false
         window.delegate = self
         workspace.hostWindow = window
         window.titleVisibility = .hidden
@@ -118,6 +123,12 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
     }
 
     func shutdownWindowResources() {
+        guard !hasShutDown else { return }
+        hasShutDown = true
+        titleCancellable?.cancel()
+        titleCancellable = nil
+        themeCancellable?.cancel()
+        themeCancellable = nil
         persistWindowGeometry()
         rootController.mainSplitController.shutdownTerminal()
         workspace.teardownResources()
@@ -132,7 +143,13 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         workspace.activeOverlay = .none
         shutdownWindowResources()
-        onDidClose?(self)
+        window.delegate = nil
+        let callback = onDidClose
+        onDidClose = nil
+        // Defer dropping the controller reference until AppKit finishes unwinding the close transaction.
+        DispatchQueue.main.async { [self] in
+            callback?(self)
+        }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -343,11 +360,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        themeCancellable?.cancel()
+        themeCancellable = nil
         if let systemAppearanceObserver {
             DistributedNotificationCenter.default().removeObserver(systemAppearanceObserver)
             self.systemAppearanceObserver = nil
         }
-        for controller in windowControllers {
+        let controllers = windowControllers
+        for controller in controllers {
+            controller.window.delegate = nil
             controller.shutdownWindowResources()
         }
         LSPManager.shared.shutdownAll()

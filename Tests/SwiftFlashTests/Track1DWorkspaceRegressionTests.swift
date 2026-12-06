@@ -240,4 +240,32 @@ final class Track1DWorkspaceRegressionTests: XCTestCase {
         )
         XCTAssertTrue(classified.git)
     }
+
+    @MainActor
+    func testIDEWindowControllerDisablesReleasedWhenClosedAndClosesCleanly() throws {
+        let dir = try makeTempDir("t1d-window-close")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "swiftflash-t1d-winclose-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let closedExp = expectation(description: "IDEWindowController notifies onDidClose asynchronously without over-releasing NSWindow")
+        var controller: IDEWindowController?
+
+        autoreleasepool {
+            let ws = WorkspaceState(initialURL: dir, userDefaults: defaults, restoreLastProjectIfNil: false)
+            let created = IDEWindowController(workspace: ws)
+            XCTAssertFalse(created.window.isReleasedWhenClosed)
+            created.onDidClose = { _ in
+                controller = nil
+                closedExp.fulfill()
+            }
+            controller = created
+            created.window.close()
+        }
+
+        wait(for: [closedExp], timeout: 3.0)
+        XCTAssertNil(controller)
+    }
 }
