@@ -18,6 +18,7 @@ struct CommandPaletteModalView: View {
     @State private var selectedIndex: Int = 0
     @State private var countBox = SwitcherCountBox()
     @State private var eventMonitor: Any?
+    @State private var discoveredScripts: [UserScriptItem] = []
     @FocusState private var isInputFocused: Bool
 
     private var allCommands: [PaletteCommand] {
@@ -440,8 +441,31 @@ struct CommandPaletteModalView: View {
                         ? L10n("status.formatOnSaveEnabled")
                         : L10n("status.formatOnSaveDisabled")
                 }
+            ),
+            PaletteCommand(
+                id: "scripts.openFolder",
+                title: L10n("scripts.menu.openFolder"),
+                category: "Scripts",
+                shortcut: "",
+                icon: "folder.badge.gearshape",
+                keywords: "user scripts folder open shell python swift",
+                action: {
+                    UserScriptRunner.openScriptsFolder()
+                }
             )
-        ]
+        ] + discoveredScripts.map { script in
+            PaletteCommand(
+                id: "scripts.run.\(script.id)",
+                title: L10n("scripts.command.runFormat", script.name),
+                category: "Scripts",
+                shortcut: "",
+                icon: "terminal",
+                keywords: "script user \(script.name) \(script.url.lastPathComponent)",
+                action: {
+                    workspace.runUserScript(script)
+                }
+            )
+        }
     }
 
     private var filteredCommands: [PaletteCommand] {
@@ -565,6 +589,7 @@ struct CommandPaletteModalView: View {
             .frame(maxHeight: .infinity, alignment: .top)
         }
         .onAppear {
+            discoveredScripts = UserScriptRunner.discoverScripts()
             query = ""
             selectedIndex = 0
             countBox.count = filteredCommands.count

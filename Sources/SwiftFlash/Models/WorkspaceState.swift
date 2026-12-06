@@ -58,6 +58,7 @@ struct EditorPaneHandlers {
     var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
     var runTestAtCursor: (() -> Void)?
     var gitDiffUpdated: (() -> Void)?
+    var selectedRange: (() -> NSRange)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -269,6 +270,10 @@ final class WorkspaceState: ObservableObject {
     var onReplaceAllTextInActiveEditor: ((String) -> Void)? {
         get { activePaneHandlers?.replaceAllText }
         set { setLegacyHandler(\.replaceAllText, newValue) }
+    }
+    var onGetSelectedRangeInActiveEditor: (() -> NSRange)? {
+        get { activePaneHandlers?.selectedRange }
+        set { setLegacyHandler(\.selectedRange, newValue) }
     }
     var onDiagnosticsUpdated: (() -> Void)? {
         get {
@@ -1998,5 +2003,161 @@ final class WorkspaceState: ObservableObject {
 
     func stopRunningTask() {
         taskRunner.stop()
+    }
+
+    // MARK: - User Scripts (Zero-Runtime)
+
+    @discardableResult
+    func runUserScript(_ script: UserScriptItem) -> Task<UserScriptExecutionResult?, Never> {
+        let targetTab = focusedTab
+        let targetTabID = targetTab?.id
+        let originalContent = targetTab?.content ?? ""
+        let originalNS = originalContent as NSString
+        let rawSel = onGetSelectedRangeInActiveEditor?()
+            ?? targetTabID.flatMap { tabViewStates[$0]?.selectedRange }
+            ?? NSRange(location: 0, length: 0)
+        let safeLoc = max(0, min(rawSel.location, originalNS.length))
+        let safeLen = max(0, min(rawSel.length, originalNS.length - safeLoc))
+        let clampedSelection = NSRange(location: safeLoc, length: safeLen)
+
+        let inputText: String
+        if clampedSelection.length > 0 {
+            inputText = originalNS.substring(with: clampedSelection)
+        } else {
+            inputText = originalContent
+        }
+
+        let filePath = targetTab?.url?.standardized.path
+        let workspaceRoot = rootURL
+        let cursorLine = max(1, editorStatus.cursorLine)
+
+        statusMessage = L10n("scripts.status.runningFormat", script.name)
+
+        return Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                UserScriptRunner.execute(
+                    script: script,
+                    inputText: inputText,
+                    filePath: filePath,
+                    workspaceRoot: workspaceRoot,
+                    cursorLine: cursorLine
+                )
+            }.value
+
+            guard let self else { return result }
+
+            if result.timedOut {
+                let errMsg = result.stderr.isEmpty ? L10n("scripts.status.timedOut") : result.stderr
+                self.taskRunner.showExternalOutput(
+                    title: script.name,
+                    stdout: result.stdout,
+                    stderr: errMsg,
+                    exitCode: result.exitCode,
+                    workspaceRoot: workspaceRoot
+                )
+                self.showBottomPanel(.run)
+                self.statusMessage = L10n("scripts.status.failedFormat", script.name, Int(result.exitCode))
+                return result
+            }
+
+            if result.exitCode != 0 {
+                self.taskRunner.showExternalOutput(
+                    title: script.name,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    exitCode: result.exitCode,
+                    workspaceRoot: workspaceRoot
+                )
+                self.showBottomPanel(.run)
+                self.statusMessage = L10n("scripts.status.failedFormat", script.name, Int(result.exitCode))
+                return result
+            }
+
+            switch script.outputMode {
+            case .replaceSelection:
+                if let tabID = targetTabID,
+                   let currentTab = self.openTabs.first(where: { $0.id == tabID }),
+                   currentTab.virtualKey == nil,
+                   currentTab.content == originalContent {
+                    if tabID == self.focusedTabID {
+                        if clampedSelection.length > 0, let replaceText = self.onReplaceTextInActiveEditor {
+                            replaceText(clampedSelection, result.stdout)
+                        } else if let replaceAll = self.onReplaceAllTextInActiveEditor {
+                            replaceAll(result.stdout)
+                        } else {
+                            self.replaceTabContentFallback(tabID: tabID, range: clampedSelection, replacement: result.stdout)
+                        }
+                    } else {
+                        self.replaceTabContentFallback(tabID: tabID, range: clampedSelection, replacement: result.stdout)
+                    }
+                    self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+                } else {
+                    self.taskRunner.showExternalOutput(
+                        title: script.name,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        exitCode: result.exitCode,
+                        workspaceRoot: workspaceRoot
+                    )
+                    self.showBottomPanel(.run)
+                    self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+                }
+
+            case .replaceAllText:
+                if let tabID = targetTabID,
+                   let currentTab = self.openTabs.first(where: { $0.id == tabID }),
+                   currentTab.virtualKey == nil,
+                   currentTab.content == originalContent {
+                    if tabID == self.focusedTabID, let replaceAll = self.onReplaceAllTextInActiveEditor {
+                        replaceAll(result.stdout)
+                    } else if let idx = self.openTabs.firstIndex(where: { $0.id == tabID }) {
+                        _ = self.openTabs[idx].updateBufferContent(result.stdout)
+                        self.openTabs[idx].externalReloadRevision += 1
+                    }
+                    self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+                } else {
+                    self.taskRunner.showExternalOutput(
+                        title: script.name,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        exitCode: result.exitCode,
+                        workspaceRoot: workspaceRoot
+                    )
+                    self.showBottomPanel(.run)
+                    self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+                }
+
+            case .appendToOutputPanel:
+                self.taskRunner.showExternalOutput(
+                    title: script.name,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    exitCode: result.exitCode,
+                    workspaceRoot: workspaceRoot
+                )
+                self.showBottomPanel(.run)
+                self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+
+            case .discard:
+                self.statusMessage = L10n("scripts.status.completedFormat", script.name)
+            }
+
+            return result
+        }
+    }
+
+    private func replaceTabContentFallback(tabID: UUID, range: NSRange, replacement: String) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let updated: String
+        if range.length > 0 {
+            let ns = openTabs[idx].content as NSString
+            let safeLoc = max(0, min(range.location, ns.length))
+            let safeLen = max(0, min(range.length, ns.length - safeLoc))
+            updated = ns.replacingCharacters(in: NSRange(location: safeLoc, length: safeLen), with: replacement)
+        } else {
+            updated = replacement
+        }
+        _ = openTabs[idx].updateBufferContent(updated)
+        openTabs[idx].externalReloadRevision += 1
     }
 }

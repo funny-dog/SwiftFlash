@@ -2649,6 +2649,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             gitDiffUpdated: { [weak view] in
                 view?.scheduleGitDiffHunksRefresh(debounceMs: 120)
+            },
+            selectedRange: { [weak view] in
+                view?.textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
             }
         )
         workspace.registerEditorHandlers(handlers, for: pane)

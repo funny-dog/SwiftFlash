@@ -142,4 +142,151 @@ final class Milestone4Tests: XCTestCase {
         )
         XCTAssertTrue(zigTokens.contains { $0.range == (zigCode as NSString).range(of: "pub") && $0.colorHex == palette.keywordHex })
     }
+
+    // MARK: - Task 4.2: CotEditor-style Zero-Runtime User Scripts
+
+    func testUserScriptOutputModeParsingAndDiscovery() throws {
+        XCTAssertEqual(
+            UserScriptRunner.parseOutputMode(from: "#!/bin/sh\n# %%%{SwiftFlashOutput=ReplaceSelection}%%%\ntr a-z A-Z\n"),
+            .replaceSelection
+        )
+        XCTAssertEqual(
+            UserScriptRunner.parseOutputMode(from: "// %%%{SwiftFlashOutput=ReplaceAllText}%%%\nprint(1)\n"),
+            .replaceAllText
+        )
+        XCTAssertEqual(
+            UserScriptRunner.parseOutputMode(from: "# %%%{SwiftFlashOutput=AppendToOutputPanel}%%%\necho hi\n"),
+            .appendToOutputPanel
+        )
+        XCTAssertEqual(
+            UserScriptRunner.parseOutputMode(from: "-- %%%{SwiftFlashOutput=Discard}%%%\n"),
+            .discard
+        )
+        // Default mode when directive is omitted
+        XCTAssertEqual(
+            UserScriptRunner.parseOutputMode(from: "#!/bin/sh\necho hello\n"),
+            .appendToOutputPanel
+        )
+
+        let dir = try makeTempDir("m4-t42-discover")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let execScript = dir.appendingPathComponent("Uppercase Selection.sh")
+        try "#!/bin/sh\n# %%%{SwiftFlashOutput=ReplaceSelection}%%%\ntr a-z A-Z\n"
+            .write(to: execScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execScript.path)
+
+        let pyScript = dir.appendingPathComponent("Analyze.py")
+        try "# %%%{SwiftFlashOutput=AppendToOutputPanel}%%%\nprint('ok')\n"
+            .write(to: pyScript, atomically: true, encoding: .utf8)
+
+        // Hidden file and non-executable plain text file should be ignored
+        let hidden = dir.appendingPathComponent(".hidden.sh")
+        try "#!/bin/sh\necho no\n".write(to: hidden, atomically: true, encoding: .utf8)
+        let readme = dir.appendingPathComponent("README.txt")
+        try "not a script".write(to: readme, atomically: true, encoding: .utf8)
+
+        let discovered = UserScriptRunner.discoverScripts(in: dir)
+        XCTAssertEqual(discovered.map(\.name), ["Analyze", "Uppercase Selection"])
+        XCTAssertEqual(discovered[0].outputMode, .appendToOutputPanel)
+        XCTAssertEqual(discovered[1].outputMode, .replaceSelection)
+    }
+
+    @MainActor
+    func testUserScriptExecutionPassesContextEnvReplacesSelectionWithUndoAndOutputsPanel() async throws {
+        let dir = try makeTempDir("m4-t42-exec")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("sample.swift")
+        let initialText = "let greeting = \"hello world\"\nlet nextLine = 42\n"
+        try initialText.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let suiteName = "swiftflash-m4-t42-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: defaults, restoreLastProjectIfNil: false)
+        ws.openFile(url: fileURL)
+        let tab = try XCTUnwrap(ws.activeTab)
+
+        let editor = HighPerformanceEditorContainerView(workspace: ws, pane: .primary)
+        editor.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        editor.syncWithTab(tab)
+        ws.registerEditorHandlers(
+            EditorPaneHandlers(
+                replaceText: { [weak editor] range, replacement in
+                    editor?.replaceRange(range, with: replacement)
+                },
+                replaceAllText: { [weak editor] newText in
+                    editor?.replaceEntireDocument(with: newText)
+                },
+                selectedRange: { [weak editor] in
+                    editor?.textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
+                }
+            ),
+            for: .primary
+        )
+
+        // Select `"hello world"` on line 1
+        let targetRange = (initialText as NSString).range(of: "hello world")
+        editor.textView.selectionManager.setSelectedRange(targetRange)
+        ws.editorStatus.cursorLine = 2
+
+        // 1. ReplaceSelection script: uppercases stdin and appends line number from env
+        let replaceScriptURL = dir.appendingPathComponent("UpperWithLine.sh")
+        let replaceScriptBody = """
+        #!/bin/sh
+        # %%%{SwiftFlashOutput=ReplaceSelection}%%%
+        printf '%s:L%s' "$(tr 'a-z' 'A-Z')" "$SWIFTFLASH_LINE"
+        """
+        try replaceScriptBody.write(to: replaceScriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: replaceScriptURL.path)
+
+        let replaceScript = UserScriptItem(
+            id: replaceScriptURL.path,
+            name: "UpperWithLine",
+            url: replaceScriptURL,
+            outputMode: .replaceSelection
+        )
+
+        let res1 = await ws.runUserScript(replaceScript).value
+        XCTAssertEqual(res1?.exitCode, 0)
+        XCTAssertEqual(editor.textView.string, "let greeting = \"HELLO WORLD:L2\"\nlet nextLine = 42\n")
+
+        // Verify single Undo (⌘Z) atomically restores the pre-script content
+        editor.textView._undoManager?.undo()
+        XCTAssertEqual(editor.textView.string, initialText)
+
+        // Move caret to line 2 (`let nextLine = 42`) and verify live cursorLine flows to SWIFTFLASH_LINE
+        let line2Range = (initialText as NSString).range(of: "nextLine")
+        editor.textView.selectionManager.setSelectedRange(NSRange(location: line2Range.location, length: 0))
+        ws.editorStatus.cursorLine = 2
+
+        // 2. AppendToOutputPanel script: verifies SWIFTFLASH_FILEPATH & SWIFTFLASH_WORKSPACE
+        let infoScriptURL = dir.appendingPathComponent("InspectEnv.sh")
+        let infoScriptBody = """
+        #!/bin/sh
+        # %%%{SwiftFlashOutput=AppendToOutputPanel}%%%
+        echo "FILE=$SWIFTFLASH_FILEPATH"
+        echo "WS=$SWIFTFLASH_WORKSPACE"
+        echo "LINE=$SWIFTFLASH_LINE"
+        """
+        try infoScriptBody.write(to: infoScriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: infoScriptURL.path)
+
+        let infoScript = UserScriptItem(
+            id: infoScriptURL.path,
+            name: "InspectEnv",
+            url: infoScriptURL,
+            outputMode: .appendToOutputPanel
+        )
+
+        let res2 = await ws.runUserScript(infoScript).value
+        XCTAssertEqual(res2?.exitCode, 0)
+        XCTAssertEqual(ws.bottomPanelTab, .run)
+        let outputJoined = ws.taskRunner.outputLines.map(\.text).joined(separator: "\n")
+        XCTAssertTrue(outputJoined.contains("FILE=\(fileURL.standardized.path)"))
+        XCTAssertTrue(outputJoined.contains("WS=\(dir.standardized.path)"))
+        XCTAssertTrue(outputJoined.contains("LINE=2"))
+    }
 }

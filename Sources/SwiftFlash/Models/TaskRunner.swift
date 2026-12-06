@@ -759,6 +759,61 @@ final class TaskRunnerState: ObservableObject {
         outputRevision &+= 1
     }
 
+    func showExternalOutput(
+        title: String,
+        stdout: String,
+        stderr: String,
+        exitCode: Int32,
+        workspaceRoot: URL
+    ) {
+        var appended: [TaskOutputLine] = [
+            TaskOutputLine(text: "▸ \(title)", isError: false, location: nil)
+        ]
+
+        if !stdout.isEmpty {
+            let lines = stdout.components(separatedBy: .newlines)
+            let trimmed = lines.last == "" ? Array(lines.dropLast()) : lines
+            for line in trimmed {
+                appended.append(
+                    TaskOutputLine(
+                        text: line,
+                        isError: false,
+                        location: OutputLocationParser.parseLocation(from: line, workspaceRoot: workspaceRoot)
+                    )
+                )
+            }
+        }
+
+        if !stderr.isEmpty {
+            let lines = stderr.components(separatedBy: .newlines)
+            let trimmed = lines.last == "" ? Array(lines.dropLast()) : lines
+            for line in trimmed {
+                appended.append(
+                    TaskOutputLine(
+                        text: line,
+                        isError: true,
+                        location: OutputLocationParser.parseLocation(from: line, workspaceRoot: workspaceRoot)
+                    )
+                )
+            }
+        }
+
+        appended.append(
+            TaskOutputLine(
+                text: L10n("runner.exitCodeFormat", Int(exitCode)),
+                isError: exitCode != 0,
+                location: nil
+            )
+        )
+
+        outputLines.append(contentsOf: appended)
+        if outputLines.count > 2500 {
+            outputLines.removeFirst(outputLines.count - 2500)
+        }
+        lastExitCode = exitCode
+        outputRevision &+= 1
+    }
+
     private func appendLines(_ newLines: [TaskOutputLine], for runToken: UUID) {
         guard activeRunToken == runToken, !newLines.isEmpty else { return }
         outputLines.append(contentsOf: newLines)

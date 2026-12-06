@@ -684,7 +684,15 @@ final class LocalizationManager: ObservableObject {
         "symbols.workspacePlaceholder": "Search symbols across workspace...",
         "symbols.workspaceEmpty": "No matching workspace symbols",
         "settings.section.communityThemes": "Community Themes",
-        "settings.theme.uninstallPlugin": "Uninstall Theme Plugin"
+        "settings.theme.uninstallPlugin": "Uninstall Theme Plugin",
+        "menu.scripts": "Scripts",
+        "scripts.menu.empty": "No User Scripts Found",
+        "scripts.menu.openFolder": "Open Scripts Folder",
+        "scripts.command.runFormat": "Run Script: %@",
+        "scripts.status.runningFormat": "Running script \"%@\"...",
+        "scripts.status.completedFormat": "Script \"%@\" completed",
+        "scripts.status.failedFormat": "Script \"%@\" failed (exit %d)",
+        "scripts.status.timedOut": "Script timed out"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -916,6 +924,14 @@ final class LocalizationManager: ObservableObject {
         "symbols.workspacePlaceholder": "搜索整个工作区中的类型与函数...",
         "symbols.workspaceEmpty": "未找到匹配的工作区符号",
         "settings.section.communityThemes": "社区主题插件",
-        "settings.theme.uninstallPlugin": "卸载主题插件"
+        "settings.theme.uninstallPlugin": "卸载主题插件",
+        "menu.scripts": "脚本",
+        "scripts.menu.empty": "未发现用户脚本",
+        "scripts.menu.openFolder": "打开脚本文件夹",
+        "scripts.command.runFormat": "运行脚本：%@",
+        "scripts.status.runningFormat": "正在运行脚本“%@”...",
+        "scripts.status.completedFormat": "脚本“%@”执行完成",
+        "scripts.status.failedFormat": "脚本“%@”执行失败（退出码 %d）",
+        "scripts.status.timedOut": "脚本执行超时"
     ]
 }

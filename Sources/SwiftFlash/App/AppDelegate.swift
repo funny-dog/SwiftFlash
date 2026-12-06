@@ -147,12 +147,13 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
 // MARK: - AppDelegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var windowControllers: [IDEWindowController] = []
     private var themeCancellable: AnyCancellable?
     private var systemAppearanceObserver: NSObjectProtocol?
     private var pendingOpenURLs: [URL] = []
     private var hasFinishedLaunching = false
+    private var scriptsMenu: NSMenu?
 
     private var activeController: IDEWindowController? {
         if let keyWin = NSApp.keyWindow,
@@ -570,6 +571,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(navigateBackAction(_:)),
              #selector(navigateForwardAction(_:)):
             return !isTerminalFocused && activeWorkspace != nil
+        case #selector(runUserScriptMenuAction(_:)):
+            return activeWorkspace != nil
         default:
             return true
         }
@@ -899,6 +902,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         runMenu.addItem(makeItem(L10n("menu.run.test"), action: #selector(testProjectAction(_:)), key: "u"))
         runMenu.addItem(makeItem(L10n("menu.run.stop"), action: #selector(stopTaskAction(_:)), key: "."))
 
+        // Scripts Menu (CotEditor-style zero-runtime user scripts, scanned on demand)
+        let scriptsMenuItem = NSMenuItem()
+        mainMenu.addItem(scriptsMenuItem)
+        let dynamicScriptsMenu = NSMenu(title: L10n("menu.scripts"))
+        dynamicScriptsMenu.delegate = self
+        scriptsMenuItem.submenu = dynamicScriptsMenu
+        self.scriptsMenu = dynamicScriptsMenu
+        rebuildScriptsMenu(dynamicScriptsMenu)
+
         // Window Menu
         let windowMenuItem = NSMenuItem()
         mainMenu.addItem(windowMenuItem)
@@ -917,5 +929,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             item.keyEquivalentModifierMask = [.command]
         }
         return item
+    }
+
+    // MARK: - Dynamic User Scripts Menu (NSMenuDelegate)
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === scriptsMenu {
+            rebuildScriptsMenu(menu)
+        }
+    }
+
+    private func rebuildScriptsMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let scripts = UserScriptRunner.discoverScripts()
+        if scripts.isEmpty {
+            let emptyItem = NSMenuItem(title: L10n("scripts.menu.empty"), action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        } else {
+            for script in scripts {
+                let item = NSMenuItem(
+                    title: script.name,
+                    action: #selector(runUserScriptMenuAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = script
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(NSMenuItem.separator())
+        let openFolderItem = NSMenuItem(
+            title: L10n("scripts.menu.openFolder"),
+            action: #selector(openScriptsFolderAction(_:)),
+            keyEquivalent: ""
+        )
+        openFolderItem.target = self
+        menu.addItem(openFolderItem)
+    }
+
+    @objc private func runUserScriptMenuAction(_ sender: NSMenuItem) {
+        guard let script = sender.representedObject as? UserScriptItem else { return }
+        activeWorkspace?.runUserScript(script)
+    }
+
+    @objc private func openScriptsFolderAction(_ sender: Any?) {
+        UserScriptRunner.openScriptsFolder()
     }
 }
