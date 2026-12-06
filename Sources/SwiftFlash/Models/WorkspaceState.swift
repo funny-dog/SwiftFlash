@@ -30,6 +30,7 @@ struct EditorPaneHandlers {
     var requestRename: (() -> Void)?
     var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
     var runTestAtCursor: (() -> Void)?
+    var gitDiffUpdated: (() -> Void)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -238,6 +239,15 @@ final class WorkspaceState: ObservableObject {
     var onRunTestAtCursorAction: (() -> Void)? {
         get { activePaneHandlers?.runTestAtCursor }
         set { setLegacyHandler(\.runTestAtCursor, newValue) }
+    }
+    var onGitDiffUpdated: (() -> Void)? {
+        get {
+            { [weak self] in
+                self?.paneHandlers[.primary]?.gitDiffUpdated?()
+                self?.paneHandlers[.secondary]?.gitDiffUpdated?()
+            }
+        }
+        set { setLegacyHandler(\.gitDiffUpdated, newValue) }
     }
 
     // Window / Chrome actions

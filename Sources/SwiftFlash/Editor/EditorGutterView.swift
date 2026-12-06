@@ -29,8 +29,16 @@ final class EditorGutterView: NSView {
             }
         }
     }
+    var gitDiffLines: [Int: GitGutterLineKind] = [:] {
+        didSet {
+            if oldValue != gitDiffLines {
+                needsDisplay = true
+            }
+        }
+    }
     var onToggleFoldLine: ((Int) -> Void)?
     var onRunTestAtLine: ((Int) -> Void)?
+    var onClickGitDiffLine: ((Int, NSPoint) -> Void)?
 
     var activeLineIndex: Int = 0 {
         didSet {
@@ -132,11 +140,19 @@ final class EditorGutterView: NSView {
                     onRunTestAtLine?(linePos.index)
                     return
                 }
+                if gitDiffLines[linePos.index] != nil, pt.x >= bounds.width - 7 {
+                    onClickGitDiffLine?(linePos.index, pt)
+                    return
+                }
                 if foldableLineStarts.contains(linePos.index) || foldedLineStarts.contains(linePos.index) {
                     if pt.x >= bounds.width - 18 {
                         onToggleFoldLine?(linePos.index)
                         return
                     }
+                }
+                if gitDiffLines[linePos.index] != nil, pt.x >= bounds.width - 18 {
+                    onClickGitDiffLine?(linePos.index, pt)
+                    return
                 }
                 break
             }
@@ -213,13 +229,38 @@ final class EditorGutterView: NSView {
             if isFolded || (isMouseInside && foldableLineStarts.contains(linePos.index)) {
                 drawFoldChevron(
                     collapsed: isFolded,
-                    centerX: bounds.width - 9.5,
+                    centerX: bounds.width - 10.5,
                     centerY: yInGutter + linePos.height / 2.0
                 )
+            }
+
+            if let diffKind = gitDiffLines[linePos.index] {
+                drawGitDiffMarker(kind: diffKind, yInGutter: yInGutter, lineHeight: linePos.height)
             }
         }
 
         context?.restoreGState()
+    }
+
+    private func drawGitDiffMarker(kind: GitGutterLineKind, yInGutter: CGFloat, lineHeight: CGFloat) {
+        let barX = bounds.width - 4.0
+        switch kind {
+        case .added:
+            ZedTheme.string.setFill()
+            NSRect(x: barX, y: yInGutter + 1, width: 2.5, height: max(2, lineHeight - 2)).fill()
+        case .modified:
+            ZedTheme.function.setFill()
+            NSRect(x: barX, y: yInGutter + 1, width: 2.5, height: max(2, lineHeight - 2)).fill()
+        case .deleted:
+            let path = NSBezierPath()
+            let baseY = yInGutter + lineHeight - 1
+            path.move(to: NSPoint(x: barX - 0.5, y: baseY - 3.5))
+            path.line(to: NSPoint(x: barX + 3.0, y: baseY))
+            path.line(to: NSPoint(x: barX - 0.5, y: baseY + 3.5))
+            path.close()
+            ZedTheme.attribute.setFill()
+            path.fill()
+        }
     }
 
     private func drawTestRunPlayTriangle(centerX: CGFloat, centerY: CGFloat) {

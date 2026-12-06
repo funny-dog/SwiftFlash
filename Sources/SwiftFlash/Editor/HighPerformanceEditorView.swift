@@ -445,6 +445,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var foldableRanges: [CodeFoldEngine.FoldRange] = []
     private var foldComputeTask: Task<Void, Never>?
     private var detectedSwiftTests: [SwiftTestTargetDescriptor] = []
+    private var gitDiffHunks: [GitDiffHunk] = []
+    private var gitDiffTask: Task<Void, Never>?
     private var pendingIncrementalChange: LSPContentChangeEvent?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
     private var highlightedRanges = IndexSet()
@@ -490,6 +492,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         self.gutterView.onRunTestAtLine = { [weak self] lineIndex in
             self?.runSwiftTest(atLine: lineIndex)
         }
+        self.gutterView.onClickGitDiffLine = { [weak self] lineIndex, pointInGutter in
+            self?.presentGitHunkMenu(forLine: lineIndex, atPointInGutter: pointInGutter)
+        }
         setupUI()
         setupObservers()
     }
@@ -503,6 +508,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         completionTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
+        gitDiffTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -511,6 +517,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         completionTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
+        gitDiffTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -722,7 +729,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                         if self.textView.bounds.contains(pt),
                            let offset = self.textView.layoutManager.textOffsetAtPoint(pt) {
                             DispatchQueue.main.async { [weak self] in
-                                self?.goToDefinition(atOffset: offset)
+                                guard let self else { return }
+                                if self.displayedTab?.virtualKey != nil && self.displayedTab?.language == .diff {
+                                    self.jumpFromVirtualDiff(atOffset: offset)
+                                } else {
+                                    self.goToDefinition(atOffset: offset)
+                                }
                             }
                         }
                     }
@@ -860,6 +872,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             // Return / Enter (36)
             if Int(event.keyCode) == 36 && modifiers.isDisjoint(with: [.command, .control, .option, .shift]) {
+                if self.displayedTab?.virtualKey != nil && self.displayedTab?.language == .diff {
+                    let offset = self.textView.selectionManager.textSelections.first?.range.location ?? 0
+                    self.jumpFromVirtualDiff(atOffset: offset)
+                    return nil
+                }
                 if self.textView.handleSmartNewline() {
                     return nil
                 }
@@ -1077,6 +1094,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             updateCursorStatus()
             highlightedRanges.removeAll()
             scheduleFoldableRangesRecompute(debounceMs: 0)
+            scheduleGitDiffHunksRefresh(debounceMs: 40)
             scheduleViewportHighlight(debounceMs: 0)
             if workspace?.focusedEditorPane == pane || workspace?.isSplitEditorActive != true {
                 focusEditor()
@@ -1224,6 +1242,130 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
         runSwiftTest(atLine: descriptor.lineIndex)
+    }
+
+    // MARK: - Gutter Git Diff Hunks & Virtual Diff Jump
+
+    func scheduleGitDiffHunksRefresh(debounceMs: UInt64 = 180) {
+        gitDiffTask?.cancel()
+        guard let workspace,
+              workspace.isGitRepository,
+              let tab = displayedTab,
+              tab.virtualKey == nil,
+              let fileURL = tab.url else {
+            gitDiffHunks = []
+            gutterView.gitDiffLines = [:]
+            return
+        }
+        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
+        let expectedTabID = tab.id
+
+        gitDiffTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let hunks = await Task.detached(priority: .utility) {
+                GitService.fetchFileDiffHunks(for: fileURL, repoTopLevel: repoTop)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.currentTabID == expectedTabID else { return }
+                self.gitDiffHunks = hunks
+                var lineMap: [Int: GitGutterLineKind] = [:]
+                for hunk in hunks {
+                    for lineIdx in hunk.affectedNewLineIndices {
+                        lineMap[lineIdx] = hunk.kind
+                    }
+                }
+                self.gutterView.gitDiffLines = lineMap
+            }
+        }
+    }
+
+    private func presentGitHunkMenu(forLine lineIndex: Int, atPointInGutter point: NSPoint) {
+        guard let workspace,
+              let tab = displayedTab,
+              let fileURL = tab.url,
+              let hunk = gitDiffHunks.first(where: { $0.affectedNewLineIndices.contains(lineIndex) }) else {
+            return
+        }
+        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
+        let stdTop = repoTop.resolvingSymlinksInPath().standardized.path
+        let stdFile = fileURL.resolvingSymlinksInPath().standardized.path
+        let prefix = stdTop.hasSuffix("/") ? stdTop : stdTop + "/"
+        guard stdFile.hasPrefix(prefix) else { return }
+        let relPath = String(stdFile.dropFirst(prefix.count))
+
+        let menu = NSMenu(title: L10n("git.hunk.menuTitle"))
+        activeCodeActionMenuTargets.removeAll()
+
+        let stageTarget = CodeActionMenuTarget { [weak self, weak workspace] in
+            Task.detached(priority: .userInitiated) {
+                let res = GitService.stageHunk(hunk, relativePath: relPath, in: repoTop)
+                await MainActor.run {
+                    guard let workspace else { return }
+                    if res.exitCode == 0 {
+                        workspace.statusMessage = L10n("git.hunk.staged")
+                        workspace.refreshGitMetadata()
+                        self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
+                    } else {
+                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
+                    }
+                }
+            }
+        }
+        activeCodeActionMenuTargets.append(stageTarget)
+        let stageItem = NSMenuItem(title: L10n("git.hunk.stage"), action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        stageItem.target = stageTarget
+        menu.addItem(stageItem)
+
+        let revertTarget = CodeActionMenuTarget { [weak self, weak workspace] in
+            Task.detached(priority: .userInitiated) {
+                let res = GitService.revertHunk(hunk, relativePath: relPath, in: repoTop)
+                await MainActor.run {
+                    guard let workspace else { return }
+                    if res.exitCode == 0 {
+                        if let data = try? Data(contentsOf: fileURL),
+                           let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
+                            if let idx = workspace.openTabs.firstIndex(where: { $0.id == tab.id }) {
+                                workspace.openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
+                                workspace.openTabs[idx].externalReloadRevision += 1
+                            }
+                        }
+                        workspace.statusMessage = L10n("git.hunk.reverted")
+                        workspace.refreshGitMetadata()
+                        self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
+                    } else {
+                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
+                    }
+                }
+            }
+        }
+        activeCodeActionMenuTargets.append(revertTarget)
+        let revertItem = NSMenuItem(title: L10n("git.hunk.revert"), action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        revertItem.target = revertTarget
+        menu.addItem(revertItem)
+
+        let ptInSelf = gutterView.convert(point, to: self)
+        menu.popUp(positioning: nil, at: ptInSelf, in: self)
+    }
+
+    private func jumpFromVirtualDiff(atOffset offset: Int) {
+        guard let workspace,
+              let storage = textView.textStorage else { return }
+        let lineIdx = textView.layoutManager.textLineForOffset(min(offset, storage.length))?.index ?? 0
+        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
+        guard let loc = GitService.parseDiffSourceLocation(
+            in: storage.string,
+            atLineIndex: lineIdx,
+            repoTopLevel: repoTop
+        ) else {
+            return
+        }
+        workspace.openFile(url: loc.url, atLine: loc.line, atColumn: loc.column, recordHistory: true, targetPane: pane)
     }
 
     func toggleFold(atLine lineIndex: Int) {
@@ -2344,6 +2486,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             runTestAtCursor: { [weak view] in
                 view?.runSwiftTestAtCursor()
+            },
+            gitDiffUpdated: { [weak view] in
+                view?.scheduleGitDiffHunksRefresh(debounceMs: 120)
             }
         )
         workspace.registerEditorHandlers(handlers, for: pane)

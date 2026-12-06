@@ -672,7 +672,12 @@ final class LocalizationManager: ObservableObject {
         "lsp.edit.appliedNamedFormat": "Applied \"%@\" (%d file(s))",
         "runner.swiftpmTargets": "SwiftPM Targets",
         "runner.noSwiftTestAtCursor": "No XCTest or @Test function found in this Swift file",
-        "command.runTestAtCursor": "Run Swift Test at Cursor"
+        "command.runTestAtCursor": "Run Swift Test at Cursor",
+        "git.hunk.menuTitle": "Git Hunk",
+        "git.hunk.stage": "Stage Hunk",
+        "git.hunk.revert": "Revert Hunk",
+        "git.hunk.staged": "Staged hunk",
+        "git.hunk.reverted": "Reverted hunk"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -892,6 +897,11 @@ final class LocalizationManager: ObservableObject {
         "lsp.edit.appliedNamedFormat": "已应用“%@”（%d 个文件）",
         "runner.swiftpmTargets": "SwiftPM 目标",
         "runner.noSwiftTestAtCursor": "当前 Swift 文件未检测到 XCTest 或 @Test 测试函数",
-        "command.runTestAtCursor": "运行光标处的 Swift 测试"
+        "command.runTestAtCursor": "运行光标处的 Swift 测试",
+        "git.hunk.menuTitle": "Git 变更块",
+        "git.hunk.stage": "暂存此变更块 (Stage Hunk)",
+        "git.hunk.revert": "撤销此变更块 (Revert Hunk)",
+        "git.hunk.staged": "已暂存该变更块",
+        "git.hunk.reverted": "已撤销该变更块"
     ]
 }

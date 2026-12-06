@@ -15,12 +15,68 @@ struct GitMetadataSnapshot: Sendable {
     let lastCommitSubject: String
     let aheadCount: Int
     let behindCount: Int
+    let includesDetails: Bool
+}
+
+enum GitGutterLineKind: Equatable, Sendable {
+    case added
+    case modified
+    case deleted
+}
+
+struct GitDiffHunk: Identifiable, Equatable, Sendable {
+    var id: String { "\(oldStart),\(oldCount)->\(newStart),\(newCount)" }
+    let oldStart: Int
+    let oldCount: Int
+    let newStart: Int
+    let newCount: Int
+    let headerLine: String
+    let bodyLines: [String]
+
+    var kind: GitGutterLineKind {
+        if oldCount == 0 && newCount > 0 { return .added }
+        if newCount == 0 && oldCount > 0 { return .deleted }
+        return .modified
+    }
+
+    /// 0-based line indices in the current buffer corresponding to this hunk.
+    var affectedNewLineIndices: ClosedRange<Int> {
+        if newCount <= 0 {
+            let anchor = max(0, newStart - 1)
+            return anchor...anchor
+        }
+        let start = max(0, newStart - 1)
+        return start...(start + newCount - 1)
+    }
+
+    func buildSingleHunkPatch(relativePath: String) -> String {
+        var lines: [String] = [
+            "diff --git a/\(relativePath) b/\(relativePath)",
+            "--- a/\(relativePath)",
+            "+++ b/\(relativePath)",
+            headerLine
+        ]
+        lines.append(contentsOf: bodyLines)
+        return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+struct GitPorcelainV2Result: Equatable, Sendable {
+    let branch: String
+    let headOID: String
+    let aheadCount: Int
+    let behindCount: Int
+    let changes: [GitChangedFileItem]
 }
 
 enum GitService {
+    static let maxDiffOutputBytes = 2 * 1024 * 1024
+
     static func runGit(
         _ arguments: [String],
         in directory: URL,
+        stdinData: Data? = nil,
+        maxStdoutBytes: Int? = nil,
         timeoutSeconds: TimeInterval = 20
     ) -> ProcessRunResult {
         ProcessRunner.run(
@@ -29,88 +85,98 @@ enum GitService {
             environment: ToolchainEnvironment.augmentedEnvironment(
                 extraVariables: [
                     "GIT_TERMINAL_PROMPT": "0",
-                    "GCM_INTERACTIVE": "never"
+                    "GCM_INTERACTIVE": "never",
+                    "GIT_OPTIONAL_LOCKS": "0"
                 ]
             ),
+            stdinData: stdinData,
+            maxStdoutBytes: maxStdoutBytes,
             timeoutSeconds: timeoutSeconds
         )
     }
 
-    static func fetchMetadataSnapshot(in root: URL) async -> GitMetadataSnapshot? {
-        let isRepoRes = runGit(["rev-parse", "--is-inside-work-tree"], in: root, timeoutSeconds: 8)
-        guard isRepoRes.exitCode == 0,
-              isRepoRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" else {
-            return nil
+    /// Lightweight single-process status query (`git --no-optional-locks status --porcelain=v2 --branch -uall`)
+    /// used for routine saves and FSEvents refreshes so saving a file spawns only 1 git process.
+    static func fetchLightStatusSnapshot(in root: URL, knownTopLevel: URL? = nil) -> GitMetadataSnapshot? {
+        let topLevel = knownTopLevel ?? root.resolvingSymlinksInPath().standardized
+        let res = runGit(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-uall"],
+            in: root,
+            timeoutSeconds: 12
+        )
+        guard res.exitCode == 0 else { return nil }
+        let parsed = parsePorcelainV2(res.stdout, repoTopLevel: topLevel)
+        return GitMetadataSnapshot(
+            repoTopLevel: topLevel,
+            branch: parsed.branch,
+            currentWorktreeName: parsed.branch,
+            worktrees: [],
+            branches: [],
+            changes: parsed.changes,
+            commitHistory: [],
+            lastCommitShortHash: parsed.headOID == "(initial)" ? "" : String(parsed.headOID.prefix(7)),
+            lastCommitSubject: "",
+            aheadCount: parsed.aheadCount,
+            behindCount: parsed.behindCount,
+            includesDetails: false
+        )
+    }
+
+    static func fetchMetadataSnapshot(in root: URL, includeDetails: Bool = true, knownTopLevel: URL? = nil) async -> GitMetadataSnapshot? {
+        if !includeDetails, let knownTopLevel {
+            return fetchLightStatusSnapshot(in: root, knownTopLevel: knownTopLevel)
         }
 
-        let topLevelRes = runGit(["rev-parse", "--show-toplevel"], in: root, timeoutSeconds: 8)
-        let repoTopLevel = topLevelRes.exitCode == 0
-            ? URL(fileURLWithPath: topLevelRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
-                .resolvingSymlinksInPath()
-                .standardized
-            : root.resolvingSymlinksInPath().standardized
+        let topLevelRes = runGit(["--no-optional-locks", "rev-parse", "--show-toplevel"], in: root, timeoutSeconds: 8)
+        guard topLevelRes.exitCode == 0 else { return nil }
+        let topStr = topLevelRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topStr.isEmpty else { return nil }
+        let repoTopLevel = URL(fileURLWithPath: topStr).resolvingSymlinksInPath().standardized
 
-        // Execute independent git queries concurrently instead of 9 serial subprocess launches.
-        async let headBranchTask = Task.detached(priority: .utility) {
-            let res = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: root, timeoutSeconds: 8)
-            var name = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if name == "HEAD" || name.isEmpty {
-                let shaRes = runGit(["rev-parse", "--short", "HEAD"], in: root, timeoutSeconds: 8)
-                let sha = shaRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                name = sha.isEmpty ? "HEAD" : sha
-            }
-            return name
+        if !includeDetails {
+            return fetchLightStatusSnapshot(in: root, knownTopLevel: repoTopLevel)
+        }
+
+        async let statusTask = Task.detached(priority: .utility) {
+            let res = runGit(
+                ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-uall"],
+                in: repoTopLevel,
+                timeoutSeconds: 12
+            )
+            return parsePorcelainV2(res.stdout, repoTopLevel: repoTopLevel)
         }.value
 
         async let worktreeTask = Task.detached(priority: .utility) {
-            let res = runGit(["worktree", "list", "--porcelain"], in: root, timeoutSeconds: 8)
+            let res = runGit(["--no-optional-locks", "worktree", "list", "--porcelain"], in: repoTopLevel, timeoutSeconds: 8)
             return parseWorktrees(res.stdout, currentRepoPath: repoTopLevel.path)
         }.value
 
         async let branchTask = Task.detached(priority: .utility) {
             let res = runGit(
-                ["branch", "-a", "--format=%(refname)|%(refname:short)|%(HEAD)|%(objectname:short)"],
-                in: root,
+                ["--no-optional-locks", "branch", "-a", "--format=%(refname)|%(refname:short)|%(HEAD)|%(objectname:short)"],
+                in: repoTopLevel,
                 timeoutSeconds: 8
             )
             return parseBranches(res.stdout)
         }.value
 
-        async let statusTask = Task.detached(priority: .utility) {
-            let res = runGit(["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], in: repoTopLevel, timeoutSeconds: 12)
-            return parseGitStatus(res.stdout, repoTopLevel: repoTopLevel)
-        }.value
-
         async let historyTask = Task.detached(priority: .utility) {
             let res = runGit(
-                ["log", "-n", "40", "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar"],
+                ["--no-optional-locks", "log", "-n", "40", "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar"],
                 in: repoTopLevel,
                 timeoutSeconds: 10
             )
             return res.exitCode == 0 ? parseCommitHistory(res.stdout) : []
         }.value
 
-        async let revListTask = Task.detached(priority: .utility) { () -> (Int, Int) in
-            let res = runGit(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], in: repoTopLevel, timeoutSeconds: 8)
-            guard res.exitCode == 0 else { return (0, 0) }
-            let counts = res.stdout
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(whereSeparator: { $0.isWhitespace })
-            if counts.count >= 2 {
-                return (Int(counts[0]) ?? 0, Int(counts[1]) ?? 0)
-            }
-            return (0, 0)
-        }.value
-
-        let (currentBranch, worktrees, branches, changes, history, aheadBehind) = await (
-            headBranchTask,
+        let (statusV2, worktrees, branches, history) = await (
+            statusTask,
             worktreeTask,
             branchTask,
-            statusTask,
-            historyTask,
-            revListTask
+            historyTask
         )
 
+        let currentBranch = statusV2.branch.isEmpty ? "HEAD" : statusV2.branch
         let resolvedWorktreeName: String = {
             if let activeWT = worktrees.first(where: { $0.isCurrent }) {
                 if worktrees.first?.id == activeWT.id {
@@ -127,13 +193,268 @@ enum GitService {
             currentWorktreeName: resolvedWorktreeName,
             worktrees: worktrees,
             branches: branches,
-            changes: changes,
+            changes: statusV2.changes,
             commitHistory: history,
-            lastCommitShortHash: history.first?.shortHash ?? "",
+            lastCommitShortHash: history.first?.shortHash ?? (statusV2.headOID == "(initial)" ? "" : String(statusV2.headOID.prefix(7))),
             lastCommitSubject: history.first?.subject ?? "",
-            aheadCount: aheadBehind.0,
-            behindCount: aheadBehind.1
+            aheadCount: statusV2.aheadCount,
+            behindCount: statusV2.behindCount,
+            includesDetails: true
         )
+    }
+
+    static func parsePorcelainV2(_ output: String, repoTopLevel: URL) -> GitPorcelainV2Result {
+        var branch = "HEAD"
+        var headOID = "(initial)"
+        var ahead = 0
+        var behind = 0
+        var items: [GitChangedFileItem] = []
+
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(rawLine)
+            if line.hasPrefix("# branch.oid ") {
+                headOID = String(line.dropFirst("# branch.oid ".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("# branch.head ") {
+                let rawHead = String(line.dropFirst("# branch.head ".count)).trimmingCharacters(in: .whitespaces)
+                if rawHead == "(detached)" {
+                    branch = headOID == "(initial)" ? "HEAD" : String(headOID.prefix(7))
+                } else if !rawHead.isEmpty {
+                    branch = rawHead
+                }
+            } else if line.hasPrefix("# branch.ab ") {
+                let parts = line.dropFirst("# branch.ab ".count).split(whereSeparator: { $0.isWhitespace })
+                for token in parts {
+                    if token.hasPrefix("+"), let n = Int(token.dropFirst()) {
+                        ahead = n
+                    } else if token.hasPrefix("-"), let n = Int(token.dropFirst()) {
+                        behind = n
+                    }
+                }
+            } else if line.hasPrefix("1 ") || line.hasPrefix("2 ") || line.hasPrefix("u ") {
+                let isRename = line.hasPrefix("2 ")
+                let isUnmerged = line.hasPrefix("u ")
+                let fieldCount = isUnmerged ? 10 : (isRename ? 9 : 8)
+                let fields = line.split(separator: " ", maxSplits: fieldCount, omittingEmptySubsequences: false)
+                guard fields.count > fieldCount else { continue }
+                let xy = String(fields[1])
+                let x = xy.first.map { $0 == "." ? " " : String($0) } ?? " "
+                let y = xy.dropFirst().first.map { $0 == "." ? " " : String($0) } ?? " "
+                var rawPath = String(fields[fieldCount])
+                if isRename, let tabIdx = rawPath.firstIndex(of: "\t") {
+                    rawPath = String(rawPath[..<tabIdx])
+                }
+                let relPath = unquoteGitPath(rawPath)
+                let isStaged = x != " " && x != "!"
+                let hasUnstaged = y != " " && y != "!"
+                let displayStatus: String
+                if isUnmerged || x == "U" || y == "U" {
+                    displayStatus = "!"
+                } else if y != " " {
+                    displayStatus = y
+                } else {
+                    displayStatus = x
+                }
+                let fileURL = repoTopLevel.appendingPathComponent(relPath)
+                items.append(GitChangedFileItem(
+                    id: relPath,
+                    url: fileURL,
+                    relativePath: relPath,
+                    fileName: (relPath as NSString).lastPathComponent,
+                    indexStatus: x,
+                    worktreeStatus: y,
+                    isStaged: isStaged,
+                    hasUnstagedChanges: hasUnstaged,
+                    isUntracked: false,
+                    displayStatus: displayStatus
+                ))
+            } else if line.hasPrefix("? ") {
+                let relPath = unquoteGitPath(String(line.dropFirst(2)))
+                let fileURL = repoTopLevel.appendingPathComponent(relPath)
+                items.append(GitChangedFileItem(
+                    id: relPath,
+                    url: fileURL,
+                    relativePath: relPath,
+                    fileName: (relPath as NSString).lastPathComponent,
+                    indexStatus: "?",
+                    worktreeStatus: "?",
+                    isStaged: false,
+                    hasUnstagedChanges: true,
+                    isUntracked: true,
+                    displayStatus: "?"
+                ))
+            }
+        }
+
+        if branch == "(detached)" {
+            branch = headOID == "(initial)" ? "HEAD" : String(headOID.prefix(7))
+        }
+        return GitPorcelainV2Result(
+            branch: branch,
+            headOID: headOID,
+            aheadCount: ahead,
+            behindCount: behind,
+            changes: items
+        )
+    }
+
+    // MARK: - Gutter Unified-Zero Diff Hunks & Virtual Diff Jump
+
+    private static let hunkHeaderRegex = try! NSRegularExpression(
+        pattern: #"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"#
+    )
+
+    static func parseUnifiedZeroDiff(_ diffOutput: String) -> [GitDiffHunk] {
+        guard !diffOutput.isEmpty else { return [] }
+        let lines = diffOutput.components(separatedBy: "\n")
+        var hunks: [GitDiffHunk] = []
+
+        var curOldStart = 0
+        var curOldCount = 0
+        var curNewStart = 0
+        var curNewCount = 0
+        var curHeader: String?
+        var curBody: [String] = []
+
+        func flushHunk() {
+            if let header = curHeader {
+                hunks.append(GitDiffHunk(
+                    oldStart: curOldStart,
+                    oldCount: curOldCount,
+                    newStart: curNewStart,
+                    newCount: curNewCount,
+                    headerLine: header,
+                    bodyLines: curBody
+                ))
+                curHeader = nil
+                curBody = []
+            }
+        }
+
+        for line in lines {
+            if line.hasPrefix("@@ ") {
+                flushHunk()
+                let ns = line as NSString
+                let full = NSRange(location: 0, length: ns.length)
+                if let m = hunkHeaderRegex.firstMatch(in: line, range: full) {
+                    curOldStart = Int(ns.substring(with: m.range(at: 1))) ?? 0
+                    curOldCount = m.range(at: 2).location != NSNotFound ? (Int(ns.substring(with: m.range(at: 2))) ?? 1) : 1
+                    curNewStart = Int(ns.substring(with: m.range(at: 3))) ?? 0
+                    curNewCount = m.range(at: 4).location != NSNotFound ? (Int(ns.substring(with: m.range(at: 4))) ?? 1) : 1
+                    curHeader = line
+                }
+            } else if curHeader != nil {
+                if line.hasPrefix("+") || line.hasPrefix("-") || line.hasPrefix("\\") || line.hasPrefix(" ") {
+                    curBody.append(line)
+                } else if line.hasPrefix("diff --git ") {
+                    flushHunk()
+                }
+            }
+        }
+        flushHunk()
+        return hunks
+    }
+
+    static func fetchFileDiffHunks(for fileURL: URL, repoTopLevel: URL) -> [GitDiffHunk] {
+        let stdTop = repoTopLevel.resolvingSymlinksInPath().standardized.path
+        let stdFile = fileURL.resolvingSymlinksInPath().standardized.path
+        let prefix = stdTop.hasSuffix("/") ? stdTop : stdTop + "/"
+        guard stdFile.hasPrefix(prefix) else { return [] }
+        let relPath = String(stdFile.dropFirst(prefix.count))
+
+        var res = runGit(
+            ["--no-optional-locks", "diff", "-U0", "HEAD", "--", relPath],
+            in: repoTopLevel,
+            maxStdoutBytes: maxDiffOutputBytes,
+            timeoutSeconds: 8
+        )
+        if res.exitCode != 0 {
+            res = runGit(
+                ["--no-optional-locks", "diff", "-U0", "--", relPath],
+                in: repoTopLevel,
+                maxStdoutBytes: maxDiffOutputBytes,
+                timeoutSeconds: 8
+            )
+        }
+        guard res.exitCode == 0 else { return [] }
+        return parseUnifiedZeroDiff(res.stdout)
+    }
+
+    static func stageHunk(_ hunk: GitDiffHunk, relativePath: String, in repoTopLevel: URL) -> ProcessRunResult {
+        let patch = hunk.buildSingleHunkPatch(relativePath: relativePath)
+        return runGit(
+            ["apply", "--cached", "--unidiff-zero", "-"],
+            in: repoTopLevel,
+            stdinData: Data(patch.utf8),
+            timeoutSeconds: 10
+        )
+    }
+
+    static func revertHunk(_ hunk: GitDiffHunk, relativePath: String, in repoTopLevel: URL) -> ProcessRunResult {
+        let patch = hunk.buildSingleHunkPatch(relativePath: relativePath)
+        return runGit(
+            ["apply", "-R", "--unidiff-zero", "-"],
+            in: repoTopLevel,
+            stdinData: Data(patch.utf8),
+            timeoutSeconds: 10
+        )
+    }
+
+    /// Resolves a line inside a unified diff buffer back to its source file URL and 1-based line number.
+    static func parseDiffSourceLocation(
+        in diffText: String,
+        atLineIndex targetLineIndex: Int,
+        repoTopLevel: URL
+    ) -> ParsedOutputLocation? {
+        let lines = diffText.components(separatedBy: "\n")
+        guard targetLineIndex >= 0, targetLineIndex < lines.count else { return nil }
+
+        var currentFileRelPath: String?
+        var currentNewLine: Int?
+
+        for idx in 0...targetLineIndex {
+            let line = lines[idx]
+            if line.hasPrefix("+++ b/") {
+                currentFileRelPath = unquoteGitPath(String(line.dropFirst("+++ b/".count)))
+                currentNewLine = nil
+            } else if line.hasPrefix("+++ ") {
+                let raw = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if raw != "/dev/null" {
+                    currentFileRelPath = unquoteGitPath(raw)
+                }
+                currentNewLine = nil
+            } else if line.hasPrefix("@@ ") {
+                let ns = line as NSString
+                let full = NSRange(location: 0, length: ns.length)
+                if let m = hunkHeaderRegex.firstMatch(in: line, range: full),
+                   let start = Int(ns.substring(with: m.range(at: 3))) {
+                    currentNewLine = max(1, start)
+                    if idx == targetLineIndex, let rel = currentFileRelPath {
+                        let url = repoTopLevel.appendingPathComponent(rel).standardized
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            return ParsedOutputLocation(url: url, line: max(1, start), column: 1)
+                        }
+                    }
+                }
+            } else if let lineNum = currentNewLine {
+                if idx == targetLineIndex {
+                    guard let rel = currentFileRelPath else { return nil }
+                    let url = repoTopLevel.appendingPathComponent(rel).standardized
+                    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                    return ParsedOutputLocation(url: url, line: max(1, lineNum), column: 1)
+                }
+                if line.hasPrefix("+") || line.hasPrefix(" ") {
+                    currentNewLine = lineNum + 1
+                }
+            }
+        }
+
+        if let rel = currentFileRelPath {
+            let url = repoTopLevel.appendingPathComponent(rel).standardized
+            if FileManager.default.fileExists(atPath: url.path) {
+                return ParsedOutputLocation(url: url, line: max(1, currentNewLine ?? 1), column: 1)
+            }
+        }
+        return nil
     }
 
     static func parseWorktrees(_ output: String, currentRepoPath: String) -> [GitWorktreeItem] {
@@ -326,11 +647,20 @@ extension WorkspaceState {
         }
     }
 
-    func refreshGitMetadata() {
+    func refreshGitMetadata(includeDetails: Bool? = nil) {
         gitMetadataTask?.cancel()
         let root = rootURL.standardized
+        let shouldFetchDetails = includeDetails
+            ?? ((isSidebarVisible && sidebarMode == .git)
+                || activeOverlay == .branchSwitcher
+                || activeOverlay == .worktreeSwitcher)
+        let knownTopLevel = gitRepoTopLevel
         gitMetadataTask = Task.detached(priority: .utility) {
-            let snapshot = await GitService.fetchMetadataSnapshot(in: root)
+            let snapshot = await GitService.fetchMetadataSnapshot(
+                in: root,
+                includeDetails: shouldFetchDetails,
+                knownTopLevel: knownTopLevel
+            )
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
@@ -348,20 +678,31 @@ extension WorkspaceState {
                     self.lastCommitShortHash = ""
                     self.gitAheadCount = 0
                     self.gitBehindCount = 0
+                    self.onGitDiffUpdated?()
                     return
                 }
                 self.isGitRepository = true
                 self.gitRepoTopLevel = snapshot.repoTopLevel
                 self.gitBranch = snapshot.branch
-                self.currentWorktreeName = snapshot.currentWorktreeName
-                self.gitWorktrees = snapshot.worktrees
-                self.gitBranches = snapshot.branches
                 self.gitChanges = snapshot.changes
-                self.gitCommitHistory = snapshot.commitHistory
-                self.lastCommitShortHash = snapshot.lastCommitShortHash
-                self.lastCommitSubject = snapshot.lastCommitSubject
                 self.gitAheadCount = snapshot.aheadCount
                 self.gitBehindCount = snapshot.behindCount
+                if snapshot.includesDetails {
+                    self.currentWorktreeName = snapshot.currentWorktreeName
+                    self.gitWorktrees = snapshot.worktrees
+                    self.gitBranches = snapshot.branches
+                    self.gitCommitHistory = snapshot.commitHistory
+                    self.lastCommitShortHash = snapshot.lastCommitShortHash
+                    self.lastCommitSubject = snapshot.lastCommitSubject
+                } else {
+                    if self.currentWorktreeName.isEmpty || self.currentWorktreeName == "main" {
+                        self.currentWorktreeName = snapshot.branch
+                    }
+                    if self.lastCommitShortHash.isEmpty {
+                        self.lastCommitShortHash = snapshot.lastCommitShortHash
+                    }
+                }
+                self.onGitDiffUpdated?()
             }
         }
     }
@@ -774,24 +1115,24 @@ extension WorkspaceState {
             var diffChunks: [String] = []
             if let item {
                 if item.isUntracked {
-                    let res = GitService.runGit(["diff", "--no-index", "--", "/dev/null", item.relativePath], in: repoDir)
+                    let res = GitService.runGit(["--no-optional-locks", "diff", "--no-index", "--", "/dev/null", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
                 } else if hasHead {
-                    let res = GitService.runGit(["diff", "HEAD", "--", item.relativePath], in: repoDir)
+                    let res = GitService.runGit(["--no-optional-locks", "diff", "HEAD", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
                 } else {
-                    let staged = GitService.runGit(["diff", "--cached", "--", item.relativePath], in: repoDir)
-                    let unstaged = GitService.runGit(["diff", "--", item.relativePath], in: repoDir)
+                    let staged = GitService.runGit(["--no-optional-locks", "diff", "--cached", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
+                    let unstaged = GitService.runGit(["--no-optional-locks", "diff", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !staged.stdout.isEmpty { diffChunks.append(staged.stdout) }
                     if !unstaged.stdout.isEmpty { diffChunks.append(unstaged.stdout) }
                 }
             } else {
                 if hasHead {
-                    let res = GitService.runGit(["diff", "HEAD"], in: repoDir)
+                    let res = GitService.runGit(["--no-optional-locks", "diff", "HEAD"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
                 } else {
-                    let staged = GitService.runGit(["diff", "--cached"], in: repoDir)
-                    let unstaged = GitService.runGit(["diff"], in: repoDir)
+                    let staged = GitService.runGit(["--no-optional-locks", "diff", "--cached"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
+                    let unstaged = GitService.runGit(["--no-optional-locks", "diff"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !staged.stdout.isEmpty { diffChunks.append(staged.stdout) }
                     if !unstaged.stdout.isEmpty { diffChunks.append(unstaged.stdout) }
                 }
@@ -800,7 +1141,7 @@ extension WorkspaceState {
                     // Cap untracked diff size so binary files don't blow up editor memory.
                     let fileSize = (try? untracked.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                     guard fileSize <= 1_000_000 else { continue }
-                    let res = GitService.runGit(["diff", "--no-index", "--", "/dev/null", untracked.relativePath], in: repoDir)
+                    let res = GitService.runGit(["--no-optional-locks", "diff", "--no-index", "--", "/dev/null", untracked.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
                     if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
                 }
             }
@@ -825,7 +1166,12 @@ extension WorkspaceState {
         let expectedRoot = rootURL.standardized.path
 
         Task.detached(priority: .userInitiated) {
-            let res = GitService.runGit(["show", "--stat", "--patch", commitHash], in: repoDir, timeoutSeconds: 20)
+            let res = GitService.runGit(
+                ["--no-optional-locks", "show", "--stat", "--patch", commitHash],
+                in: repoDir,
+                maxStdoutBytes: GitService.maxDiffOutputBytes,
+                timeoutSeconds: 20
+            )
             await MainActor.run { [weak self] in
                 guard let self, self.rootURL.standardized.path == expectedRoot else { return }
                 if res.exitCode == 0, !res.stdout.isEmpty {

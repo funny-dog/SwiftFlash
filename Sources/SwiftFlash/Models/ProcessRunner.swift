@@ -173,6 +173,8 @@ enum ProcessRunner {
         arguments: [String],
         currentDirectoryURL: URL? = nil,
         environment: [String: String]? = nil,
+        stdinData: Data? = nil,
+        maxStdoutBytes: Int? = nil,
         timeoutSeconds: TimeInterval? = nil
     ) -> ProcessRunResult {
         let process = Process()
@@ -187,7 +189,15 @@ enum ProcessRunner {
 
         let outPipe = Pipe()
         let errPipe = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        let inPipe: Pipe?
+        if stdinData != nil {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            inPipe = pipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            inPipe = nil
+        }
         process.standardOutput = outPipe
         process.standardError = errPipe
 
@@ -203,6 +213,17 @@ enum ProcessRunner {
         }
         try? outPipe.fileHandleForWriting.close()
         try? errPipe.fileHandleForWriting.close()
+        if let inPipe, let stdinData {
+            try? inPipe.fileHandleForReading.close()
+            let writeHandle = inPipe.fileHandleForWriting
+            _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
+            DispatchQueue.global(qos: .userInitiated).async {
+                if !stdinData.isEmpty {
+                    try? writeHandle.write(contentsOf: stdinData)
+                }
+                try? writeHandle.close()
+            }
+        }
 
         final class Box: @unchecked Sendable {
             private let lock = NSLock()
@@ -242,8 +263,32 @@ enum ProcessRunner {
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            let data = outHandle.readDataToEndOfFile()
-            box.setStdout(data)
+            if let limit = maxStdoutBytes, limit > 0 {
+                var collected = Data()
+                var truncated = false
+                while true {
+                    let chunk = (try? outHandle.read(upToCount: 65_536)) ?? Data()
+                    if chunk.isEmpty { break }
+                    if !truncated {
+                        let remaining = limit - collected.count
+                        if remaining <= 0 {
+                            truncated = true
+                        } else if chunk.count <= remaining {
+                            collected.append(chunk)
+                        } else {
+                            collected.append(chunk.prefix(remaining))
+                            truncated = true
+                        }
+                    }
+                }
+                if truncated {
+                    collected.append(Data("\n... [Output truncated at \(limit / (1024 * 1024)) MB limit]\n".utf8))
+                }
+                box.setStdout(collected)
+            } else {
+                let data = outHandle.readDataToEndOfFile()
+                box.setStdout(data)
+            }
             group.leave()
         }
 
