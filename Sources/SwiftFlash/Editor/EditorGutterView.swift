@@ -32,10 +32,58 @@ final class EditorGutterView: NSView {
         }
     }
 
+    private struct CachedLineNumberGlyph {
+        let ctLine: CTLine
+        let width: CGFloat
+        let ascent: CGFloat
+        let descent: CGFloat
+    }
+
     private var gutterFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private var activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
     private var isMouseInside = false
     private var trackingArea: NSTrackingArea?
+    private var lineNumberCache: [Int: CachedLineNumberGlyph] = [:]
+    private var activeLineNumberCache: [Int: CachedLineNumberGlyph] = [:]
+    private var cachedThemeID: String = ""
+
+    func invalidateLineNumberCache() {
+        lineNumberCache.removeAll(keepingCapacity: true)
+        activeLineNumberCache.removeAll(keepingCapacity: true)
+    }
+
+    private func cachedGlyph(forLineNumber lineNumber: Int, isCurrent: Bool) -> CachedLineNumberGlyph {
+        let themeKey = ThemeManager.shared.currentThemeID.rawValue
+        if themeKey != cachedThemeID {
+            cachedThemeID = themeKey
+            invalidateLineNumberCache()
+        }
+        if isCurrent {
+            if let hit = activeLineNumberCache[lineNumber] { return hit }
+            if activeLineNumberCache.count > 256 { activeLineNumberCache.removeAll(keepingCapacity: true) }
+        } else {
+            if let hit = lineNumberCache[lineNumber] { return hit }
+            if lineNumberCache.count > 2048 { lineNumberCache.removeAll(keepingCapacity: true) }
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: isCurrent ? activeGutterFont : gutterFont,
+            .foregroundColor: isCurrent ? ZedTheme.gutterActiveText : ZedTheme.gutterText
+        ]
+        let attrStr = NSAttributedString(string: "\(lineNumber)", attributes: attrs)
+        let ctLine = CTLineCreateWithAttributedString(attrStr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+        let glyph = CachedLineNumberGlyph(ctLine: ctLine, width: width, ascent: ascent, descent: descent)
+        if isCurrent {
+            activeLineNumberCache[lineNumber] = glyph
+        } else {
+            lineNumberCache[lineNumber] = glyph
+        }
+        return glyph
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -88,6 +136,7 @@ final class EditorGutterView: NSView {
         let size = max(10, editorSize - 1.5)
         gutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
         activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+        invalidateLineNumberCache()
         needsDisplay = true
     }
 
@@ -136,24 +185,13 @@ final class EditorGutterView: NSView {
                 NSBezierPath(ovalIn: dotRect).fill()
             }
 
-            let label = "\(linePos.index + 1)"
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: isCurrent ? activeGutterFont : gutterFont,
-                .foregroundColor: isCurrent ? ZedTheme.gutterActiveText : ZedTheme.gutterText
-            ]
-            let attrStr = NSAttributedString(string: label, attributes: attrs)
-            let ctLine = CTLineCreateWithAttributedString(attrStr)
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            var leading: CGFloat = 0
-            let textWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
-
+            let glyph = cachedGlyph(forLineNumber: linePos.index + 1, isCurrent: isCurrent)
             if let context {
                 context.saveGState()
-                let baselineY = yInGutter + (linePos.height + ascent - descent) / 2.0
+                let baselineY = yInGutter + (linePos.height + glyph.ascent - glyph.descent) / 2.0
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-                context.textPosition = CGPoint(x: bounds.width - 18 - textWidth, y: baselineY)
-                CTLineDraw(ctLine, context)
+                context.textPosition = CGPoint(x: bounds.width - 18 - glyph.width, y: baselineY)
+                CTLineDraw(glyph.ctLine, context)
                 context.restoreGState()
             }
 

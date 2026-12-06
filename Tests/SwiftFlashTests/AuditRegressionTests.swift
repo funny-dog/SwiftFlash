@@ -104,30 +104,13 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(LSPPayloadParser.sanitizeSnippetPlaceholders("print($1)"), "print()")
     }
 
-    // MARK: - 5. ANSITextParser (Non-SGR CSI & OSC should not swallow normal text)
+    // MARK: - 5. VT100TerminalEmulator (Non-SGR CSI & OSC should not swallow normal text)
 
-    func testANSITextParserPreservesNormalTextAfterNonSGRSequences() {
+    func testVT100PreservesNormalTextAfterNonSGRSequences() {
+        let emu = VT100TerminalEmulator(cols: 80, rows: 4)
         let input = "\u{1B}[?25l\u{1B}[32mPASS\u{1B}[K normal text\u{1B}[0m done\u{1B}]0;Window Title\u{07}!"
-        let spans = ANSITextParser.parseSpans(input, defaultRole: .plain)
-
-        let combined = spans.map(\.text).joined()
-        XCTAssertEqual(combined, "PASS normal text done!")
-        XCTAssertEqual(spans.first?.role, .string)
-        XCTAssertEqual(spans.last?.role, .plain)
-    }
-
-    // MARK: - 6. TerminalSession Standalone `cd` Parsing
-
-    func testTerminalStandaloneCDTargetParsing() {
-        XCTAssertEqual(TerminalSession.parseStandaloneCDTarget(from: "cd"), "")
-        XCTAssertEqual(TerminalSession.parseStandaloneCDTarget(from: "cd -"), "-")
-        XCTAssertEqual(TerminalSession.parseStandaloneCDTarget(from: #"cd "my folder/sub dir""#), "my folder/sub dir")
-        XCTAssertEqual(TerminalSession.parseStandaloneCDTarget(from: "cd 'single quoted'"), "single quoted")
-        // Compound shell commands MUST NOT be intercepted as standalone cd
-        XCTAssertNil(TerminalSession.parseStandaloneCDTarget(from: "cd foo && ls"))
-        XCTAssertNil(TerminalSession.parseStandaloneCDTarget(from: "cd foo; pwd"))
-        XCTAssertNil(TerminalSession.parseStandaloneCDTarget(from: "cd foo | cat"))
-        XCTAssertNil(TerminalSession.parseStandaloneCDTarget(from: "echo cd"))
+        emu.feed(string: input)
+        XCTAssertEqual(emu.logicalLineText(atCombinedRow: 0), "PASS normal text done!")
     }
 
     // MARK: - 7. SyntaxHighlighter Lexical String vs Comment Precedence

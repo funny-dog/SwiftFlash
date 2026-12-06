@@ -372,6 +372,64 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         return Self.makeBlankRow(cols: cols)
     }
 
+    /// Extracts the full logical line around `combinedRow`, stitching adjacent soft-wrapped rows
+    /// (rows whose final column contains a non-space cell) so long file paths wrapped across
+    /// narrow terminal panes remain clickable for `Cmd+Click` jump-to-source.
+    func logicalLineText(atCombinedRow combinedRow: Int) -> String {
+        let total = totalHistoryRows
+        guard total > 0, combinedRow >= 0, combinedRow < total else { return "" }
+
+        func rowFilledToRightEdge(_ rowCells: [TerminalCell]) -> Bool {
+            guard rowCells.count >= cols, let last = rowCells.last else { return false }
+            if last.width == 0 {
+                return rowCells.count >= 2 && rowCells[rowCells.count - 2].char != " "
+            }
+            return last.char != " "
+        }
+
+        func rawRowString(_ rowCells: [TerminalCell], trimTrailingSpaces: Bool) -> String {
+            var s = ""
+            s.reserveCapacity(rowCells.count)
+            for cell in rowCells where cell.width != 0 {
+                s.append(cell.char)
+            }
+            if trimTrailingSpaces {
+                while s.last == " " { s.removeLast() }
+            }
+            return s
+        }
+
+        var startRow = combinedRow
+        var backSteps = 0
+        while startRow > 0 && backSteps < 4 {
+            let prev = rowAtCombinedIndex(startRow - 1)
+            if rowFilledToRightEdge(prev) {
+                startRow -= 1
+                backSteps += 1
+            } else {
+                break
+            }
+        }
+
+        var endRow = combinedRow
+        var fwdSteps = 0
+        while endRow + 1 < total && fwdSteps < 4 {
+            let cur = rowAtCombinedIndex(endRow)
+            if rowFilledToRightEdge(cur) {
+                endRow += 1
+                fwdSteps += 1
+            } else {
+                break
+            }
+        }
+
+        var combined = ""
+        for r in startRow...endRow {
+            combined += rawRowString(rowAtCombinedIndex(r), trimTrailingSpaces: r == endRow)
+        }
+        return combined
+    }
+
     // MARK: - Character State Machine
 
     private func processCharacter(_ ch: Character) {
@@ -1547,6 +1605,8 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     private var selectionStart: (row: Int, col: Int)?
     private var selectionEnd: (row: Int, col: Int)?
     private var markedTextStorage = NSMutableAttributedString()
+    var workspaceRootURL: URL?
+    var onOpenFileLocation: ((ParsedOutputLocation) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -1663,6 +1723,18 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         window?.makeFirstResponder(self)
         let pt = convert(event.locationInWindow, from: nil)
         let coord = cellCoordinate(at: pt)
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command), event.clickCount == 1, let session {
+            let lineText = session.emulator.logicalLineText(atCombinedRow: coord.row)
+            let location = OutputLocationParser.parseLocation(from: lineText, workspaceRoot: session.currentDirectory)
+                ?? workspaceRootURL.flatMap { OutputLocationParser.parseLocation(from: lineText, workspaceRoot: $0) }
+            if let location {
+                onOpenFileLocation?(location)
+                return
+            }
+        }
+
         selectionStart = coord
         selectionEnd = coord
         needsDisplay = true
@@ -2088,10 +2160,14 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
 struct PTYTerminalRepresentable: NSViewRepresentable {
     @ObservedObject var session: PTYTerminalTabSession
+    var workspaceRootURL: URL? = nil
+    var onOpenFileLocation: ((ParsedOutputLocation) -> Void)? = nil
 
     func makeNSView(context: Context) -> PTYTerminalNSView {
         let view = PTYTerminalNSView()
         view.session = session
+        view.workspaceRootURL = workspaceRootURL
+        view.onOpenFileLocation = onOpenFileLocation
         return view
     }
 
@@ -2099,5 +2175,7 @@ struct PTYTerminalRepresentable: NSViewRepresentable {
         if nsView.session !== session {
             nsView.session = session
         }
+        nsView.workspaceRootURL = workspaceRootURL
+        nsView.onOpenFileLocation = onOpenFileLocation
     }
 }

@@ -440,4 +440,74 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertEqual(prevJump?.diagnostic.message, "First warning")
         XCTAssertEqual(shownMessages.last, "First warning")
     }
+
+    // MARK: - Task 2.4: PTY Cmd+Click Wrapped Paths & Editor Render Caching
+
+    func testVT100LogicalLineTextStitchesSoftWrappedFilePathForCmdClick() throws {
+        let dir = try makeTempDir("m2-t24-pty-click")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let subDir = dir.appendingPathComponent("Sources/DeepModule", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let targetFile = subDir.appendingPathComponent("VeryLongControllerName.swift")
+        try "let ok = true\n".write(to: targetFile, atomically: true, encoding: .utf8)
+
+        // 24-column terminal forces the relative path + :42:7 error to wrap across multiple rows
+        let emu = VT100TerminalEmulator(cols: 24, rows: 8)
+        emu.feed(string: "Sources/DeepModule/VeryLongControllerName.swift:42:7: error: fail\r\n")
+
+        let stitched = emu.logicalLineText(atCombinedRow: 1)
+        let parsed = OutputLocationParser.parseLocation(from: stitched, workspaceRoot: dir)
+        XCTAssertEqual(parsed?.url.standardized.path, targetFile.standardized.path)
+        XCTAssertEqual(parsed?.line, 42)
+        XCTAssertEqual(parsed?.column, 7)
+    }
+
+    func testCompletionIdentifierCacheKeyStaysStableWhileTypingCurrentWord() {
+        let doc1 = "let alphaValue = 1\nlet beta = al\nfunc gamma() {}\n"
+        let doc2 = "let alphaValue = 1\nlet beta = alp\nfunc gamma() {}\n"
+        let doc3 = "let alphaValue = 1\nlet beta = alph\nfunc gamma() {}\n"
+
+        let r1 = (doc1 as NSString).range(of: "al", options: .backwards)
+        let r2 = (doc2 as NSString).range(of: "alp", options: .backwards)
+        let r3 = (doc3 as NSString).range(of: "alph", options: .backwards)
+
+        let k1 = LocalCompletionProvider.identifierCacheKey(for: doc1, language: .swift, excludingRange: r1)
+        let k2 = LocalCompletionProvider.identifierCacheKey(for: doc2, language: .swift, excludingRange: r2)
+        let k3 = LocalCompletionProvider.identifierCacheKey(for: doc3, language: .swift, excludingRange: r3)
+        XCTAssertEqual(k1, k2)
+        XCTAssertEqual(k2, k3)
+    }
+
+    @MainActor
+    func testViewportHighlightCacheSkipsAlreadyHighlightedRegion() async throws {
+        let covered = IndexSet(integersIn: 0..<500)
+        XCTAssertNil(HighPerformanceEditorContainerView.uncoveredBoundingRange(in: NSRange(location: 50, length: 200), covered: covered))
+        XCTAssertEqual(
+            HighPerformanceEditorContainerView.uncoveredBoundingRange(in: NSRange(location: 400, length: 200), covered: covered),
+            NSRange(location: 500, length: 100)
+        )
+
+        let dir = try makeTempDir("m2-t24-hl-cache")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("Cache.swift")
+        try "func hello() -> Int {\n    return 42\n}\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
+        ws.openFile(url: fileURL)
+        let tab = try XCTUnwrap(ws.openTabs.first)
+
+        let container = HighPerformanceEditorContainerView(workspace: ws, pane: .primary)
+        container.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        container.syncWithTab(tab)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let countAfterFirstHighlight = container.viewportHighlightApplyCount
+        XCTAssertGreaterThanOrEqual(countAfterFirstHighlight, 1)
+
+        // Triggering viewport highlight again over the exact same range must be a zero-write no-op
+        container.scheduleViewportHighlight(debounceMs: 0)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(container.viewportHighlightApplyCount, countAfterFirstHighlight)
+    }
 }

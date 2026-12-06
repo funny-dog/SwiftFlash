@@ -339,19 +339,75 @@ enum LocalCompletionProvider {
         return output
     }
 
+    static func identifierCacheKey(
+        for text: String,
+        language: CodeLanguage,
+        excludingRange: NSRange?
+    ) -> String {
+        let nsText = text as NSString
+        let limit = min(nsText.length, 80_000)
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let prime: UInt64 = 1_099_511_628_211
+
+        @inline(__always)
+        func mixRange(_ start: Int, _ end: Int) {
+            guard end > start else { return }
+            let count = end - start
+            // Sample stride keeps hashing ultra-fast even for 80KB files while detecting local edits.
+            let step = count > 8192 ? (count / 4096) : 1
+            var i = start
+            while i < end {
+                hash ^= UInt64(nsText.character(at: i))
+                hash &*= prime
+                i += step
+            }
+            if step > 1 {
+                hash ^= UInt64(nsText.character(at: end - 1))
+                hash &*= prime
+            }
+        }
+
+        let effectiveLength: Int
+        if let ex = excludingRange, ex.location >= 0, ex.location <= limit {
+            let exStart = ex.location
+            let exEnd = min(limit, ex.location + max(0, ex.length))
+            effectiveLength = limit - (exEnd - exStart)
+            mixRange(0, exStart)
+            hash ^= 0xFFFF_0001
+            hash &*= prime
+            mixRange(exEnd, limit)
+        } else {
+            effectiveLength = limit
+            mixRange(0, limit)
+        }
+        return "\(language.rawValue)|\(effectiveLength)|\(hash)"
+    }
+
     static func collectDocumentIdentifiers(
         in text: String,
         excluding exactPrefix: String,
-        language: CodeLanguage = .plainText
+        language: CodeLanguage = .plainText,
+        excludingRange: NSRange? = nil
     ) -> [String] {
-        guard !text.isEmpty else { return [] }
-        let limited = text.count > 80_000 ? String(text.prefix(80_000)) : text
-        let cacheKey = "\(language.rawValue)|\(limited.utf8.count)|\(limited.hashValue)"
+        let utf16Len = text.utf16.count
+        guard utf16Len > 0 else { return [] }
+        let cacheKey = identifierCacheKey(for: text, language: language, excludingRange: excludingRange)
 
         let allIdentifiers: [String]
         if let hit = identifierCache.lookup(key: cacheKey) {
             allIdentifiers = hit
         } else {
+            let nsText = text as NSString
+            let limit = min(utf16Len, 80_000)
+            let limited: String
+            if let ex = excludingRange, ex.location >= 0, ex.location <= limit, ex.length > 0 {
+                let exEnd = min(limit, ex.location + ex.length)
+                let head = nsText.substring(with: NSRange(location: 0, length: ex.location))
+                let tail = nsText.substring(with: NSRange(location: exEnd, length: limit - exEnd))
+                limited = head + " " + tail
+            } else {
+                limited = utf16Len > 80_000 ? nsText.substring(with: NSRange(location: 0, length: limit)) : text
+            }
             let sanitized = stripStringsAndComments(from: limited, language: language)
             let nsSanitized = sanitized as NSString
             let matches = identifierRegex.matches(in: sanitized, range: NSRange(location: 0, length: nsSanitized.length))
@@ -429,6 +485,7 @@ enum LocalCompletionProvider {
         documentText: String,
         lspItems: [LSPCompletionItem],
         beforeCursorOnLine: String? = nil,
+        prefixRange: NSRange? = nil,
         maxItems: Int = 40
     ) -> [LSPCompletionItem] {
         var combined: [LSPCompletionItem] = []
@@ -520,7 +577,12 @@ enum LocalCompletionProvider {
                 ))
             }
 
-            for ident in collectDocumentIdentifiers(in: documentText, excluding: prefix, language: language)
+            for ident in collectDocumentIdentifiers(
+                in: documentText,
+                excluding: prefix,
+                language: language,
+                excludingRange: prefixRange
+            )
             where seenLabels.insert(ident).inserted {
                 combined.append(LSPCompletionItem(
                     label: ident,
