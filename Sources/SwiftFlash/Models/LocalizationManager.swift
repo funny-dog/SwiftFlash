@@ -677,7 +677,9 @@ final class LocalizationManager: ObservableObject {
         "git.hunk.stage": "Stage Hunk",
         "git.hunk.revert": "Revert Hunk",
         "git.hunk.staged": "Staged hunk",
-        "git.hunk.reverted": "Reverted hunk"
+        "git.hunk.reverted": "Reverted hunk",
+        "statusbar.largeFileMode": "Large File Mode",
+        "statusbar.largeFileMode.help": "File exceeds 5 MB: full regex highlighting, symbol scan, and LSP are paused for 120Hz scrolling"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -902,6 +904,8 @@ final class LocalizationManager: ObservableObject {
         "git.hunk.stage": "暂存此变更块 (Stage Hunk)",
         "git.hunk.revert": "撤销此变更块 (Revert Hunk)",
         "git.hunk.staged": "已暂存该变更块",
-        "git.hunk.reverted": "已撤销该变更块"
+        "git.hunk.reverted": "已撤销该变更块",
+        "statusbar.largeFileMode": "大文件极速浏览模式",
+        "statusbar.largeFileMode.help": "文件超过 5 MB：已自动挂起全量高亮、符号扫描与 LSP，保持视口丝滑滚动与查找"
     ]
 }

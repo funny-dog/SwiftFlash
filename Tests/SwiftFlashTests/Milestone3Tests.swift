@@ -208,4 +208,124 @@ final class Milestone3Tests: XCTestCase {
         let loc2 = GitService.parseDiffSourceLocation(in: diffText, atLineIndex: 7, repoTopLevel: dir)
         XCTAssertEqual(loc2?.line, 14)
     }
+
+    // MARK: - Task 3.3: 128-Line Lexical Checkpoints, Semantic Tokens & Large File Mode
+
+    func testLexicalCheckpointTablePreventsLongBlockCommentAndTripleQuoteInversion() {
+        let palette = ThemePalette.palette(for: .zedOneDark)
+
+        // > 6000 chars / 220 lines inside a single block comment
+        var lines: [String] = ["/*"]
+        for i in 1...220 {
+            lines.append("   func notReallyAFunction\(i)() { let fakeKeyword = \"str\" } // filler \(i)")
+        }
+        lines.append("*/")
+        lines.append("let realCode = 42")
+        let doc = lines.joined(separator: "\n")
+        let nsDoc = doc as NSString
+
+        let table = LexicalCheckpointTable.build(for: nsDoc, language: .swift)
+        XCTAssertGreaterThanOrEqual(table.states.count, 2)
+        XCTAssertEqual(table.states[1], .blockComment) // checkpoint at line 128 is inside block comment
+
+        // Slice starting around line 160 (far past the opening `/*`)
+        let midMarkerRange = nsDoc.range(of: "func notReallyAFunction160")
+        let sliceRange = nsDoc.lineRange(for: midMarkerRange)
+        let entryState = table.entryState(atUTF16Offset: sliceRange.location, in: nsDoc, language: .swift)
+        XCTAssertEqual(entryState, .blockComment)
+
+        let slice = nsDoc.substring(with: sliceRange)
+        let tokens = SyntaxHighlighter.shared.tokenize(
+            slice: slice,
+            baseOffset: sliceRange.location,
+            language: .swift,
+            palette: palette,
+            initialState: entryState
+        )
+        XCTAssertEqual(tokens.count, 1)
+        XCTAssertEqual(tokens[0].colorHex, palette.commentHex)
+
+        // Verify triple-quoted string checkpoint too
+        var tLines: [String] = ["let poem = \"\"\""]
+        for i in 1...150 {
+            tLines.append("line \(i) func keywordInsideString() -> Int")
+        }
+        tLines.append("\"\"\"")
+        let tDoc = tLines.joined(separator: "\n") as NSString
+        let tTable = LexicalCheckpointTable.build(for: tDoc, language: .swift)
+        XCTAssertEqual(tTable.states[1], .tripleDoubleQuote)
+    }
+
+    func testCCharLiteralAndEscapedEOLDoNotCorruptLexing() {
+        let palette = ThemePalette.palette(for: .zedOneDark)
+        let cCode = "int marker = '/*';\nint answer = 42;\n"
+        let nsC = cCode as NSString
+        let tokens = SyntaxHighlighter.shared.tokenize(slice: cCode, baseOffset: 0, language: .c, palette: palette)
+
+        let answerKeywordRange = nsC.range(of: "int", options: .backwards)
+        let numberRange = nsC.range(of: "42")
+        XCTAssertTrue(tokens.contains { $0.range == answerKeywordRange && $0.colorHex == palette.keywordHex })
+        XCTAssertTrue(tokens.contains { $0.range == numberRange && $0.colorHex == palette.numberHex })
+        XCTAssertFalse(tokens.contains { $0.colorHex == palette.commentHex })
+
+        // Escaped EOL at end of string must not crash or run out of bounds
+        let escapedEOL = "const char *s = \"hello \\\nworld\";\nint ok = 1;\n"
+        let escapedTokens = SyntaxHighlighter.shared.tokenize(slice: escapedEOL, baseOffset: 0, language: .c, palette: palette)
+        XCTAssertTrue(escapedTokens.contains { $0.colorHex == palette.stringHex })
+        XCTAssertTrue(escapedTokens.contains { $0.colorHex == palette.numberHex })
+    }
+
+    func testLSPSemanticTokensRangeDecodingAndColorMapping() {
+        let initResult: [String: Any] = [
+            "capabilities": [
+                "semanticTokensProvider": [
+                    "range": true,
+                    "legend": [
+                        "tokenTypes": ["type", "function", "property", "macro"],
+                        "tokenModifiers": ["declaration"]
+                    ]
+                ]
+            ]
+        ]
+        let cap = LSPPayloadParser.parseSemanticTokensCapability(from: initResult)
+        XCTAssertTrue(cap.supportsRange)
+        let legend = cap.legend!
+        // Token 1: line 2, char 4, len 8, type 0 ("type")
+        // Token 2: line 2 (+0), char 16 (+12), len 5, type 1 ("function")
+        // Token 3: line 5 (+3), char 2, len 6, type 2 ("property")
+        let raw = [2, 4, 8, 0, 0, 0, 12, 5, 1, 0, 3, 2, 6, 2, 0]
+        let decoded = LSPPayloadParser.decodeSemanticTokens(data: raw, legend: legend)
+        XCTAssertEqual(decoded.count, 3)
+        XCTAssertEqual(decoded[0], LSPSemanticToken(line: 2, startChar: 4, length: 8, tokenType: "type"))
+        XCTAssertEqual(decoded[1], LSPSemanticToken(line: 2, startChar: 16, length: 5, tokenType: "function"))
+        XCTAssertEqual(decoded[2], LSPSemanticToken(line: 5, startChar: 2, length: 6, tokenType: "property"))
+
+        let palette = ThemePalette.palette(for: .zedOneDark)
+        XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "type", palette: palette), palette.typeNameHex)
+        XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "function", palette: palette), palette.functionHex)
+        XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "property", palette: palette), palette.attributeHex)
+    }
+
+    @MainActor
+    func testLargeFileModeActivatesAbove5MBAndPausesHeavyWork() throws {
+        let dir = try makeTempDir("m3-t33-large")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let largeURL = dir.appendingPathComponent("huge.log")
+        // Create a 5.2 MB plain log file (exceeds 5 MB threshold, below 50 MB ceiling)
+        let line = "2026-12-06 INFO swiftflash-worker processed batch #12345 ok\n"
+        let repeated = String(repeating: line, count: 92_000) // ~5.5 MB
+        try repeated.write(to: largeURL, atomically: true, encoding: .utf8)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
+        ws.openFile(url: largeURL)
+        let tab = try XCTUnwrap(ws.openTabs.first(where: { $0.url?.lastPathComponent == "huge.log" }))
+        XCTAssertTrue(tab.isLargeFileMode)
+        XCTAssertTrue(ws.activeDocumentSymbols.isEmpty)
+
+        let container = HighPerformanceEditorContainerView(workspace: ws, pane: .primary)
+        container.syncWithTab(tab)
+        container.scheduleViewportHighlight(debounceMs: 0)
+        XCTAssertEqual(container.viewportHighlightApplyCount, 0)
+    }
 }

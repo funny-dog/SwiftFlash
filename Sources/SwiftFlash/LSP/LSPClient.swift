@@ -506,6 +506,59 @@ enum LSPPayloadParser {
         }
         return ["text": change.text]
     }
+
+    static func parseSemanticTokensCapability(from initializeResult: Any?) -> (legend: LSPSemanticTokensLegend?, supportsRange: Bool) {
+        guard let dict = initializeResult as? [String: Any],
+              let capabilities = dict["capabilities"] as? [String: Any],
+              let provider = capabilities["semanticTokensProvider"] as? [String: Any],
+              let legendDict = provider["legend"] as? [String: Any],
+              let tokenTypes = legendDict["tokenTypes"] as? [String] else {
+            return (nil, false)
+        }
+        let tokenModifiers = (legendDict["tokenModifiers"] as? [String]) ?? []
+        let legend = LSPSemanticTokensLegend(tokenTypes: tokenTypes, tokenModifiers: tokenModifiers)
+        let supportsRange: Bool
+        if let rangeBool = provider["range"] as? Bool {
+            supportsRange = rangeBool
+        } else if provider["range"] is [String: Any] {
+            supportsRange = true
+        } else {
+            supportsRange = false
+        }
+        return (legend, supportsRange)
+    }
+
+    /// Decodes LSP delta-encoded 5-tuple semantic token arrays `[deltaLine, deltaStart, length, typeIdx, modBitset]`.
+    static func decodeSemanticTokens(data: [Int], legend: LSPSemanticTokensLegend) -> [LSPSemanticToken] {
+        guard data.count >= 5, !legend.tokenTypes.isEmpty else { return [] }
+        var result: [LSPSemanticToken] = []
+        result.reserveCapacity(data.count / 5)
+
+        var currentLine = 0
+        var currentStart = 0
+        var i = 0
+        while i + 4 < data.count {
+            let deltaLine = data[i]
+            let deltaStart = data[i + 1]
+            let length = data[i + 2]
+            let typeIdx = data[i + 3]
+            i += 5
+
+            guard deltaLine >= 0, deltaStart >= 0, length > 0 else { continue }
+            currentLine += deltaLine
+            currentStart = (deltaLine == 0) ? (currentStart + deltaStart) : deltaStart
+
+            if typeIdx >= 0 && typeIdx < legend.tokenTypes.count {
+                result.append(LSPSemanticToken(
+                    line: currentLine,
+                    startChar: currentStart,
+                    length: length,
+                    tokenType: legend.tokenTypes[typeIdx]
+                ))
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - LSP Server Connection (Stdio JSON-RPC 2.0)
@@ -542,6 +595,8 @@ final class LSPServerConnection: @unchecked Sendable {
     private var isClosedFlag = false
     private var isInitializedFlag = false
     private var textDocumentSyncKindValue: LSPTextDocumentSyncKind = .full
+    private var semanticTokensLegendValue: LSPSemanticTokensLegend?
+    private var supportsSemanticTokensRangeFlag = false
 
     private var diagnosticsCallback: (@Sendable (String, [LSPDiagnostic]) -> Void)?
     private var terminatedCallback: (@Sendable () -> Void)?
@@ -561,6 +616,12 @@ final class LSPServerConnection: @unchecked Sendable {
 
     var supportsIncrementalSync: Bool {
         textDocumentSyncKind == .incremental
+    }
+
+    var supportsSemanticTokensRange: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return supportsSemanticTokensRangeFlag && semanticTokensLegendValue != nil
     }
 
     var onDiagnostics: (@Sendable (String, [LSPDiagnostic]) -> Void)? {
@@ -908,6 +969,22 @@ final class LSPServerConnection: @unchecked Sendable {
                     "documentSymbol": [
                         "hierarchicalDocumentSymbolSupport": true
                     ],
+                    "semanticTokens": [
+                        "requests": [
+                            "range": true,
+                            "full": false
+                        ],
+                        "tokenTypes": [
+                            "namespace", "type", "class", "enum", "interface", "struct",
+                            "typeParameter", "parameter", "variable", "property", "enumMember",
+                            "event", "function", "method", "macro", "keyword", "modifier",
+                            "comment", "string", "number", "regexp", "operator", "decorator"
+                        ],
+                        "tokenModifiers": [
+                            "declaration", "definition", "readonly", "static", "deprecated", "async"
+                        ],
+                        "formats": ["relative"]
+                    ],
                     "publishDiagnostics": [
                         "relatedInformation": false
                     ]
@@ -929,9 +1006,13 @@ final class LSPServerConnection: @unchecked Sendable {
         let params = Self.buildInitializeParams(serverID: serverID, workspaceRoot: workspaceRoot)
 
         let initPayload = try await sendRequestPayload(method: "initialize", params: params, timeoutSeconds: 12.0)
-        let negotiatedSync = LSPPayloadParser.parseTextDocumentSyncKind(from: Self.extractResult(from: initPayload))
+        let initResult = Self.extractResult(from: initPayload)
+        let negotiatedSync = LSPPayloadParser.parseTextDocumentSyncKind(from: initResult)
+        let semanticCap = LSPPayloadParser.parseSemanticTokensCapability(from: initResult)
         stateLock.withLock {
             textDocumentSyncKindValue = negotiatedSync
+            semanticTokensLegendValue = semanticCap.legend
+            supportsSemanticTokensRangeFlag = semanticCap.supportsRange
             isInitializedFlag = true
         }
         sendNotification(method: "initialized", params: [:])
@@ -1115,6 +1196,26 @@ final class LSPServerConnection: @unchecked Sendable {
             timeoutSeconds: 6.0
         )
         return LSPPayloadParser.parseWorkspaceEdit(from: Self.extractResult(from: payload))
+    }
+
+    func semanticTokensRange(url: URL, range: LSPRange) async throws -> [LSPSemanticToken] {
+        let legend: LSPSemanticTokensLegend? = stateLock.withLock {
+            supportsSemanticTokensRangeFlag ? semanticTokensLegendValue : nil
+        }
+        guard let legend else { return [] }
+        let payload = try await sendRequestPayload(
+            method: "textDocument/semanticTokens/range",
+            params: [
+                "textDocument": ["uri": url.absoluteString],
+                "range": LSPPayloadParser.serializeRange(range)
+            ],
+            timeoutSeconds: 3.0
+        )
+        guard let resultDict = Self.extractResult(from: payload) as? [String: Any],
+              let rawData = resultDict["data"] as? [Int] else {
+            return []
+        }
+        return LSPPayloadParser.decodeSemanticTokens(data: rawData, legend: legend)
     }
 
     func shutdownNow() {

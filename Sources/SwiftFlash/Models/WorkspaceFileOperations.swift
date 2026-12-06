@@ -5,7 +5,10 @@ import Foundation
 // MARK: - External URL Parsing, File CRUD, Save, Termination Guard & Find/Replace
 
 extension WorkspaceState {
-    nonisolated static let maxEditableFileSizeBytes = 20 * 1024 * 1024
+    /// Files above 5 MB enter Large File Mode (disabling full regex/symbols/LSP while keeping B-Tree viewport fast).
+    nonisolated static let largeFileModeThresholdBytes = 5 * 1024 * 1024
+    /// Hard ceiling (50 MB) preventing OOM on huge binary dumps or minified blobs.
+    nonisolated static let maxEditableFileSizeBytes = 50 * 1024 * 1024
 
     // MARK: - Binary File Detection
 
@@ -300,6 +303,7 @@ extension WorkspaceState {
             return
         }
 
+        let isLargeFile = data.count > Self.largeFileModeThresholdBytes
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
         let tab = EditorTab(
             id: UUID(),
@@ -310,7 +314,8 @@ extension WorkspaceState {
             language: CodeLanguage.detect(from: targetURL, content: decoded.text),
             encoding: decoded.encoding,
             pendingJumpLine: line,
-            pendingJumpColumn: column
+            pendingJumpColumn: column,
+            isLargeFileMode: isLargeFile
         )
         openTabs.append(tab)
         if resolvedPane == .secondary && isSplitEditorActive {

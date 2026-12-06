@@ -1179,7 +1179,7 @@ final class WorkspaceState: ObservableObject {
     }
 
     func connectTabToLSP(_ tab: EditorTab) {
-        guard isProductionDefaults, let url = tab.url else { return }
+        guard isProductionDefaults, !tab.isLargeFileMode, let url = tab.url else { return }
         let root = rootURL
         let lang = tab.language
         let content = tab.content
@@ -1370,7 +1370,7 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
-        if let url = tab.url, isProductionDefaults {
+        if let url = tab.url, isProductionDefaults, !tab.isLargeFileMode {
             LSPManager.shared.notifyDocumentChanged(
                 url: url,
                 language: tab.language,
@@ -1616,7 +1616,7 @@ final class WorkspaceState: ObservableObject {
 
     func refreshActiveDocumentSymbols() {
         symbolsTask?.cancel()
-        guard let tab = focusedTab, tab.virtualKey == nil else {
+        guard let tab = focusedTab, tab.virtualKey == nil, !tab.isLargeFileMode else {
             activeDocumentSymbols = []
             currentBreadcrumbSymbol = nil
             return

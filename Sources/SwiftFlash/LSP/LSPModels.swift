@@ -74,6 +74,18 @@ struct LSPPrepareRenameResult: Equatable, Sendable {
     let placeholder: String?
 }
 
+struct LSPSemanticTokensLegend: Equatable, Sendable {
+    let tokenTypes: [String]
+    let tokenModifiers: [String]
+}
+
+struct LSPSemanticToken: Equatable, Sendable {
+    let line: Int
+    let startChar: Int
+    let length: Int
+    let tokenType: String
+}
+
 enum LSPSymbolKind: Int, Codable, Equatable, Hashable, Sendable {
     case file = 1
     case module = 2

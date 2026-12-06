@@ -137,6 +137,109 @@ struct HighlightToken: Sendable {
     let colorHex: UInt32
 }
 
+/// 1-byte lexical entry state stored at every 128-line checkpoint (100k lines < 1 KB).
+enum LexicalBlockState: UInt8, Equatable, Sendable {
+    case normal = 0
+    case blockComment = 1
+    case tripleDoubleQuote = 2
+    case tripleSingleQuote = 3
+    case backtickString = 4
+}
+
+struct LexicalCheckpointTable: Sendable {
+    static let strideLines = 128
+
+    /// Entry state at line `index * strideLines`.
+    private(set) var states: [LexicalBlockState] = [.normal]
+    /// UTF-16 offset of line `index * strideLines`.
+    private(set) var lineStarts: [Int] = [0]
+
+    static func build(for nsText: NSString, language: CodeLanguage) -> LexicalCheckpointTable {
+        var table = LexicalCheckpointTable()
+        table.rebuild(fromCheckpointIndex: 0, in: nsText, language: language)
+        return table
+    }
+
+    mutating func update(fromLine editedLine: Int, in nsText: NSString, language: CodeLanguage) {
+        let targetIdx = max(0, editedLine / Self.strideLines)
+        if targetIdx >= states.count || targetIdx >= lineStarts.count {
+            rebuild(fromCheckpointIndex: 0, in: nsText, language: language)
+            return
+        }
+        rebuild(fromCheckpointIndex: targetIdx, in: nsText, language: language)
+    }
+
+    private mutating func rebuild(fromCheckpointIndex startIdx: Int, in nsText: NSString, language: CodeLanguage) {
+        let totalLen = nsText.length
+        if startIdx == 0 || states.isEmpty || lineStarts.isEmpty {
+            states = [.normal]
+            lineStarts = [0]
+        } else {
+            let clamped = min(startIdx, min(states.count, lineStarts.count) - 1)
+            states = Array(states.prefix(clamped + 1))
+            lineStarts = Array(lineStarts.prefix(clamped + 1))
+        }
+
+        guard totalLen > 0, language != .plainText, language != .markdown, language != .json, language != .diff else {
+            return
+        }
+
+        let startCheckpoint = states.count - 1
+        var offset = min(lineStarts[startCheckpoint], totalLen)
+        var currentState = states[startCheckpoint]
+        var lineIndex = startCheckpoint * Self.strideLines
+
+        while offset < totalLen {
+            let nextLineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+            let lineEnd = nextLineRange.location + nextLineRange.length
+            currentState = SyntaxHighlighter.advanceLexicalState(
+                in: nsText,
+                range: NSRange(location: offset, length: max(0, lineEnd - offset)),
+                initialState: currentState,
+                language: language
+            )
+            offset = lineEnd
+            lineIndex += 1
+            if lineIndex % Self.strideLines == 0 && offset < totalLen {
+                states.append(currentState)
+                lineStarts.append(offset)
+            }
+            if lineEnd <= nextLineRange.location {
+                break
+            }
+        }
+    }
+
+    func entryState(atUTF16Offset targetOffset: Int, in nsText: NSString, language: CodeLanguage) -> LexicalBlockState {
+        let clamped = max(0, min(targetOffset, nsText.length))
+        guard clamped > 0, !lineStarts.isEmpty, states.count == lineStarts.count else {
+            return .normal
+        }
+        // Binary search for the nearest checkpoint with lineStarts[idx] <= clamped
+        var lo = 0
+        var hi = lineStarts.count - 1
+        var best = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lineStarts[mid] <= clamped {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        let startOffset = lineStarts[best]
+        let startState = states[best]
+        guard clamped > startOffset else { return startState }
+        return SyntaxHighlighter.advanceLexicalState(
+            in: nsText,
+            range: NSRange(location: startOffset, length: clamped - startOffset),
+            initialState: startState,
+            language: language
+        )
+    }
+}
+
 // MARK: - High-Speed Async Viewport Syntax Highlighter
 
 final class SyntaxHighlighter: @unchecked Sendable {
@@ -155,13 +258,37 @@ final class SyntaxHighlighter: @unchecked Sendable {
     private let diffAddRegex = try! NSRegularExpression(pattern: #"^\+.*$"#, options: [.anchorsMatchLines])
     private let diffDeleteRegex = try! NSRegularExpression(pattern: #"^-.*$"#, options: [.anchorsMatchLines])
 
+    static func semanticTokenColorHex(for tokenType: String, palette: ThemePalette) -> UInt32? {
+        switch tokenType {
+        case "type", "class", "struct", "enum", "interface", "typeParameter", "namespace":
+            return palette.typeNameHex
+        case "function", "method":
+            return palette.functionHex
+        case "property", "enumMember", "macro", "decorator", "event":
+            return palette.attributeHex
+        case "number":
+            return palette.numberHex
+        case "string":
+            return palette.stringHex
+        case "comment":
+            return palette.commentHex
+        case "keyword":
+            return palette.keywordHex
+        case "operator":
+            return palette.operatorHex
+        default:
+            return nil
+        }
+    }
+
     /// Computes syntax highlight tokens for a slice of document text.
     /// Locations in returned tokens are relative to the full document (`baseOffset + localLocation`).
     func tokenize(
         slice: String,
         baseOffset: Int,
         language: CodeLanguage,
-        palette: ThemePalette = ThemePalette.palette(for: .zedOneDark)
+        palette: ThemePalette = ThemePalette.palette(for: .zedOneDark),
+        initialState: LexicalBlockState = .normal
     ) -> [HighlightToken] {
         guard language != .plainText, !slice.isEmpty else { return [] }
         let nsSlice = slice as NSString
@@ -211,7 +338,12 @@ final class SyntaxHighlighter: @unchecked Sendable {
 
         // 1. Lex strings and comments in a single left-to-right pass so comments inside strings
         //    (e.g. `"https://example.com"`, `"#ff0055"`) and quotes inside comments are never miscolored.
-        let protectedSpans = scanStringsAndComments(nsSlice: nsSlice, language: language, palette: palette)
+        let protectedSpans = scanStringsAndComments(
+            nsSlice: nsSlice,
+            language: language,
+            palette: palette,
+            initialState: initialState
+        )
         let keywords = LanguageKeywords.keywordSet(for: language)
 
         // 2. Numbers (outside strings/comments)
@@ -259,10 +391,153 @@ final class SyntaxHighlighter: @unchecked Sendable {
         let colorHex: UInt32
     }
 
+    /// Advances only the multi-line block lexical state across `range` without allocating tokens.
+    /// Used by `LexicalCheckpointTable` to maintain 1-byte checkpoints every 128 lines.
+    static func advanceLexicalState(
+        in nsText: NSString,
+        range: NSRange,
+        initialState: LexicalBlockState,
+        language: CodeLanguage
+    ) -> LexicalBlockState {
+        let end = min(nsText.length, range.location + range.length)
+        guard range.location < end else { return initialState }
+
+        let usesHashComment = (language == .python || language == .shell || language == .yaml || language == .toml)
+        let usesSlashComment = (language == .swift || language == .rust || language == .typescript
+            || language == .javascript || language == .c || language == .css || language == .go)
+        let usesSingleQuoteStrings = (language == .python || language == .javascript || language == .typescript || language == .shell || language == .yaml || language == .toml)
+        let usesCharLiterals = (language == .c || language == .go)
+        let usesBacktickStrings = (language == .javascript || language == .typescript || language == .go)
+        let usesTripleQuotes = (language == .python || language == .swift)
+
+        let quoteD: unichar = 0x22
+        let quoteS: unichar = 0x27
+        let backtick: unichar = 0x60
+        let backslash: unichar = 0x5C
+        let slash: unichar = 0x2F
+        let star: unichar = 0x2A
+        let hash: unichar = 0x23
+        let newline: unichar = 0x0A
+        let cr: unichar = 0x0D
+
+        var state = initialState
+        var i = range.location
+
+        while i < end {
+            let ch = nsText.character(at: i)
+            switch state {
+            case .blockComment:
+                if ch == star && i + 1 < end && nsText.character(at: i + 1) == slash {
+                    state = .normal
+                    i += 2
+                } else {
+                    i += 1
+                }
+            case .tripleDoubleQuote:
+                if ch == backslash {
+                    i = min(end, i + 2)
+                } else if ch == quoteD && i + 2 < end && nsText.character(at: i + 1) == quoteD && nsText.character(at: i + 2) == quoteD {
+                    state = .normal
+                    i += 3
+                } else {
+                    i += 1
+                }
+            case .tripleSingleQuote:
+                if ch == backslash {
+                    i = min(end, i + 2)
+                } else if ch == quoteS && i + 2 < end && nsText.character(at: i + 1) == quoteS && nsText.character(at: i + 2) == quoteS {
+                    state = .normal
+                    i += 3
+                } else {
+                    i += 1
+                }
+            case .backtickString:
+                if language != .go && ch == backslash {
+                    i = min(end, i + 2)
+                } else if ch == backtick {
+                    state = .normal
+                    i += 1
+                } else {
+                    i += 1
+                }
+            case .normal:
+                let next: unichar = (i + 1 < end) ? nsText.character(at: i + 1) : 0
+                if usesSlashComment && ch == slash && next == slash {
+                    i += 2
+                    while i < end {
+                        let c = nsText.character(at: i)
+                        if language == .c && c == backslash {
+                            if i + 1 < end && nsText.character(at: i + 1) == newline {
+                                i += 2
+                                continue
+                            } else if i + 2 < end && nsText.character(at: i + 1) == cr && nsText.character(at: i + 2) == newline {
+                                i += 3
+                                continue
+                            }
+                        }
+                        if c == newline { break }
+                        i += 1
+                    }
+                    continue
+                }
+                if usesHashComment && ch == hash {
+                    i += 1
+                    while i < end && nsText.character(at: i) != newline { i += 1 }
+                    continue
+                }
+                if usesSlashComment && ch == slash && next == star {
+                    state = .blockComment
+                    i += 2
+                    continue
+                }
+                if usesTripleQuotes && ch == quoteD && i + 2 < end && nsText.character(at: i + 1) == quoteD && nsText.character(at: i + 2) == quoteD {
+                    state = .tripleDoubleQuote
+                    i += 3
+                    continue
+                }
+                if language == .python && ch == quoteS && i + 2 < end && nsText.character(at: i + 1) == quoteS && nsText.character(at: i + 2) == quoteS {
+                    state = .tripleSingleQuote
+                    i += 3
+                    continue
+                }
+                if ch == quoteD || (usesSingleQuoteStrings && ch == quoteS) || (usesCharLiterals && ch == quoteS) {
+                    let delim = ch
+                    i += 1
+                    while i < end {
+                        let c = nsText.character(at: i)
+                        if c == newline { break }
+                        if c == backslash {
+                            if i + 1 < end && nsText.character(at: i + 1) == newline {
+                                i += 2
+                                continue
+                            } else if i + 2 < end && nsText.character(at: i + 1) == cr && nsText.character(at: i + 2) == newline {
+                                i += 3
+                                continue
+                            }
+                            i = min(end, i + 2)
+                            continue
+                        }
+                        i += 1
+                        if c == delim { break }
+                    }
+                    continue
+                }
+                if usesBacktickStrings && ch == backtick {
+                    state = .backtickString
+                    i += 1
+                    continue
+                }
+                i += 1
+            }
+        }
+        return state
+    }
+
     private func scanStringsAndComments(
         nsSlice: NSString,
         language: CodeLanguage,
-        palette: ThemePalette
+        palette: ThemePalette,
+        initialState: LexicalBlockState = .normal
     ) -> [ProtectedSpan] {
         let length = nsSlice.length
         guard length > 0 else { return [] }
@@ -271,6 +546,7 @@ final class SyntaxHighlighter: @unchecked Sendable {
         let usesSlashComment = (language == .swift || language == .rust || language == .typescript
             || language == .javascript || language == .c || language == .css || language == .go)
         let usesSingleQuoteStrings = (language == .python || language == .javascript || language == .typescript || language == .shell || language == .yaml || language == .toml)
+        let usesCharLiterals = (language == .c || language == .go)
         let usesBacktickStrings = (language == .javascript || language == .typescript || language == .go)
         let usesTripleQuotes = (language == .python || language == .swift)
 
@@ -285,16 +561,72 @@ final class SyntaxHighlighter: @unchecked Sendable {
         let star: unichar = 0x2A       // *
         let hash: unichar = 0x23       // #
         let newline: unichar = 0x0A    // \n
+        let cr: unichar = 0x0D         // \r
+
+        // Continue any multi-line comment or string carried in from the nearest 128-line checkpoint.
+        switch initialState {
+        case .normal:
+            break
+        case .blockComment:
+            let start = 0
+            while i < length {
+                if nsSlice.character(at: i) == star && i + 1 < length && nsSlice.character(at: i + 1) == slash {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            spans.append(ProtectedSpan(range: NSRange(location: start, length: min(i, length) - start), colorHex: palette.commentHex))
+        case .tripleDoubleQuote, .tripleSingleQuote:
+            let delim: unichar = (initialState == .tripleDoubleQuote) ? quoteD : quoteS
+            let start = 0
+            while i < length {
+                let c = nsSlice.character(at: i)
+                if c == backslash {
+                    i = min(length, i + 2)
+                    continue
+                }
+                if c == delim && i + 2 < length && nsSlice.character(at: i + 1) == delim && nsSlice.character(at: i + 2) == delim {
+                    i += 3
+                    break
+                }
+                i += 1
+            }
+            spans.append(ProtectedSpan(range: NSRange(location: start, length: min(i, length) - start), colorHex: palette.stringHex))
+        case .backtickString:
+            let start = 0
+            while i < length {
+                let c = nsSlice.character(at: i)
+                if language != .go && c == backslash {
+                    i = min(length, i + 2)
+                    continue
+                }
+                i += 1
+                if c == backtick { break }
+            }
+            spans.append(ProtectedSpan(range: NSRange(location: start, length: min(i, length) - start), colorHex: palette.stringHex))
+        }
 
         while i < length {
             let ch = nsSlice.character(at: i)
             let next: unichar = (i + 1 < length) ? nsSlice.character(at: i + 1) : 0
 
-            // Line comment (`//` or `#`)
+            // Line comment (`//` or `#`), supporting C/C++ escaped-EOL line continuations
             if usesSlashComment && ch == slash && next == slash {
                 let start = i
                 i += 2
-                while i < length && nsSlice.character(at: i) != newline {
+                while i < length {
+                    let c = nsSlice.character(at: i)
+                    if language == .c && c == backslash {
+                        if i + 1 < length && nsSlice.character(at: i + 1) == newline {
+                            i += 2
+                            continue
+                        } else if i + 2 < length && nsSlice.character(at: i + 1) == cr && nsSlice.character(at: i + 2) == newline {
+                            i += 3
+                            continue
+                        }
+                    }
+                    if c == newline { break }
                     i += 1
                 }
                 spans.append(ProtectedSpan(range: NSRange(location: start, length: i - start), colorHex: palette.commentHex))
@@ -336,7 +668,7 @@ final class SyntaxHighlighter: @unchecked Sendable {
                 while i < length {
                     let c = nsSlice.character(at: i)
                     if c == backslash {
-                        i += 2
+                        i = min(length, i + 2)
                         continue
                     }
                     if c == delim && i + 2 < length && nsSlice.character(at: i + 1) == delim && nsSlice.character(at: i + 2) == delim {
@@ -349,8 +681,8 @@ final class SyntaxHighlighter: @unchecked Sendable {
                 continue
             }
 
-            // Single-line double-quoted or single-quoted string
-            if ch == quoteD || (usesSingleQuoteStrings && ch == quoteS) {
+            // Single-line double-quoted, single-quoted string, or C/Go char literal (`'/*'`, `'\''`)
+            if ch == quoteD || (usesSingleQuoteStrings && ch == quoteS) || (usesCharLiterals && ch == quoteS) {
                 let delim = ch
                 let start = i
                 i += 1
@@ -361,7 +693,15 @@ final class SyntaxHighlighter: @unchecked Sendable {
                         break
                     }
                     if c == backslash {
-                        i += 2
+                        // Handle escaped EOL continuation (`\` followed by `\n` or `\r\n`) safely
+                        if i + 1 < length && nsSlice.character(at: i + 1) == newline {
+                            i += 2
+                            continue
+                        } else if i + 2 < length && nsSlice.character(at: i + 1) == cr && nsSlice.character(at: i + 2) == newline {
+                            i += 3
+                            continue
+                        }
+                        i = min(length, i + 2)
                         continue
                     }
                     i += 1
@@ -380,7 +720,7 @@ final class SyntaxHighlighter: @unchecked Sendable {
                 while i < length {
                     let c = nsSlice.character(at: i)
                     if language != .go && c == backslash {
-                        i += 2
+                        i = min(length, i + 2)
                         continue
                     }
                     i += 1

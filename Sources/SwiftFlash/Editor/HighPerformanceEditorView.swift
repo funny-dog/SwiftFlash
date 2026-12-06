@@ -450,6 +450,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var pendingIncrementalChange: LSPContentChangeEvent?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
     private var highlightedRanges = IndexSet()
+    private var lexicalCheckpoints = LexicalCheckpointTable()
+    private var isLargeFileMode: Bool = false
+    private var semanticTokensTask: Task<Void, Never>?
     /// Exposed counter for unit tests verifying 0 storage writes when scrolling over already-highlighted lines.
     private(set) var viewportHighlightApplyCount: Int = 0
 
@@ -509,6 +512,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         hoverTask?.cancel()
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
+        semanticTokensTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -518,6 +522,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         hoverTask?.cancel()
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
+        semanticTokensTask?.cancel()
         resourceBag.teardown()
     }
 
@@ -1044,6 +1049,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             currentTabURL = tab.url
             currentReloadRevision = tab.externalReloadRevision
             currentLanguage = tab.language
+            isLargeFileMode = tab.isLargeFileMode
+            semanticTokensTask?.cancel()
             isProgrammaticUpdate = true
             textView.currentLanguage = tab.language
             textView.typingAttributes = [
@@ -1093,19 +1100,36 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             gutterView.needsDisplay = true
             updateCursorStatus()
             highlightedRanges.removeAll()
-            scheduleFoldableRangesRecompute(debounceMs: 0)
-            scheduleGitDiffHunksRefresh(debounceMs: 40)
-            scheduleViewportHighlight(debounceMs: 0)
+            if !isLargeFileMode {
+                let nsContent = tab.content as NSString
+                lexicalCheckpoints = LexicalCheckpointTable.build(for: nsContent, language: tab.language)
+                scheduleFoldableRangesRecompute(debounceMs: 0)
+                scheduleGitDiffHunksRefresh(debounceMs: 40)
+                scheduleViewportHighlight(debounceMs: 0)
+            } else {
+                lexicalCheckpoints = LexicalCheckpointTable()
+                foldableRanges = []
+                detectedSwiftTests = []
+                gutterView.foldableLineStarts = []
+                gutterView.runnableTestLines = []
+                gutterView.gitDiffLines = [:]
+            }
             if workspace?.focusedEditorPane == pane || workspace?.isSplitEditorActive != true {
                 focusEditor()
             }
         } else {
             currentTabURL = tab.url
+            if isLargeFileMode != tab.isLargeFileMode {
+                isLargeFileMode = tab.isLargeFileMode
+            }
             if languageChanged {
                 currentLanguage = tab.language
                 textView.currentLanguage = tab.language
                 highlightedRanges.removeAll()
-                scheduleViewportHighlight(debounceMs: 0)
+                if !isLargeFileMode, let str = textView.textStorage?.string {
+                    lexicalCheckpoints = LexicalCheckpointTable.build(for: str as NSString, language: tab.language)
+                    scheduleViewportHighlight(debounceMs: 0)
+                }
             }
             if let pendingLine = tab.pendingJumpLine {
                 jumpToLine(pendingLine, column: tab.pendingJumpColumn)
@@ -1186,6 +1210,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     private func scheduleFoldableRangesRecompute(debounceMs: UInt64) {
         foldComputeTask?.cancel()
+        guard !isLargeFileMode else { return }
         foldComputeTask = Task { [weak self] in
             if debounceMs > 0 {
                 try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
@@ -1559,7 +1584,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     private func updateBracketPairEmphasis(at offset: Int) {
-        guard let emphasisManager = textView.emphasisManager,
+        guard !isLargeFileMode,
+              let emphasisManager = textView.emphasisManager,
               let storage = textView.textStorage else { return }
         let nsText = storage.string as NSString
         guard let (openRange, closeRange) = BracketMatcher.matchingPair(in: nsText, cursorOffset: offset) else {
@@ -1586,15 +1612,22 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private func invalidateHighlightCache(fromUTF16Offset offset: Int) {
         guard let storage = textView.textStorage else {
             highlightedRanges.removeAll()
+            lexicalCheckpoints = LexicalCheckpointTable()
             return
         }
         let clamped = max(0, min(offset, storage.length))
-        let lineStart = (storage.string as NSString).lineRange(for: NSRange(location: clamped, length: 0)).location
+        let nsStr = storage.string as NSString
+        let lineStart = nsStr.lineRange(for: NSRange(location: clamped, length: 0)).location
         highlightedRanges.remove(integersIn: lineStart..<Int.max)
+        if !isLargeFileMode {
+            let lineIdx = textView.layoutManager.textLineForOffset(clamped)?.index ?? 0
+            lexicalCheckpoints.update(fromLine: lineIdx, in: nsStr, language: currentLanguage)
+        }
     }
 
     func scheduleViewportHighlight(debounceMs: UInt64) {
         highlightTask?.cancel()
+        guard !isLargeFileMode else { return }
         highlightRevision &+= 1
         let revision = highlightRevision
 
@@ -1605,8 +1638,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if Task.isCancelled { return }
 
             // Slice textStorage AFTER debounce sleep so superseded keystrokes allocate zero strings.
-            let snapshot: (slice: String, start: Int, targetRange: NSRange, language: CodeLanguage, palette: ThemePalette)? = await MainActor.run { [weak self] in
-                guard let self, self.highlightRevision == revision else { return nil }
+            let snapshot: (slice: String, start: Int, targetRange: NSRange, language: CodeLanguage, palette: ThemePalette, initialState: LexicalBlockState, lspRange: LSPRange?)? = await MainActor.run { [weak self] in
+                guard let self, !self.isLargeFileMode, self.highlightRevision == revision else { return nil }
                 let totalLength = self.textView.textStorage.length
                 guard totalLength > 0 else { return nil }
                 let visibleRange = self.textView.visibleTextRange ?? NSRange(location: 0, length: min(totalLength, 6000))
@@ -1624,7 +1657,19 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 let targetRange = nsString.lineRange(for: uncoveredRaw)
                 guard targetRange.length > 0 else { return nil }
                 let slice = nsString.substring(with: targetRange)
-                return (slice, targetRange.location, targetRange, self.textView.currentLanguage, ZedTheme.palette)
+                let entryState = self.lexicalCheckpoints.entryState(
+                    atUTF16Offset: targetRange.location,
+                    in: nsString,
+                    language: self.textView.currentLanguage
+                )
+                let lspRange: LSPRange?
+                if let startPos = self.lspPosition(for: targetRange.location),
+                   let endPos = self.lspPosition(for: targetRange.max) {
+                    lspRange = LSPRange(start: startPos, end: endPos)
+                } else {
+                    lspRange = nil
+                }
+                return (slice, targetRange.location, targetRange, self.textView.currentLanguage, ZedTheme.palette, entryState, lspRange)
             }
             guard let snapshot, !Task.isCancelled else { return }
 
@@ -1634,7 +1679,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     slice: snapshot.slice,
                     baseOffset: snapshot.start,
                     language: snapshot.language,
-                    palette: snapshot.palette
+                    palette: snapshot.palette,
+                    initialState: snapshot.initialState
                 )
             }.value
             let tokenizeMs = Double(DispatchTime.now().uptimeNanoseconds - clockStart) / 1_000_000.0
@@ -1667,6 +1713,66 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 self.highlightedRanges.insert(integersIn: applyRange.location..<applyRange.max)
                 self.viewportHighlightApplyCount += 1
                 self.workspace?.updateRenderLatency(tokenizeMs)
+
+                if let lspRange = snapshot.lspRange {
+                    self.scheduleSemanticTokensOverlay(
+                        range: lspRange,
+                        palette: snapshot.palette,
+                        expectedRevision: revision
+                    )
+                }
+            }
+        }
+    }
+
+    private func scheduleSemanticTokensOverlay(
+        range: LSPRange,
+        palette: ThemePalette,
+        expectedRevision: Int
+    ) {
+        semanticTokensTask?.cancel()
+        guard !isLargeFileMode,
+              let workspace,
+              workspace.isProductionDefaults,
+              let tab = displayedTab,
+              let fileURL = tab.url else {
+            return
+        }
+        let content = tab.content
+        let language = tab.language
+        let root = workspace.rootURL
+
+        semanticTokensTask = Task { [weak self] in
+            let semanticTokens = await LSPManager.shared.requestSemanticTokensRange(
+                url: fileURL,
+                language: language,
+                content: content,
+                range: range,
+                workspaceRoot: root
+            )
+            guard !Task.isCancelled, !semanticTokens.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.highlightRevision == expectedRevision,
+                      !self.textView.hasMarkedText(),
+                      let storage = self.textView.textStorage else {
+                    return
+                }
+                let resolved = ThemeManager.shared.resolvedColors
+                let safeLen = storage.length
+                storage.beginEditing()
+                for sem in semanticTokens {
+                    guard let hex = SyntaxHighlighter.semanticTokenColorHex(for: sem.tokenType, palette: palette),
+                          let linePos = self.textView.layoutManager.textLineForIndex(sem.line) else {
+                        continue
+                    }
+                    let start = linePos.range.location + sem.startChar
+                    let length = sem.length
+                    guard start >= 0, length > 0, start + length <= safeLen else { continue }
+                    let color = resolved.tokenColorLookup[hex] ?? NSColor(hex: hex)
+                    storage.addAttribute(.foregroundColor, value: color, range: NSRange(location: start, length: length))
+                }
+                storage.endEditing()
             }
         }
     }
@@ -1853,6 +1959,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     func triggerCompletion(forceShow: Bool) {
         completionTask?.cancel()
+        guard !isLargeFileMode else {
+            dismissCompletion()
+            return
+        }
         completionRevision &+= 1
         let rev = completionRevision
 

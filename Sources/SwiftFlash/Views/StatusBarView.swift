@@ -231,6 +231,23 @@ struct StatusBarView: View {
                 .fixedSize()
                 .help(L10n("statusbar.encoding.help"))
 
+                if tab.isLargeFileMode {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9))
+                        Text(L10n("statusbar.largeFileMode"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color(nsColor: ZedTheme.typeName).opacity(0.14))
+                    )
+                    .help(L10n("statusbar.largeFileMode.help"))
+                }
+
                 Text(tab.language.rawValue)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Color(nsColor: tab.language.iconColor))

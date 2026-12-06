@@ -357,6 +357,7 @@ struct EditorTab: Identifiable, Equatable {
     var pendingJumpColumn: Int?
     var externalReloadRevision: Int = 0
     var hasExternalConflict: Bool = false
+    var isLargeFileMode: Bool = false
 
     @MainActor
     var content: String {
@@ -379,7 +380,8 @@ struct EditorTab: Identifiable, Equatable {
         pendingJumpLine: Int? = nil,
         pendingJumpColumn: Int? = nil,
         externalReloadRevision: Int = 0,
-        hasExternalConflict: Bool = false
+        hasExternalConflict: Bool = false,
+        isLargeFileMode: Bool? = nil
     ) {
         self.id = id
         self.url = url
@@ -396,6 +398,7 @@ struct EditorTab: Identifiable, Equatable {
         self.pendingJumpColumn = pendingJumpColumn
         self.externalReloadRevision = externalReloadRevision
         self.hasExternalConflict = hasExternalConflict
+        self.isLargeFileMode = isLargeFileMode ?? (content.utf8.count > WorkspaceState.largeFileModeThresholdBytes)
     }
 
     /// Updates buffer text in place and returns whether `isDirty` changed.

@@ -739,6 +739,33 @@ final class LSPManager: ObservableObject {
         return try? await conn.rename(url: url, line: line, character: character, newName: newName)
     }
 
+    func requestSemanticTokensRange(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        range: LSPRange,
+        workspaceRoot: URL
+    ) async -> [LSPSemanticToken] {
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url) else {
+            return []
+        }
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        guard let conn = sessions[sKey], conn.isInitialized, conn.supportsSemanticTokensRange else {
+            return []
+        }
+        let dKey = documentKey(url: url)
+        latestDocumentContents[dKey] = content
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestDocumentContents[dKey] ?? content,
+            connection: conn
+        )
+        return (try? await conn.semanticTokensRange(url: url, range: range)) ?? []
+    }
+
     func shutdownAll() {
         for (_, task) in pendingChangeTasks {
             task.cancel()
