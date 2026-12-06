@@ -1328,18 +1328,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         activeCodeActionMenuTargets.removeAll()
 
         let stageTarget = CodeActionMenuTarget { [weak self, weak workspace] in
-            Task.detached(priority: .userInitiated) {
-                let res = GitService.stageHunk(hunk, relativePath: relPath, in: repoTop)
-                await MainActor.run {
-                    guard let workspace else { return }
-                    if res.exitCode == 0 {
-                        workspace.statusMessage = L10n("git.hunk.staged")
-                        workspace.refreshGitMetadata()
-                        self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
-                    } else {
-                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
-                    }
+            Task { @MainActor [weak self, weak workspace] in
+                let res = await Task.detached(priority: .userInitiated) {
+                    GitService.stageHunk(hunk, relativePath: relPath, in: repoTop)
+                }.value
+                guard let workspace else { return }
+                if res.exitCode == 0 {
+                    workspace.statusMessage = L10n("git.hunk.staged")
+                    workspace.refreshGitMetadata()
+                    self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
                 }
             }
         }
@@ -1349,25 +1349,25 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         menu.addItem(stageItem)
 
         let revertTarget = CodeActionMenuTarget { [weak self, weak workspace] in
-            Task.detached(priority: .userInitiated) {
-                let res = GitService.revertHunk(hunk, relativePath: relPath, in: repoTop)
-                await MainActor.run {
-                    guard let workspace else { return }
-                    if res.exitCode == 0 {
-                        if let data = try? Data(contentsOf: fileURL),
-                           let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
-                            if let idx = workspace.openTabs.firstIndex(where: { $0.id == tab.id }) {
-                                workspace.openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
-                                workspace.openTabs[idx].externalReloadRevision += 1
-                            }
+            Task { @MainActor [weak self, weak workspace] in
+                let res = await Task.detached(priority: .userInitiated) {
+                    GitService.revertHunk(hunk, relativePath: relPath, in: repoTop)
+                }.value
+                guard let workspace else { return }
+                if res.exitCode == 0 {
+                    if let data = try? Data(contentsOf: fileURL),
+                       let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
+                        if let idx = workspace.openTabs.firstIndex(where: { $0.id == tab.id }) {
+                            workspace.openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
+                            workspace.openTabs[idx].externalReloadRevision += 1
                         }
-                        workspace.statusMessage = L10n("git.hunk.reverted")
-                        workspace.refreshGitMetadata()
-                        self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
-                    } else {
-                        let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
                     }
+                    workspace.statusMessage = L10n("git.hunk.reverted")
+                    workspace.refreshGitMetadata()
+                    self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
                 }
             }
         }
