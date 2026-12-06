@@ -326,39 +326,83 @@ final class TaskRunnerState: ObservableObject {
 
             let outPipe = Pipe()
             let errPipe = Pipe()
+            proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = outPipe
             proc.standardError = errPipe
 
-            final class DecoderState: @unchecked Sendable {
+            final class BatchStreamState: @unchecked Sendable {
                 private let lock = NSLock()
                 private var outDecoder = IncrementalLineDecoder()
                 private var errDecoder = IncrementalLineDecoder()
+                private var pendingUILines: [TaskOutputLine] = []
+                private var flushScheduled = false
 
-                func append(_ data: Data, isError: Bool) -> [String] {
+                func consume(_ data: Data, isError: Bool, root: URL, scheduleFlush: @escaping @Sendable () -> Void) {
                     lock.lock()
-                    defer { lock.unlock() }
-                    return isError ? errDecoder.append(data) : outDecoder.append(data)
+                    let rawLines = isError ? errDecoder.append(data) : outDecoder.append(data)
+                    lock.unlock()
+                    guard !rawLines.isEmpty else { return }
+                    let parsed = rawLines.map { line in
+                        TaskOutputLine(
+                            text: line,
+                            isError: isError,
+                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                        )
+                    }
+                    lock.lock()
+                    pendingUILines.append(contentsOf: parsed)
+                    let shouldSchedule = !flushScheduled
+                    if shouldSchedule { flushScheduled = true }
+                    lock.unlock()
+                    if shouldSchedule {
+                        scheduleFlush()
+                    }
                 }
 
-                func flush(isError: Bool) -> [String] {
+                func takePendingLines() -> [TaskOutputLine] {
                     lock.lock()
-                    defer { lock.unlock() }
-                    return isError ? errDecoder.flush() : outDecoder.flush()
+                    let batch = pendingUILines
+                    pendingUILines.removeAll(keepingCapacity: true)
+                    flushScheduled = false
+                    lock.unlock()
+                    return batch
+                }
+
+                func flushRemaining(root: URL) -> [TaskOutputLine] {
+                    lock.lock()
+                    let outTail = outDecoder.flush()
+                    let errTail = errDecoder.flush()
+                    var batch = pendingUILines
+                    pendingUILines.removeAll(keepingCapacity: false)
+                    flushScheduled = false
+                    lock.unlock()
+
+                    for line in outTail {
+                        batch.append(TaskOutputLine(
+                            text: line,
+                            isError: false,
+                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                        ))
+                    }
+                    for line in errTail {
+                        batch.append(TaskOutputLine(
+                            text: line,
+                            isError: true,
+                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                        ))
+                    }
+                    return batch
                 }
             }
 
-            let decoderState = DecoderState()
-            let emitParsedLines: @Sendable ([String], Bool) -> Void = { rawLines, isError in
-                guard !rawLines.isEmpty else { return }
-                let parsed = rawLines.map { line in
-                    TaskOutputLine(
-                        text: line,
-                        isError: isError,
-                        location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
-                    )
-                }
-                Task { @MainActor in
-                    weakSelf?.appendLines(parsed, for: runToken)
+            let streamState = BatchStreamState()
+            let scheduleBatchedFlush: @Sendable () -> Void = {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.04) {
+                    let batch = streamState.takePendingLines()
+                    guard !batch.isEmpty else { return }
+                    Task { @MainActor in
+                        weakSelf?.appendLines(batch, for: runToken)
+                    }
                 }
             }
 
@@ -371,55 +415,56 @@ final class TaskRunnerState: ObservableObject {
             }
             guard shouldProceed else { return }
 
-            outPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
+            let outReadHandle = outPipe.fileHandleForReading
+            let errReadHandle = errPipe.fileHandleForReading
+
+            let launchError: Error? = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let readGroup = DispatchGroup()
+                    do {
+                        try proc.run()
+                        try? outPipe.fileHandleForWriting.close()
+                        try? errPipe.fileHandleForWriting.close()
+
+                        readGroup.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            defer { readGroup.leave() }
+                            while let chunk = try? outReadHandle.read(upToCount: 16_384), !chunk.isEmpty {
+                                streamState.consume(chunk, isError: false, root: root, scheduleFlush: scheduleBatchedFlush)
+                            }
+                        }
+
+                        readGroup.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            defer { readGroup.leave() }
+                            while let chunk = try? errReadHandle.read(upToCount: 16_384), !chunk.isEmpty {
+                                streamState.consume(chunk, isError: true, root: root, scheduleFlush: scheduleBatchedFlush)
+                            }
+                        }
+
+                        proc.waitUntilExit()
+                        _ = readGroup.wait(timeout: .now() + 2.0)
+                        continuation.resume(returning: nil)
+                    } catch {
+                        continuation.resume(returning: error)
+                    }
                 }
-                emitParsedLines(decoderState.append(data, isError: false), false)
-            }
-            errPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                emitParsedLines(decoderState.append(data, isError: true), true)
             }
 
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-            } catch {
-                let errLine = TaskOutputLine(text: error.localizedDescription, isError: true, location: nil)
+            if let launchError {
+                let errLine = TaskOutputLine(text: launchError.localizedDescription, isError: true, location: nil)
                 await MainActor.run {
                     weakSelf?.appendLines([errLine], for: runToken)
                 }
             }
 
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? outReadHandle.close()
+            try? errReadHandle.close()
 
-            let remainingOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let tailOut = decoderState.append(remainingOut, isError: false) + decoderState.flush(isError: false)
-            if !tailOut.isEmpty {
-                let parsed = tailOut.map {
-                    TaskOutputLine(text: $0, isError: false, location: OutputLocationParser.parseLocation(from: $0, workspaceRoot: root))
-                }
+            let finalBatch = streamState.flushRemaining(root: root)
+            if !finalBatch.isEmpty {
                 await MainActor.run {
-                    weakSelf?.appendLines(parsed, for: runToken)
-                }
-            }
-
-            let remainingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let tailErr = decoderState.append(remainingErr, isError: true) + decoderState.flush(isError: true)
-            if !tailErr.isEmpty {
-                let parsed = tailErr.map {
-                    TaskOutputLine(text: $0, isError: true, location: OutputLocationParser.parseLocation(from: $0, workspaceRoot: root))
-                }
-                await MainActor.run {
-                    weakSelf?.appendLines(parsed, for: runToken)
+                    weakSelf?.appendLines(finalBatch, for: runToken)
                 }
             }
 

@@ -120,11 +120,26 @@ struct UTF8StreamDecoder: Sendable {
                     i += 1
                 }
             } else if b0 >= 0xE0 && b0 <= 0xEF {
-                if i + 2 >= n { break }
+                if i + 1 >= n { break }
                 let b1 = pending[i + 1]
+                // Validate first continuation byte immediately (rejects non-continuation, overlong E0 80..9F, and surrogates ED A0..BF)
+                let b1Valid = (b1 & 0xC0) == 0x80
+                    && !(b0 == 0xE0 && b1 < 0xA0)
+                    && !(b0 == 0xED && b1 > 0x9F)
+                if !b1Valid {
+                    output.append("\u{FFFD}")
+                    i += 1
+                    continue
+                }
+                if i + 2 >= n { break }
                 let b2 = pending[i + 2]
+                if (b2 & 0xC0) != 0x80 {
+                    output.append("\u{FFFD}")
+                    i += 1
+                    continue
+                }
                 let cp = (UInt32(b0 & 0x0F) << 12) | (UInt32(b1 & 0x3F) << 6) | UInt32(b2 & 0x3F)
-                if (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, let scalar = UnicodeScalar(cp) {
+                if cp >= 0x800, let scalar = UnicodeScalar(cp) {
                     output.unicodeScalars.append(scalar)
                     i += 3
                 } else {
@@ -132,15 +147,36 @@ struct UTF8StreamDecoder: Sendable {
                     i += 1
                 }
             } else if b0 >= 0xF0 && b0 <= 0xF4 {
-                if i + 3 >= n { break }
+                if i + 1 >= n { break }
                 let b1 = pending[i + 1]
+                // Validate first continuation byte immediately (rejects overlong F0 80..8F and >U+10FFFF F4 90..BF)
+                let b1Valid = (b1 & 0xC0) == 0x80
+                    && !(b0 == 0xF0 && b1 < 0x90)
+                    && !(b0 == 0xF4 && b1 > 0x8F)
+                if !b1Valid {
+                    output.append("\u{FFFD}")
+                    i += 1
+                    continue
+                }
+                if i + 2 >= n { break }
                 let b2 = pending[i + 2]
+                if (b2 & 0xC0) != 0x80 {
+                    output.append("\u{FFFD}")
+                    i += 1
+                    continue
+                }
+                if i + 3 >= n { break }
                 let b3 = pending[i + 3]
+                if (b3 & 0xC0) != 0x80 {
+                    output.append("\u{FFFD}")
+                    i += 1
+                    continue
+                }
                 let cp = (UInt32(b0 & 0x07) << 18)
                     | (UInt32(b1 & 0x3F) << 12)
                     | (UInt32(b2 & 0x3F) << 6)
                     | UInt32(b3 & 0x3F)
-                if (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80, let scalar = UnicodeScalar(cp) {
+                if cp >= 0x10000 && cp <= 0x10FFFF, let scalar = UnicodeScalar(cp) {
                     output.unicodeScalars.append(scalar)
                     i += 4
                 } else {
@@ -245,11 +281,28 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         let clampedRows = max(4, min(200, newRows))
         guard clampedCols != cols || clampedRows != rows else { return }
 
+        var sourceRows = grid
+        var newCursorRow = cursorRow
+
+        // When shrinking height on the primary screen with the cursor below the new bottom,
+        // push excess top lines into scrollback so the active command line stays visible.
+        if !isUsingAlternateScreen, clampedRows < sourceRows.count, newCursorRow >= clampedRows {
+            let overflow = min(sourceRows.count - clampedRows, newCursorRow - (clampedRows - 1))
+            if overflow > 0 {
+                scrollback.append(contentsOf: sourceRows[0..<overflow])
+                if scrollback.count > maxScrollback {
+                    scrollback.removeFirst(scrollback.count - maxScrollback)
+                }
+                sourceRows.removeFirst(overflow)
+                newCursorRow -= overflow
+            }
+        }
+
         var resized: [[TerminalCell]] = []
         resized.reserveCapacity(clampedRows)
         for r in 0..<clampedRows {
-            if r < grid.count {
-                var row = grid[r]
+            if r < sourceRows.count {
+                var row = sourceRows[r]
                 if row.count < clampedCols {
                     row.append(contentsOf: Array(repeating: TerminalCell.blank, count: clampedCols - row.count))
                 } else if row.count > clampedCols {
@@ -266,7 +319,7 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         grid = resized
         scrollTop = 0
         scrollBottom = rows - 1
-        cursorRow = min(cursorRow, rows - 1)
+        cursorRow = max(0, min(newCursorRow, rows - 1))
         cursorCol = min(cursorCol, cols - 1)
         wrapPending = false
     }
@@ -464,6 +517,15 @@ final class VT100TerminalEmulator: @unchecked Sendable {
     // MARK: - CSI Dispatcher
 
     private func dispatchCSI(final: Character, paramsRaw: String) {
+        // Ignore private sequences starting with '<', '=', '>' (e.g. modifyOtherKeys ESC[>4;2m,
+        // Kitty keyboard protocol ESC[>1u) or containing CSI intermediate bytes (0x20...0x2F, e.g. DECSCUSR ESC[2 q).
+        if let first = paramsRaw.first, first == "<" || first == "=" || first == ">" {
+            return
+        }
+        if paramsRaw.unicodeScalars.contains(where: { $0.value >= 0x20 && $0.value <= 0x2F }) {
+            return
+        }
+
         let isPrivate = paramsRaw.hasPrefix("?")
         let stripped = isPrivate ? String(paramsRaw.dropFirst()) : paramsRaw
         let cleanParams = stripped.filter { $0.isNumber || $0 == ";" }
@@ -864,10 +926,32 @@ final class VT100TerminalEmulator: @unchecked Sendable {
     }
 
     private static func isWideCharacter(_ ch: Character) -> Bool {
+        if ch.unicodeScalars.contains(where: { $0.value == 0xFE0F }) {
+            return true
+        }
         guard let scalar = ch.unicodeScalars.first else { return false }
         let v = scalar.value
         if v < 0x1100 { return false }
         return (0x1100...0x115F).contains(v)
+            || (0x231A...0x231B).contains(v)
+            || (0x23E9...0x23EC).contains(v)
+            || v == 0x23F0 || v == 0x23F3
+            || (0x25FD...0x25FE).contains(v)
+            || (0x2614...0x2615).contains(v)
+            || (0x2648...0x2653).contains(v)
+            || v == 0x267F || v == 0x2693 || v == 0x26A1
+            || (0x26AA...0x26AB).contains(v)
+            || (0x26BD...0x26BE).contains(v)
+            || (0x26C4...0x26C5).contains(v)
+            || v == 0x26CE || v == 0x26D4 || v == 0x26EA
+            || (0x26F2...0x26F3).contains(v)
+            || v == 0x26F5 || v == 0x26FA || v == 0x26FD
+            || v == 0x2705 || (0x270A...0x270B).contains(v)
+            || v == 0x2728 || v == 0x274C || v == 0x274E
+            || (0x2753...0x2755).contains(v) || v == 0x2757
+            || (0x2795...0x2797).contains(v)
+            || v == 0x27B0 || v == 0x27BF
+            || (0x2B1B...0x2B1C).contains(v) || v == 0x2B50 || v == 0x2B55
             || (0x2E80...0x9FFF).contains(v)
             || (0xAC00...0xD7A3).contains(v)
             || (0xF900...0xFAFF).contains(v)
@@ -875,7 +959,7 @@ final class VT100TerminalEmulator: @unchecked Sendable {
             || (0xFE30...0xFE6F).contains(v)
             || (0xFF00...0xFF60).contains(v)
             || (0xFFE0...0xFFE6).contains(v)
-            || (0x1F300...0x1FAFF).contains(v)
+            || (0x1F000...0x1FAFF).contains(v)
             || (0x20000...0x2FFFD).contains(v)
     }
 }
@@ -888,6 +972,9 @@ final class PTYProcessController: @unchecked Sendable {
     private var masterFD: Int32 = -1
     private var childPID: pid_t = -1
     private var readSource: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var isWriteSourceResumed = false
+    private var pendingWriteBuffer = Data()
     private var isClosed = false
 
     var onOutput: (@Sendable (Data) -> Void)?
@@ -954,31 +1041,37 @@ final class PTYProcessController: @unchecked Sendable {
             _exit(127)
         }
 
-        // Parent process
+        // Parent process: mark FD_CLOEXEC so spawned tools/LSPs never inherit master PTY fd.
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let flags = fcntl(fd, F_GETFL)
         if flags >= 0 {
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        let rSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+        rSource.setEventHandler { [weak self] in
+            self?.readAvailableBytes()
+        }
+        rSource.setCancelHandler { [fd] in
+            Darwin.close(fd)
+        }
+
+        let wSource = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: ioQueue)
+        wSource.setEventHandler { [weak self] in
+            self?.drainWriteBufferOnIOQueue()
         }
 
         lock.lock()
         masterFD = fd
         childPID = pid
         isClosed = false
+        pendingWriteBuffer.removeAll(keepingCapacity: true)
+        readSource = rSource
+        writeSource = wSource
+        isWriteSourceResumed = false
         lock.unlock()
 
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
-        source.setEventHandler { [weak self] in
-            self?.readAvailableBytes()
-        }
-        source.setCancelHandler { [fd] in
-            Darwin.close(fd)
-        }
-
-        lock.lock()
-        readSource = source
-        lock.unlock()
-
-        source.resume()
+        rSource.resume()
     }
 
     func write(_ data: Data) {
@@ -986,24 +1079,80 @@ final class PTYProcessController: @unchecked Sendable {
         ioQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let fd = self.masterFD
             let closed = self.isClosed
+            let fd = self.masterFD
+            if !closed && fd >= 0 {
+                self.pendingWriteBuffer.append(data)
+            }
             self.lock.unlock()
             guard !closed, fd >= 0 else { return }
+            self.drainWriteBufferOnIOQueue()
+        }
+    }
 
-            data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var written = 0
-                while written < data.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                    if n > 0 {
-                        written += n
-                    } else if errno == EINTR || errno == EAGAIN {
-                        usleep(1000)
-                    } else {
-                        break
-                    }
+    private func drainWriteBufferOnIOQueue() {
+        while true {
+            lock.lock()
+            guard !isClosed, masterFD >= 0 else {
+                pendingWriteBuffer.removeAll(keepingCapacity: false)
+                let wSource = writeSource
+                let shouldSuspend = isWriteSourceResumed
+                if shouldSuspend { isWriteSourceResumed = false }
+                lock.unlock()
+                if shouldSuspend { wSource?.suspend() }
+                return
+            }
+
+            guard !pendingWriteBuffer.isEmpty else {
+                let wSource = writeSource
+                let shouldSuspend = isWriteSourceResumed
+                if shouldSuspend { isWriteSourceResumed = false }
+                lock.unlock()
+                if shouldSuspend { wSource?.suspend() }
+                return
+            }
+
+            let fd = masterFD
+            let chunk = pendingWriteBuffer
+            lock.unlock()
+
+            let writeResult: (written: Int, err: Int32) = chunk.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return (chunk.count, 0) }
+                let n = Darwin.write(fd, base, chunk.count)
+                return n >= 0 ? (n, 0) : (-1, errno)
+            }
+
+            if writeResult.written > 0 {
+                lock.lock()
+                let removeCount = min(writeResult.written, pendingWriteBuffer.count)
+                if removeCount > 0 {
+                    pendingWriteBuffer.removeFirst(removeCount)
                 }
+                lock.unlock()
+                continue
+            } else if writeResult.err == EINTR {
+                continue
+            } else if writeResult.err == EAGAIN || writeResult.err == EWOULDBLOCK {
+                // Kernel PTY input buffer full: resume writeSource and yield ioQueue immediately
+                // so readSource keeps draining child echo and avoids circular deadlock.
+                lock.lock()
+                if !isClosed, let wSource = writeSource, !isWriteSourceResumed {
+                    isWriteSourceResumed = true
+                    lock.unlock()
+                    wSource.resume()
+                } else {
+                    lock.unlock()
+                }
+                return
+            } else {
+                lock.lock()
+                pendingWriteBuffer.removeAll(keepingCapacity: false)
+                let wSource = writeSource
+                let shouldSuspend = isWriteSourceResumed
+                if shouldSuspend { isWriteSourceResumed = false }
+                lock.unlock()
+                if shouldSuspend { wSource?.suspend() }
+                return
             }
         }
     }
@@ -1031,22 +1180,46 @@ final class PTYProcessController: @unchecked Sendable {
     func stop() {
         lock.lock()
         let pid = childPID
-        let source = readSource
+        let rSource = readSource
+        let wSource = writeSource
+        let wasWriteResumed = isWriteSourceResumed
         let alreadyClosed = isClosed
         isClosed = true
         childPID = -1
         masterFD = -1
         readSource = nil
+        writeSource = nil
+        isWriteSourceResumed = false
+        pendingWriteBuffer.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        guard !alreadyClosed || source != nil || pid > 0 else { return }
-        source?.cancel()
+        guard !alreadyClosed || rSource != nil || wSource != nil || pid > 0 else { return }
+        if let wSource {
+            if !wasWriteResumed {
+                wSource.resume()
+            }
+            wSource.cancel()
+        }
+        rSource?.cancel()
 
         if pid > 0 {
             _ = kill(-pid, SIGHUP)
             ProcessRunner.terminateProcessTree(rootPID: pid)
-            var status: Int32 = 0
-            _ = waitpid(pid, &status, WNOHANG)
+            // Reap asynchronously with a 300ms grace window + SIGKILL fallback so no <defunct> zombies leak.
+            DispatchQueue.global(qos: .utility).async {
+                var status: Int32 = 0
+                let deadline = Date().addingTimeInterval(0.3)
+                while Date() < deadline {
+                    let reaped = waitpid(pid, &status, WNOHANG)
+                    if reaped == pid || reaped < 0 {
+                        return
+                    }
+                    Thread.sleep(forTimeInterval: 0.025)
+                }
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+                _ = waitpid(pid, &status, 0)
+            }
         }
     }
 
@@ -1058,9 +1231,13 @@ final class PTYProcessController: @unchecked Sendable {
         guard !closed, fd >= 0 else { return }
 
         var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
+        var totalRead = 0
+        let maxBytesPerBurst = 65_536
+
+        while totalRead < maxBytesPerBurst {
             let count = Darwin.read(fd, &buffer, buffer.count)
             if count > 0 {
+                totalRead += count
                 let chunk = Data(buffer[0..<count])
                 onOutput?(chunk)
             } else if count == 0 {
@@ -1087,13 +1264,24 @@ final class PTYProcessController: @unchecked Sendable {
         }
         isClosed = true
         let pid = childPID
-        let source = readSource
+        let rSource = readSource
+        let wSource = writeSource
+        let wasWriteResumed = isWriteSourceResumed
         childPID = -1
         masterFD = -1
         readSource = nil
+        writeSource = nil
+        isWriteSourceResumed = false
+        pendingWriteBuffer.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        source?.cancel()
+        if let wSource {
+            if !wasWriteResumed {
+                wSource.resume()
+            }
+            wSource.cancel()
+        }
+        rSource?.cancel()
         var exitCode: Int32 = 0
         if pid > 0 {
             var status: Int32 = 0
@@ -1126,6 +1314,9 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     let emulator: VT100TerminalEmulator
     private let pty = PTYProcessController()
     private var hasStarted = false
+    private var generation: UInt64 = 0
+    private var pendingOutputBuffer = Data()
+    private var outputFlushTask: Task<Void, Never>?
 
     init(workingDirectory: URL, title: String? = nil) {
         self.currentDirectory = workingDirectory.standardized
@@ -1147,23 +1338,42 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
                 self?.currentDirectory = newURL
             }
         }
+    }
 
+    private func bindPTYCallbacks(forGeneration expectedGen: UInt64) {
         pty.onOutput = { [weak self] data in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.emulator.feed(data)
-                self.renderTick &+= 1
+                guard let self, self.generation == expectedGen else { return }
+                self.pendingOutputBuffer.append(data)
+                if self.outputFlushTask == nil {
+                    self.outputFlushTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 12_000_000)
+                        guard let self, !Task.isCancelled else { return }
+                        self.outputFlushTask = nil
+                        guard self.generation == expectedGen else { return }
+                        self.flushPendingOutput()
+                    }
+                }
             }
         }
         pty.onExit = { [weak self] code in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == expectedGen else { return }
+                self.flushPendingOutput()
                 self.isAlive = false
                 let msg = "\r\n\u{1B}[33m" + L10n("terminal.exitCodeFormat", Int(code)) + "\u{1B}[0m\r\n"
                 self.emulator.feed(string: msg)
                 self.renderTick &+= 1
             }
         }
+    }
+
+    private func flushPendingOutput() {
+        guard !pendingOutputBuffer.isEmpty else { return }
+        let chunk = pendingOutputBuffer
+        pendingOutputBuffer.removeAll(keepingCapacity: true)
+        emulator.feed(chunk)
+        renderTick &+= 1
     }
 
     func startIfNeeded(cols: Int = 100, rows: Int = 24) {
@@ -1177,9 +1387,16 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
             currentDirectory = directory.standardized
             title = directory.lastPathComponent
         }
+        generation &+= 1
+        let activeGen = generation
+        outputFlushTask?.cancel()
+        outputFlushTask = nil
+        pendingOutputBuffer.removeAll(keepingCapacity: true)
+
         let targetCols = cols ?? emulator.cols
         let targetRows = rows ?? emulator.rows
         emulator.resize(cols: targetCols, rows: targetRows)
+        bindPTYCallbacks(forGeneration: activeGen)
         do {
             try pty.start(workingDirectory: currentDirectory, cols: targetCols, rows: targetRows)
             isAlive = true
@@ -1230,6 +1447,10 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     }
 
     func shutdown() {
+        generation &+= 1
+        outputFlushTask?.cancel()
+        outputFlushTask = nil
+        pendingOutputBuffer.removeAll(keepingCapacity: false)
         pty.stop()
         isAlive = false
     }
@@ -1614,11 +1835,19 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         case 125: // Down
             session.sendInput(Data((appCursor ? "\u{1B}OB" : "\u{1B}[B").utf8))
             return
-        case 124: // Right
-            session.sendInput(Data((appCursor ? "\u{1B}OC" : "\u{1B}[C").utf8))
+        case 124: // Right (Option+Right = forward-word \ef)
+            if flags.contains(.option) {
+                session.sendInput(Data("\u{1B}f".utf8))
+            } else {
+                session.sendInput(Data((appCursor ? "\u{1B}OC" : "\u{1B}[C").utf8))
+            }
             return
-        case 123: // Left
-            session.sendInput(Data((appCursor ? "\u{1B}OD" : "\u{1B}[D").utf8))
+        case 123: // Left (Option+Left = backward-word \eb)
+            if flags.contains(.option) {
+                session.sendInput(Data("\u{1B}b".utf8))
+            } else {
+                session.sendInput(Data((appCursor ? "\u{1B}OD" : "\u{1B}[D").utf8))
+            }
             return
         case 115: // Home
             session.sendInput(Data((appCursor ? "\u{1B}OH" : "\u{1B}[H").utf8))

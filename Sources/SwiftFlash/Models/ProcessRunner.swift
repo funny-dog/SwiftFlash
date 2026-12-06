@@ -187,6 +187,7 @@ enum ProcessRunner {
 
         let outPipe = Pipe()
         let errPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = outPipe
         process.standardError = errPipe
 
@@ -200,6 +201,8 @@ enum ProcessRunner {
                 timedOut: false
             )
         }
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
 
         final class Box: @unchecked Sendable {
             private let lock = NSLock()
@@ -266,7 +269,10 @@ enum ProcessRunner {
 
         process.waitUntilExit()
         timeoutItem?.cancel()
-        group.wait()
+        // Short timeout prevents permanent hang if a detached grandchild inherited pipe write FDs.
+        _ = group.wait(timeout: .now() + 1.5)
+        try? outHandle.close()
+        try? errHandle.close()
 
         let (stdoutData, stderrData, timedOut) = box.snapshot()
         return ProcessRunResult(
@@ -282,13 +288,24 @@ enum ProcessRunner {
     static func terminateProcessTree(rootPID: pid_t) {
         guard rootPID > 1 else { return }
         let descendants = descendantPIDs(of: rootPID)
-        // Signal deepest children first, then the root shell process.
+        // Signal parent first so it stops spawning new children, then signal descendants.
+        Darwin.kill(rootPID, SIGINT)
+        Darwin.kill(rootPID, SIGTERM)
         for pid in descendants.reversed() {
             Darwin.kill(pid, SIGINT)
             Darwin.kill(pid, SIGTERM)
         }
-        Darwin.kill(rootPID, SIGINT)
-        Darwin.kill(rootPID, SIGTERM)
+
+        let targetPIDs = [rootPID] + descendants
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+            // Re-check live descendants plus original targets and escalate stubborn survivors to SIGKILL.
+            let remaining = Set(targetPIDs).union(descendantPIDs(of: rootPID))
+            for pid in remaining where pid > 1 {
+                if Darwin.kill(pid, 0) == 0 {
+                    Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
     }
 
     static func descendantPIDs(of rootPID: pid_t) -> [pid_t] {
