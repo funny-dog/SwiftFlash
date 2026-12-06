@@ -220,7 +220,18 @@ enum CodeLanguage: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    static func isSwiftShebang(in text: String) -> Bool {
+        guard text.hasPrefix("#!") else { return false }
+        let firstLineEnd = text.firstIndex(of: "\n") ?? text.endIndex
+        let firstLine = text[..<firstLineEnd].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return firstLine.contains("/swift") || firstLine.hasSuffix(" swift") || firstLine.contains(" swift ")
+    }
+
     static func detect(from url: URL) -> CodeLanguage {
+        detect(from: url, content: nil)
+    }
+
+    static func detect(from url: URL, content: String?) -> CodeLanguage {
         let ext = url.pathExtension.lowercased()
         let name = url.lastPathComponent.lowercased()
         if name == "package.swift" || ext == "swift" { return .swift }
@@ -239,7 +250,21 @@ enum CodeLanguage: String, CaseIterable, Identifiable, Sendable {
         case "html", "htm", "xml", "plist": return .html
         case "css", "scss": return .css
         case "diff", "patch": return .diff
-        default: return .plainText
+        default:
+            if let content, content.hasPrefix("#!") {
+                let firstLineEnd = content.firstIndex(of: "\n") ?? content.endIndex
+                let firstLine = content[..<firstLineEnd].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if firstLine.contains("/swift") || firstLine.hasSuffix(" swift") || firstLine.contains(" swift ") {
+                    return .swift
+                }
+                if firstLine.contains("python") {
+                    return .python
+                }
+                if firstLine.contains("bash") || firstLine.contains("zsh") || firstLine.hasSuffix("/sh") || firstLine.hasSuffix(" sh") {
+                    return .shell
+                }
+            }
+            return .plainText
         }
     }
 }

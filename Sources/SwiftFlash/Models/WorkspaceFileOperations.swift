@@ -307,7 +307,7 @@ extension WorkspaceState {
             title: targetURL.lastPathComponent,
             content: decoded.text,
             savedContent: decoded.text,
-            language: CodeLanguage.detect(from: targetURL),
+            language: CodeLanguage.detect(from: targetURL, content: decoded.text),
             encoding: decoded.encoding,
             pendingJumpLine: line,
             pendingJumpColumn: column
@@ -819,7 +819,7 @@ extension WorkspaceState {
             guard panel.runModal() == .OK, let chosenURL = panel.url else { return false }
             tab.url = chosenURL.standardized
             tab.title = chosenURL.lastPathComponent
-            tab.language = CodeLanguage.detect(from: chosenURL)
+            tab.language = CodeLanguage.detect(from: chosenURL, content: tab.content)
             tab.externalReloadRevision += 1
         }
 

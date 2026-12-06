@@ -444,6 +444,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private let invisibleCharactersDelegate = FlashInvisibleCharactersDelegate()
     private var foldableRanges: [CodeFoldEngine.FoldRange] = []
     private var foldComputeTask: Task<Void, Never>?
+    private var detectedSwiftTests: [SwiftTestTargetDescriptor] = []
     private var pendingIncrementalChange: LSPContentChangeEvent?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
     private var highlightedRanges = IndexSet()
@@ -485,6 +486,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         self.gutterView.updateFontSize(ThemeManager.shared.editorFontSize)
         self.gutterView.onToggleFoldLine = { [weak self] lineIndex in
             self?.toggleFold(atLine: lineIndex)
+        }
+        self.gutterView.onRunTestAtLine = { [weak self] lineIndex in
+            self?.runSwiftTest(atLine: lineIndex)
         }
         setupUI()
         setupObservers()
@@ -1169,21 +1173,57 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
             }
             guard !Task.isCancelled else { return }
-            let snapshot: String? = await MainActor.run { [weak self] in
-                self?.textView.textStorage?.string
+            let snapshot: (text: String, language: CodeLanguage)? = await MainActor.run { [weak self] in
+                guard let self, let str = self.textView.textStorage?.string else { return nil }
+                return (str, self.textView.currentLanguage)
             }
-            guard let text = snapshot, !Task.isCancelled else { return }
-            let computed = await Task.detached(priority: .utility) {
-                CodeFoldEngine.computeFoldableRanges(in: text as NSString)
+            guard let snapshot, !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .utility) { () -> ([CodeFoldEngine.FoldRange], [SwiftTestTargetDescriptor]) in
+                let folds = CodeFoldEngine.computeFoldableRanges(in: snapshot.text as NSString)
+                let tests = snapshot.language == .swift
+                    ? ProjectTaskDetector.detectSwiftTests(in: snapshot.text)
+                    : []
+                return (folds, tests)
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.foldableRanges = computed
-                self.gutterView.foldableLineStarts = Set(computed.map(\.startLine))
+                self.foldableRanges = computed.0
+                self.detectedSwiftTests = computed.1
+                self.gutterView.foldableLineStarts = Set(computed.0.map(\.startLine))
+                self.gutterView.runnableTestLines = Set(computed.1.map(\.lineIndex))
                 self.syncFoldedLinesToGutter()
             }
         }
+    }
+
+    func runSwiftTest(atLine lineIndex: Int) {
+        guard let workspace,
+              let descriptor = detectedSwiftTests.first(where: { $0.lineIndex == lineIndex }) else {
+            return
+        }
+        let task = ProjectTask(
+            id: "swift-test-single-\(descriptor.filterExpression)",
+            name: "Test \(descriptor.displayName)",
+            command: descriptor.command,
+            kind: .test,
+            sourceLabel: "Swift Test"
+        )
+        workspace.runTask(task)
+    }
+
+    func runSwiftTestAtCursor() {
+        guard let workspace else { return }
+        if detectedSwiftTests.isEmpty, textView.currentLanguage == .swift, let text = textView.textStorage?.string {
+            detectedSwiftTests = ProjectTaskDetector.detectSwiftTests(in: text)
+        }
+        let curLine = gutterView.activeLineIndex
+        let candidate = detectedSwiftTests.last(where: { $0.lineIndex <= curLine }) ?? detectedSwiftTests.first
+        guard let descriptor = candidate else {
+            workspace.statusMessage = L10n("runner.noSwiftTestAtCursor")
+            return
+        }
+        runSwiftTest(atLine: descriptor.lineIndex)
     }
 
     func toggleFold(atLine lineIndex: Int) {
@@ -2301,6 +2341,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             applyTextEdits: { [weak view] tabID, edits in
                 view?.applyLSPTextEdits(tabID: tabID, edits: edits) ?? false
+            },
+            runTestAtCursor: { [weak view] in
+                view?.runSwiftTestAtCursor()
             }
         )
         workspace.registerEditorHandlers(handlers, for: pane)

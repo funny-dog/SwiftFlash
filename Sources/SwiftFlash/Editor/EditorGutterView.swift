@@ -22,7 +22,15 @@ final class EditorGutterView: NSView {
             }
         }
     }
+    var runnableTestLines: Set<Int> = [] {
+        didSet {
+            if oldValue != runnableTestLines {
+                needsDisplay = true
+            }
+        }
+    }
     var onToggleFoldLine: ((Int) -> Void)?
+    var onRunTestAtLine: ((Int) -> Void)?
 
     var activeLineIndex: Int = 0 {
         didSet {
@@ -120,6 +128,10 @@ final class EditorGutterView: NSView {
             guard linePos.height > 0 else { continue }
             let yInGutter = textView.convert(NSPoint(x: 0, y: linePos.yPos), to: self).y
             if pt.y >= yInGutter && pt.y <= yInGutter + linePos.height {
+                if runnableTestLines.contains(linePos.index), pt.x <= 16 {
+                    onRunTestAtLine?(linePos.index)
+                    return
+                }
                 if foldableLineStarts.contains(linePos.index) || foldedLineStarts.contains(linePos.index) {
                     if pt.x >= bounds.width - 18 {
                         onToggleFoldLine?(linePos.index)
@@ -183,6 +195,8 @@ final class EditorGutterView: NSView {
                 NSColor(hex: sev.colorHex).setFill()
                 let dotRect = NSRect(x: 5, y: yInGutter + (linePos.height - 5) / 2.0, width: 5, height: 5)
                 NSBezierPath(ovalIn: dotRect).fill()
+            } else if runnableTestLines.contains(linePos.index) {
+                drawTestRunPlayTriangle(centerX: 8.0, centerY: yInGutter + linePos.height / 2.0)
             }
 
             let glyph = cachedGlyph(forLineNumber: linePos.index + 1, isCurrent: isCurrent)
@@ -206,6 +220,17 @@ final class EditorGutterView: NSView {
         }
 
         context?.restoreGState()
+    }
+
+    private func drawTestRunPlayTriangle(centerX: CGFloat, centerY: CGFloat) {
+        let path = NSBezierPath()
+        let r: CGFloat = 3.2
+        path.move(to: NSPoint(x: centerX - r * 0.7, y: centerY - r))
+        path.line(to: NSPoint(x: centerX + r * 0.95, y: centerY))
+        path.line(to: NSPoint(x: centerX - r * 0.7, y: centerY + r))
+        path.close()
+        ZedTheme.string.setFill()
+        path.fill()
     }
 
     private func drawFoldChevron(collapsed: Bool, centerX: CGFloat, centerY: CGFloat) {

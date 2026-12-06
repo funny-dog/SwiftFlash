@@ -29,6 +29,7 @@ struct EditorPaneHandlers {
     var requestCodeActions: (() -> Void)?
     var requestRename: (() -> Void)?
     var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
+    var runTestAtCursor: (() -> Void)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -233,6 +234,10 @@ final class WorkspaceState: ObservableObject {
     var onRequestRenameAction: (() -> Void)? {
         get { activePaneHandlers?.requestRename }
         set { setLegacyHandler(\.requestRename, newValue) }
+    }
+    var onRunTestAtCursorAction: (() -> Void)? {
+        get { activePaneHandlers?.runTestAtCursor }
+        set { setLegacyHandler(\.runTestAtCursor, newValue) }
     }
 
     // Window / Chrome actions
@@ -718,7 +723,7 @@ final class WorkspaceState: ObservableObject {
                 title: fileURL.lastPathComponent,
                 content: decoded.text,
                 savedContent: decoded.text,
-                language: CodeLanguage.detect(from: fileURL),
+                language: CodeLanguage.detect(from: fileURL, content: decoded.text),
                 encoding: decoded.encoding,
                 pendingJumpLine: rec.cursorLine > 1 ? rec.cursorLine : nil,
                 pendingJumpColumn: rec.cursorColumn > 1 ? rec.cursorColumn : nil

@@ -113,6 +113,15 @@ struct CommandPaletteModalView: View {
                 action: { _ = workspace.jumpToDiagnostic(next: false) }
             ),
             PaletteCommand(
+                id: "runner.runSwiftTestAtCursor",
+                title: L10n("command.runTestAtCursor"),
+                category: "Run",
+                shortcut: "",
+                icon: "play.circle.fill",
+                keywords: "swift test xctest filter run unit test cursor",
+                action: { workspace.onRunTestAtCursorAction?() }
+            ),
+            PaletteCommand(
                 id: "nav.back",
                 title: L10n("menu.go.back"),
                 category: "Go",

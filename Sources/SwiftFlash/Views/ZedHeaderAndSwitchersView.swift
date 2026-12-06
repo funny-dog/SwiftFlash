@@ -174,7 +174,28 @@ struct ZedTopHeaderBarView: View {
                 if workspace.hasWorkspaceOpen, !taskRunner.detectedTasks.isEmpty {
                     HStack(spacing: 4) {
                         Menu {
-                            ForEach(taskRunner.detectedTasks) { task in
+                            let targetTasks = taskRunner.detectedTasks.filter { $0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-") }
+                            let generalTasks = taskRunner.detectedTasks.filter { !($0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-")) }
+
+                            if !targetTasks.isEmpty {
+                                Section(L10n("runner.swiftpmTargets")) {
+                                    ForEach(targetTasks) { task in
+                                        Button {
+                                            workspace.runTask(task)
+                                        } label: {
+                                            HStack {
+                                                Image(systemName: task.kind == .test ? "checkmark.diamond" : "play.circle")
+                                                Text("\(task.name)  (\(task.sourceLabel))")
+                                                if task.id == taskRunner.selectedTask?.id {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            ForEach(generalTasks) { task in
                                 Button {
                                     workspace.runTask(task)
                                 } label: {

@@ -669,7 +669,10 @@ final class LocalizationManager: ObservableObject {
         "lsp.rename.confirm": "Rename",
         "lsp.rename.unavailable": "Symbol cannot be renamed at cursor",
         "lsp.edit.appliedFormat": "Applied edits to %d file(s)",
-        "lsp.edit.appliedNamedFormat": "Applied \"%@\" (%d file(s))"
+        "lsp.edit.appliedNamedFormat": "Applied \"%@\" (%d file(s))",
+        "runner.swiftpmTargets": "SwiftPM Targets",
+        "runner.noSwiftTestAtCursor": "No XCTest or @Test function found in this Swift file",
+        "command.runTestAtCursor": "Run Swift Test at Cursor"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -886,6 +889,9 @@ final class LocalizationManager: ObservableObject {
         "lsp.rename.confirm": "重命名",
         "lsp.rename.unavailable": "当前位置无法重命名符号",
         "lsp.edit.appliedFormat": "已应用修改至 %d 个文件",
-        "lsp.edit.appliedNamedFormat": "已应用“%@”（%d 个文件）"
+        "lsp.edit.appliedNamedFormat": "已应用“%@”（%d 个文件）",
+        "runner.swiftpmTargets": "SwiftPM 目标",
+        "runner.noSwiftTestAtCursor": "当前 Swift 文件未检测到 XCTest 或 @Test 测试函数",
+        "command.runTestAtCursor": "运行光标处的 Swift 测试"
     ]
 }

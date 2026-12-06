@@ -16,13 +16,227 @@ struct ProjectTask: Identifiable, Equatable, Sendable {
     let sourceLabel: String
 }
 
+struct SwiftPMTargetInfo: Equatable, Sendable {
+    let name: String
+    let type: String // "executable", "test", "regular", etc.
+}
+
+struct SwiftTestTargetDescriptor: Equatable, Sendable {
+    let lineIndex: Int // 0-based
+    let suiteName: String?
+    let testName: String
+
+    var filterExpression: String {
+        if let suiteName, !suiteName.isEmpty {
+            return "\(suiteName)/\(testName)"
+        }
+        return testName
+    }
+
+    var command: String {
+        "swift test --filter \(ProjectTaskDetector.shellQuoted(filterExpression))"
+    }
+
+    var displayName: String {
+        if let suiteName, !suiteName.isEmpty {
+            return "\(suiteName).\(testName)"
+        }
+        return testName
+    }
+}
+
 enum ProjectTaskDetector {
-    static func detectTasks(in rootURL: URL, activeFileURL: URL? = nil) -> [ProjectTask] {
+    static func parseSwiftPMDumpPackageJSON(_ data: Data) -> [SwiftPMTargetInfo] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawTargets = obj["targets"] as? [[String: Any]] else {
+            return []
+        }
+        var targets: [SwiftPMTargetInfo] = []
+        for item in rawTargets {
+            guard let name = item["name"] as? String, !name.isEmpty,
+                  let type = item["type"] as? String else {
+                continue
+            }
+            if type == "executable" || type == "test" {
+                targets.append(SwiftPMTargetInfo(name: name, type: type))
+            }
+        }
+        return targets
+    }
+
+    static func tasks(fromSwiftPMTargets targets: [SwiftPMTargetInfo]) -> [ProjectTask] {
+        var result: [ProjectTask] = []
+        for target in targets {
+            let safeArg = isSafeBareShellToken(target.name) ? target.name : shellQuoted(target.name)
+            if target.type == "executable" {
+                result.append(ProjectTask(
+                    id: "spm-exec-\(target.name)",
+                    name: "swift run \(target.name)",
+                    command: "swift run \(safeArg)",
+                    kind: .run,
+                    sourceLabel: "SwiftPM Executable"
+                ))
+            } else if target.type == "test" {
+                result.append(ProjectTask(
+                    id: "spm-test-\(target.name)",
+                    name: "swift test --filter \(target.name)",
+                    command: "swift test --filter \(safeArg)",
+                    kind: .test,
+                    sourceLabel: "SwiftPM Test"
+                ))
+            }
+        }
+        return result
+    }
+
+    static func dumpSwiftPMTargets(in rootURL: URL) -> [SwiftPMTargetInfo] {
+        guard FileManager.default.fileExists(atPath: rootURL.appendingPathComponent("Package.swift").path),
+              let swiftPath = LSPManager.findExecutableInCommonPaths("swift") else {
+            return []
+        }
+        let res = ProcessRunner.run(
+            executablePath: swiftPath,
+            arguments: ["package", "dump-package"],
+            currentDirectoryURL: rootURL,
+            timeoutSeconds: 10
+        )
+        guard res.exitCode == 0, !res.stdoutData.isEmpty else { return [] }
+        return parseSwiftPMDumpPackageJSON(res.stdoutData)
+    }
+
+    /// Detects XCTest (`func test...` inside an `XCTestCase` class) and Swift Testing (`@Test func ...`)
+    /// functions along with their 0-based line numbers for Gutter run icons & Command Palette execution.
+    static func detectSwiftTests(in content: String, symbols: [LSPDocumentSymbol] = []) -> [SwiftTestTargetDescriptor] {
+        _ = symbols
+        let lines = content.components(separatedBy: "\n")
+        var results: [SwiftTestTargetDescriptor] = []
+
+        struct TypeScope {
+            let name: String
+            let isXCTestCase: Bool
+            let entryDepth: Int
+        }
+
+        let typeDeclRegex = try? NSRegularExpression(
+            pattern: #"^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(?:class|struct|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\b(.*)$"#
+        )
+        let funcDeclRegex = try? NSRegularExpression(
+            pattern: #"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|static|class|override|nonisolated|mutating)\s+)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#
+        )
+
+        var braceDepth = 0
+        var scopeStack: [TypeScope] = []
+        var pendingAtTest = false
+        var pendingAtTestLinesAgo = 0
+
+        for (idx, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let nsLine = rawLine as NSString
+            let fullRange = NSRange(location: 0, length: nsLine.length)
+
+            if trimmed.hasPrefix("@Test") && (trimmed == "@Test" || trimmed.hasPrefix("@Test(") || trimmed.hasPrefix("@Test ")) {
+                pendingAtTest = true
+                pendingAtTestLinesAgo = 0
+            } else if pendingAtTest {
+                pendingAtTestLinesAgo += 1
+                if pendingAtTestLinesAgo > 3 && !trimmed.isEmpty && !trimmed.hasPrefix("@") {
+                    pendingAtTest = false
+                }
+            }
+
+            if let m = typeDeclRegex?.firstMatch(in: rawLine, range: fullRange),
+               m.range(at: 1).location != NSNotFound {
+                let name = nsLine.substring(with: m.range(at: 1))
+                let rest = m.range(at: 2).location != NSNotFound ? nsLine.substring(with: m.range(at: 2)) : ""
+                let isXC = rest.contains("XCTestCase") || name.hasSuffix("Tests")
+                scopeStack.append(TypeScope(name: name, isXCTestCase: isXC, entryDepth: braceDepth))
+            }
+
+            if let m = funcDeclRegex?.firstMatch(in: rawLine, range: fullRange),
+               m.range(at: 1).location != NSNotFound {
+                let funcName = nsLine.substring(with: m.range(at: 1))
+                let inlineAtTest = trimmed.contains("@Test")
+                let currentScope = scopeStack.last
+                if pendingAtTest || inlineAtTest {
+                    results.append(SwiftTestTargetDescriptor(
+                        lineIndex: idx,
+                        suiteName: currentScope?.name,
+                        testName: funcName
+                    ))
+                    pendingAtTest = false
+                } else if let currentScope, currentScope.isXCTestCase, funcName.hasPrefix("test"), funcName.count > 4 {
+                    results.append(SwiftTestTargetDescriptor(
+                        lineIndex: idx,
+                        suiteName: currentScope.name,
+                        testName: funcName
+                    ))
+                }
+            }
+
+            // Track brace depth (ignoring simple string/line-comment tails)
+            var inString = false
+            var escaped = false
+            let chars = Array(rawLine)
+            var ci = 0
+            while ci < chars.count {
+                let ch = chars[ci]
+                if escaped {
+                    escaped = false
+                    ci += 1
+                    continue
+                }
+                if ch == "\\" && inString {
+                    escaped = true
+                    ci += 1
+                    continue
+                }
+                if ch == "\"" {
+                    inString.toggle()
+                    ci += 1
+                    continue
+                }
+                if !inString {
+                    if ch == "/" && ci + 1 < chars.count && chars[ci + 1] == "/" {
+                        break
+                    }
+                    if ch == "{" {
+                        braceDepth += 1
+                    } else if ch == "}" {
+                        braceDepth = max(0, braceDepth - 1)
+                        while let last = scopeStack.last, braceDepth <= last.entryDepth {
+                            scopeStack.removeLast()
+                        }
+                    }
+                }
+                ci += 1
+            }
+        }
+
+        return results
+    }
+
+    static func fileHasSwiftShebang(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 256),
+              let text = String(data: head, encoding: .utf8) else {
+            return false
+        }
+        return CodeLanguage.isSwiftShebang(in: text)
+    }
+
+    static func detectTasks(
+        in rootURL: URL,
+        activeFileURL: URL? = nil,
+        swiftPMTargets: [SwiftPMTargetInfo] = []
+    ) -> [ProjectTask] {
         let fm = FileManager.default
         var tasks: [ProjectTask] = []
 
         // 1. Swift Package Manager
         if fm.fileExists(atPath: rootURL.appendingPathComponent("Package.swift").path) {
+            let targetTasks = Self.tasks(fromSwiftPMTargets: swiftPMTargets)
+            tasks.append(contentsOf: targetTasks)
             tasks.append(ProjectTask(id: "spm-run", name: "swift run", command: "swift run", kind: .run, sourceLabel: "SwiftPM"))
             tasks.append(ProjectTask(id: "spm-test", name: "swift test", command: "swift test", kind: .test, sourceLabel: "SwiftPM"))
             tasks.append(ProjectTask(id: "spm-build", name: "swift build", command: "swift build", kind: .build, sourceLabel: "SwiftPM"))
@@ -147,7 +361,15 @@ enum ProjectTaskDetector {
                     sourceLabel: fileURL.lastPathComponent
                 ))
             default:
-                break
+                if fileHasSwiftShebang(fileURL) {
+                    tasks.append(ProjectTask(
+                        id: "file-swift-shebang",
+                        name: "swift \(fileURL.lastPathComponent)",
+                        command: "swift \(escaped)",
+                        kind: .run,
+                        sourceLabel: "Swift Script"
+                    ))
+                }
             }
         }
 
@@ -260,6 +482,8 @@ final class TaskRunnerState: ObservableObject {
 
     private var activeProcess: Process?
     private var activeRunToken: UUID?
+    private var swiftPMTargetsCache: [String: [SwiftPMTargetInfo]] = [:]
+    private var swiftPMDumpTask: Task<Void, Never>?
 
     var selectedTask: ProjectTask? {
         if let selectedTaskID, let found = detectedTasks.first(where: { $0.id == selectedTaskID }) {
@@ -270,16 +494,50 @@ final class TaskRunnerState: ObservableObject {
 
     func refreshTasks(in rootURL: URL, activeFileURL: URL?, hasWorkspaceOpen: Bool) {
         guard hasWorkspaceOpen else {
+            swiftPMDumpTask?.cancel()
             detectedTasks = []
             selectedTaskID = nil
             return
         }
-        let tasks = ProjectTaskDetector.detectTasks(in: rootURL, activeFileURL: activeFileURL)
+        let rootKey = rootURL.standardized.path
+        let cachedTargets = swiftPMTargetsCache[rootKey] ?? []
+        let tasks = ProjectTaskDetector.detectTasks(
+            in: rootURL,
+            activeFileURL: activeFileURL,
+            swiftPMTargets: cachedTargets
+        )
         detectedTasks = tasks
         if let current = selectedTaskID, tasks.contains(where: { $0.id == current }) {
-            return
+            // Keep existing selection
+        } else {
+            selectedTaskID = tasks.first(where: { $0.kind == .run })?.id ?? tasks.first?.id
         }
-        selectedTaskID = tasks.first(where: { $0.kind == .run })?.id ?? tasks.first?.id
+
+        let hasPackageSwift = FileManager.default.fileExists(atPath: rootURL.appendingPathComponent("Package.swift").path)
+        if hasPackageSwift && swiftPMTargetsCache[rootKey] == nil {
+            swiftPMDumpTask?.cancel()
+            let capturedRoot = rootURL
+            let capturedFile = activeFileURL
+            swiftPMDumpTask = Task.detached(priority: .utility) { [weak self] in
+                let dumped = ProjectTaskDetector.dumpSwiftPMTargets(in: capturedRoot)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.swiftPMTargetsCache[rootKey] = dumped
+                    guard !dumped.isEmpty else { return }
+                    let merged = ProjectTaskDetector.detectTasks(
+                        in: capturedRoot,
+                        activeFileURL: capturedFile,
+                        swiftPMTargets: dumped
+                    )
+                    self.detectedTasks = merged
+                    if let current = self.selectedTaskID, merged.contains(where: { $0.id == current }) {
+                        return
+                    }
+                    self.selectedTaskID = merged.first(where: { $0.kind == .run })?.id ?? merged.first?.id
+                }
+            }
+        }
     }
 
     func runDefault(kind: ProjectTaskKind, in workspaceRoot: URL, activeFileURL: URL?) {

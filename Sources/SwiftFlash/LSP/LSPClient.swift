@@ -862,10 +862,9 @@ final class LSPServerConnection: @unchecked Sendable {
         return obj["result"]
     }
 
-    func initialize() async throws {
-        if isInitialized { return }
+    static func buildInitializeParams(serverID: String, workspaceRoot: URL) -> [String: Any] {
         let rootURI = workspaceRoot.absoluteString
-        let params: [String: Any] = [
+        var params: [String: Any] = [
             "processId": ProcessInfo.processInfo.processIdentifier,
             "rootUri": rootURI,
             "workspaceFolders": [
@@ -915,6 +914,19 @@ final class LSPServerConnection: @unchecked Sendable {
                 ]
             ]
         ]
+
+        if serverID == "sourcekit-lsp" {
+            params["initializationOptions"] = [
+                "backgroundIndexing": true,
+                "backgroundPreparationMode": "build"
+            ]
+        }
+        return params
+    }
+
+    func initialize() async throws {
+        if isInitialized { return }
+        let params = Self.buildInitializeParams(serverID: serverID, workspaceRoot: workspaceRoot)
 
         let initPayload = try await sendRequestPayload(method: "initialize", params: params, timeoutSeconds: 12.0)
         let negotiatedSync = LSPPayloadParser.parseTextDocumentSyncKind(from: Self.extractResult(from: initPayload))
