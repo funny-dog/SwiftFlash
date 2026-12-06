@@ -31,6 +31,17 @@ struct EditorPaneHandlers {
 
 @MainActor
 final class WorkspaceState: ObservableObject {
+    enum UnsavedPromptDecision: Equatable {
+        case save
+        case dontSave
+        case cancel
+    }
+
+    let workspaceID = UUID()
+    weak var hostWindow: NSWindow?
+    /// Injectable prompt hook for unit tests; defaults to modal `NSAlert`.
+    var unsavedChangesPromptHandler: ((_ title: String, _ message: String) -> UnsavedPromptDecision)?
+
     @Published var rootURL: URL
     @Published var hasWorkspaceOpen: Bool
     @Published var rootItems: [FileItem] = []
@@ -321,6 +332,9 @@ final class WorkspaceState: ObservableObject {
         }
 
         if isProductionDefaults {
+            if self.hasWorkspaceOpen {
+                LSPManager.shared.registerWorkspaceOwner(self.rootURL, ownerID: self.workspaceID)
+            }
             NotificationCenter.default.publisher(
                 for: LSPManager.diagnosticsDidUpdateNotification,
                 object: LSPManager.shared
@@ -330,7 +344,12 @@ final class WorkspaceState: ObservableObject {
                 guard let self,
                       let url = note.userInfo?["url"] as? URL,
                       let diagnostics = note.userInfo?["diagnostics"] as? [LSPDiagnostic] else { return }
+                let incomingRoot = (note.userInfo?["workspaceRoot"] as? URL)?.standardized
                 let key = url.standardized.path
+                let matchesWorkspace = (incomingRoot == nil) || (incomingRoot?.path == self.rootURL.standardized.path)
+                let isOpenHere = self.openTabs.contains { $0.url?.standardized.path == key }
+                guard matchesWorkspace || isOpenHere else { return }
+
                 if diagnostics.isEmpty {
                     self.diagnosticsByFile.removeValue(forKey: key)
                 } else {
@@ -359,7 +378,21 @@ final class WorkspaceState: ObservableObject {
     }
 
     func teardownResources() {
+        activeOverlay = .none
         persistCurrentProjectSession()
+        if isProductionDefaults {
+            for tab in openTabs {
+                if let url = tab.url {
+                    LSPManager.shared.notifyDocumentClosed(
+                        url: url,
+                        language: tab.language,
+                        workspaceRoot: rootURL,
+                        ownerID: tab.id
+                    )
+                }
+            }
+            LSPManager.shared.unregisterWorkspaceOwner(rootURL, ownerID: workspaceID)
+        }
         fileWatcher?.stop()
         fileWatcher = nil
         fileIndexTask?.cancel()
@@ -418,13 +451,16 @@ final class WorkspaceState: ObservableObject {
                 guard modifiedSet.contains(tabPath) || modifiedSet.contains(resolvedTabPath) else { continue }
 
                 guard FileManager.default.fileExists(atPath: tabPath),
+                      Self.isWithinEditableFileSizeLimit(tabURL),
                       let data = try? Data(contentsOf: tabURL),
-                      let diskText = Self.decodeTextFile(data) else {
+                      let decoded = Self.decodeTextFileWithEncoding(data) else {
                     continue
                 }
+                let diskText = decoded.text
 
                 if !openTabs[idx].isDirty {
                     if openTabs[idx].content != diskText {
+                        openTabs[idx].encoding = decoded.encoding
                         openTabs[idx].replaceBufferAndMarkSaved(diskText)
                         openTabs[idx].externalReloadRevision += 1
                         if isProductionDefaults {
@@ -452,10 +488,13 @@ final class WorkspaceState: ObservableObject {
     func reloadConflictedTab(id: UUID) {
         guard let idx = openTabs.firstIndex(where: { $0.id == id }),
               let url = openTabs[idx].url,
+              Self.isWithinEditableFileSizeLimit(url),
               let data = try? Data(contentsOf: url),
-              let diskText = Self.decodeTextFile(data) else {
+              let decoded = Self.decodeTextFileWithEncoding(data) else {
             return
         }
+        let diskText = decoded.text
+        openTabs[idx].encoding = decoded.encoding
         openTabs[idx].replaceBufferAndMarkSaved(diskText)
         openTabs[idx].externalReloadRevision += 1
         statusMessage = L10n("status.reloadedFromDiskFormat", openTabs[idx].title)
@@ -639,17 +678,19 @@ final class WorkspaceState: ObservableObject {
         for rec in persisted.openTabs {
             let fileURL = URL(fileURLWithPath: rec.path).standardized
             guard fm.fileExists(atPath: fileURL.path),
+                  Self.isWithinEditableFileSizeLimit(fileURL),
                   let data = try? Data(contentsOf: fileURL),
-                  let content = Self.decodeTextFile(data) else {
+                  let decoded = Self.decodeTextFileWithEncoding(data) else {
                 continue
             }
             let tab = EditorTab(
                 id: UUID(),
                 url: fileURL,
                 title: fileURL.lastPathComponent,
-                content: content,
-                savedContent: content,
+                content: decoded.text,
+                savedContent: decoded.text,
                 language: CodeLanguage.detect(from: fileURL),
+                encoding: decoded.encoding,
                 pendingJumpLine: rec.cursorLine > 1 ? rec.cursorLine : nil,
                 pendingJumpColumn: rec.cursorColumn > 1 ? rec.cursorColumn : nil
             )
@@ -722,6 +763,31 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
+    nonisolated static func isWithinEditableFileSizeLimit(_ url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int else {
+            return true
+        }
+        return size <= maxEditableFileSizeBytes
+    }
+
+    private func promptUnsavedDecision(title: String, message: String) -> UnsavedPromptDecision {
+        if let handler = unsavedChangesPromptHandler {
+            return handler(title, message)
+        }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: L10n("common.save"))
+        alert.addButton(withTitle: L10n("common.dontSave"))
+        alert.addButton(withTitle: L10n("common.cancel"))
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertSecondButtonReturn: return .dontSave
+        default: return .cancel
+        }
+    }
+
     func switchProject(to url: URL) {
         let target = url.standardized
         guard Self.isExistingDirectory(target) else {
@@ -730,11 +796,48 @@ final class WorkspaceState: ObservableObject {
         }
 
         let wasOpen = hasWorkspaceOpen
-        let currentKey = rootURL.standardized.path
+        let previousRoot = rootURL
+        let currentKey = previousRoot.standardized.path
         if !wasOpen || currentKey != target.path {
+            // V-P0-03: Guard dirty buffers opened in empty/single-file mode before switching to a folder.
+            if !wasOpen && openTabs.contains(where: \.isDirty) {
+                let dirtyTabs = openTabs.filter(\.isDirty)
+                let title = dirtyTabs.count == 1
+                    ? L10n("alert.saveChanges.titleFormat", dirtyTabs[0].title)
+                    : L10n("alert.unsavedFiles.titleFormat", dirtyTabs.count)
+                let decision = promptUnsavedDecision(title: title, message: L10n("alert.saveChanges.message"))
+                switch decision {
+                case .save:
+                    for tab in dirtyTabs {
+                        if !saveTab(id: tab.id) {
+                            return
+                        }
+                    }
+                case .dontSave:
+                    break
+                case .cancel:
+                    return
+                }
+            }
+
             if wasOpen {
                 saveProjectSessionSnapshot(forKey: currentKey)
                 persistCurrentProjectSession()
+            }
+            if isProductionDefaults {
+                for tab in openTabs {
+                    if let tabURL = tab.url {
+                        LSPManager.shared.notifyDocumentClosed(
+                            url: tabURL,
+                            language: tab.language,
+                            workspaceRoot: previousRoot,
+                            ownerID: tab.id
+                        )
+                    }
+                }
+                if wasOpen {
+                    LSPManager.shared.unregisterWorkspaceOwner(previousRoot, ownerID: workspaceID)
+                }
             }
             diagnosticsByFile.removeAll()
             referenceResults.removeAll()
@@ -744,6 +847,9 @@ final class WorkspaceState: ObservableObject {
             navigationHistory.clear()
             taskRunner.stop()
             rootURL = target
+            if isProductionDefaults {
+                LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
+            }
 
             if let snapshot = projectSessions[target.path] {
                 openTabs = snapshot.openTabs
@@ -973,8 +1079,8 @@ final class WorkspaceState: ObservableObject {
                 enumerator.skipDescendants()
                 continue
             }
-            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
-            if values?.isDirectory == false {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            if values?.isRegularFile == true {
                 results.append(fileURL)
             }
         }
@@ -1004,10 +1110,14 @@ final class WorkspaceState: ObservableObject {
 
     func reloadUnmodifiedOpenTabs() {
         for idx in openTabs.indices {
-            guard !openTabs[idx].isDirty, let url = openTabs[idx].url else { continue }
+            guard !openTabs[idx].isDirty,
+                  let url = openTabs[idx].url,
+                  Self.isWithinEditableFileSizeLimit(url) else { continue }
             if let data = try? Data(contentsOf: url),
-               let text = Self.decodeTextFile(data) {
+               let decoded = Self.decodeTextFileWithEncoding(data) {
+                let text = decoded.text
                 if openTabs[idx].content != text {
+                    openTabs[idx].encoding = decoded.encoding
                     openTabs[idx].replaceBufferAndMarkSaved(text)
                     openTabs[idx].externalReloadRevision += 1
                 }
@@ -1029,12 +1139,14 @@ final class WorkspaceState: ObservableObject {
         let root = rootURL
         let lang = tab.language
         let content = tab.content
+        let tabID = tab.id
         Task {
             await LSPManager.shared.ensureSessionAndOpenDocument(
                 url: url,
                 language: lang,
                 content: content,
-                workspaceRoot: root
+                workspaceRoot: root,
+                ownerID: tabID
             )
         }
     }
@@ -1043,23 +1155,27 @@ final class WorkspaceState: ObservableObject {
         guard let index = openTabs.firstIndex(where: { $0.id == id }) else { return }
         let tab = openTabs[index]
         if tab.isDirty {
-            let alert = NSAlert()
-            alert.messageText = L10n("alert.saveChanges.titleFormat", tab.title)
-            alert.informativeText = L10n("alert.saveChanges.message")
-            alert.addButton(withTitle: L10n("common.save"))
-            alert.addButton(withTitle: L10n("common.dontSave"))
-            alert.addButton(withTitle: L10n("common.cancel"))
-            let response = alert.runModal()
-            if response == .alertFirstButtonReturn {
-                activeTabID = tab.id
-                if !saveActiveTab() { return }
-            } else if response == .alertThirdButtonReturn {
+            let decision = promptUnsavedDecision(
+                title: L10n("alert.saveChanges.titleFormat", tab.title),
+                message: L10n("alert.saveChanges.message")
+            )
+            switch decision {
+            case .save:
+                if !saveTab(id: tab.id) { return }
+            case .dontSave:
+                break
+            case .cancel:
                 return
             }
         }
 
         if let tabURL = tab.url, isProductionDefaults {
-            LSPManager.shared.notifyDocumentClosed(url: tabURL, language: tab.language, workspaceRoot: rootURL)
+            LSPManager.shared.notifyDocumentClosed(
+                url: tabURL,
+                language: tab.language,
+                workspaceRoot: rootURL,
+                ownerID: tab.id
+            )
         }
         tabViewStates.removeValue(forKey: id)
         openTabs.remove(at: index)
@@ -1367,6 +1483,13 @@ final class WorkspaceState: ObservableObject {
         let content = tab.content
         let language = tab.language
         let root = rootURL
+        var openBuffersByPath: [String: String] = [:]
+        for openTab in openTabs {
+            if let openURL = openTab.url {
+                openBuffersByPath[openURL.standardized.path] = openTab.content
+            }
+        }
+        let bufferSnapshot = openBuffersByPath
 
         Task { [weak self] in
             let locations = await LSPManager.shared.requestReferences(
@@ -1378,7 +1501,11 @@ final class WorkspaceState: ObservableObject {
                 workspaceRoot: root
             )
             let entries = await Task.detached(priority: .userInitiated) {
-                Self.buildReferenceEntries(from: locations, workspaceRoot: root)
+                Self.buildReferenceEntries(
+                    from: locations,
+                    workspaceRoot: root,
+                    openBuffersByPath: bufferSnapshot
+                )
             }.value
 
             await MainActor.run { [weak self] in
@@ -1394,9 +1521,10 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    private nonisolated static func buildReferenceEntries(
+    nonisolated static func buildReferenceEntries(
         from locations: [LSPLocation],
-        workspaceRoot: URL
+        workspaceRoot: URL,
+        openBuffersByPath: [String: String] = [:]
     ) -> [WorkspaceReferenceEntry] {
         var fileLinesCache: [String: [String]] = [:]
         var entries: [WorkspaceReferenceEntry] = []
@@ -1414,7 +1542,12 @@ final class WorkspaceState: ObservableObject {
             let lines: [String]
             if let cached = fileLinesCache[path] {
                 lines = cached
-            } else if let text = try? String(contentsOf: url, encoding: .utf8) {
+            } else if let inMemory = openBuffersByPath[path] {
+                let split = inMemory.components(separatedBy: "\n")
+                fileLinesCache[path] = split
+                lines = split
+            } else if let data = try? Data(contentsOf: url),
+                      let text = Self.decodeTextFile(data) {
                 let split = text.components(separatedBy: "\n")
                 fileLinesCache[path] = split
                 lines = split

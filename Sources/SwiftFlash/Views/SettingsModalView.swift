@@ -245,7 +245,9 @@ struct ThemeAndFontSettingsModalView: View {
                 }
             }
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                guard event.window === NSApp.keyWindow,
+                guard let hostWindow = workspace.hostWindow,
+                      event.window === hostWindow,
+                      hostWindow.isKeyWindow,
                       !SwitcherKeyboardSupport.hasActiveMarkedText() else {
                     return event
                 }

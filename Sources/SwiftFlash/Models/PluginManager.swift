@@ -23,8 +23,8 @@ enum PluginStorage {
 
     static func validatedRelativeFile(_ relativePath: String, inside directory: URL) -> URL? {
         guard !relativePath.isEmpty, !relativePath.hasPrefix("/") else { return nil }
-        let base = directory.standardizedFileURL
-        let candidate = base.appendingPathComponent(relativePath).standardizedFileURL
+        let base = directory.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = base.appendingPathComponent(relativePath).resolvingSymlinksInPath().standardizedFileURL
         guard candidate.path.hasPrefix(base.path + "/") else { return nil }
         return candidate
     }
@@ -256,6 +256,9 @@ final class PluginManager: ObservableObject {
     // MARK: - Networking
 
     private func downloadData(from url: URL) async throws -> Data {
+        guard url.scheme?.lowercased() == "https" else {
+            throw PluginError.invalidURL(url.absoluteString)
+        }
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse {
@@ -264,6 +267,26 @@ final class PluginManager: ObservableObject {
             }
         }
         return data
+    }
+
+    nonisolated static func validateNoEscapingSymlinks(in directory: URL) -> Bool {
+        let fm = FileManager.default
+        let resolvedRoot = directory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        guard let enumerator = fm.enumerator(
+            at: resolvedRoot,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) else {
+            return true
+        }
+        for case let itemURL as URL in enumerator {
+            let resolvedItem = itemURL.resolvingSymlinksInPath().standardizedFileURL
+            if resolvedItem.path != resolvedRoot.path && !resolvedItem.path.hasPrefix(rootPrefix) {
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: - Extraction & Validation
@@ -292,6 +315,9 @@ final class PluginManager: ObservableObject {
         )
         guard extractRes.exitCode == 0 else {
             throw PluginError.unzipFailed(extractRes.stderr)
+        }
+        guard Self.validateNoEscapingSymlinks(in: extractDir) else {
+            throw PluginError.invalidPluginPackage("Archive contains symlink escaping plugin directory")
         }
 
         // Locate manifest.json either at root or inside a single nested folder

@@ -21,10 +21,15 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "=== 1. 编译 SwiftFlash v${VERSION} (${BUILD_NUMBER}) (Release) ==="
-swift build -c release
-BIN_DIR="$(swift build -c release --show-bin-path)"
+echo "=== 1. 编译 SwiftFlash v${VERSION} (${BUILD_NUMBER}) (Release / arm64) ==="
+swift build -c release --arch arm64
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
 [ -x "$BIN_DIR/SwiftFlash" ] || { echo "错误：未找到可执行文件 $BIN_DIR/SwiftFlash" >&2; exit 1; }
+ARCHS="$(lipo -archs "$BIN_DIR/SwiftFlash" 2>/dev/null || true)"
+if [ "$ARCHS" != "arm64" ]; then
+  echo "错误：可执行文件架构应为 arm64，实际为：${ARCHS:-unknown}" >&2
+  exit 1
+fi
 
 echo "=== 2. 组装 App Bundle ==="
 rm -rf "$APP_DIR"

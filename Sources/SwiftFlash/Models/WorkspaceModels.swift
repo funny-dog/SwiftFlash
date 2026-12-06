@@ -179,6 +179,7 @@ struct EditorTab: Identifiable, Equatable {
     var savedContent: String
     var isDirty: Bool
     var language: CodeLanguage
+    var encoding: String.Encoding = .utf8
     var pendingJumpLine: Int?
     var pendingJumpColumn: Int?
     var externalReloadRevision: Int = 0
@@ -199,6 +200,7 @@ struct EditorTab: Identifiable, Equatable {
         content: String,
         savedContent: String,
         language: CodeLanguage,
+        encoding: String.Encoding = .utf8,
         pendingJumpLine: Int? = nil,
         pendingJumpColumn: Int? = nil,
         externalReloadRevision: Int = 0,
@@ -212,6 +214,7 @@ struct EditorTab: Identifiable, Equatable {
         self.savedContent = savedContent
         self.isDirty = (virtualKey == nil && content != savedContent)
         self.language = language
+        self.encoding = encoding
         self.pendingJumpLine = pendingJumpLine
         self.pendingJumpColumn = pendingJumpColumn
         self.externalReloadRevision = externalReloadRevision

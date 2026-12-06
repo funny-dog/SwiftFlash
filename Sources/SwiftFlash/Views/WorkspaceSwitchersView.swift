@@ -98,6 +98,7 @@ struct ZedProjectSwitcherView: View {
                 itemCount: combinedItems.count,
                 selectedIndex: $selectedIndex,
                 keyboardScrollNonce: $keyboardScrollNonce,
+                hostWindow: { workspace.hostWindow },
                 onDismiss: { workspace.dismissOverlay() }
             )
         )
@@ -315,6 +316,7 @@ struct ZedWorktreeSwitcherView: View {
                 itemCount: filteredWorktrees.count,
                 selectedIndex: $selectedIndex,
                 keyboardScrollNonce: $keyboardScrollNonce,
+                hostWindow: { workspace.hostWindow },
                 onDismiss: { workspace.dismissOverlay() }
             )
         )
@@ -542,6 +544,7 @@ struct ZedBranchSwitcherView: View {
                 itemCount: combinedBranches.count,
                 selectedIndex: $selectedIndex,
                 keyboardScrollNonce: $keyboardScrollNonce,
+                hostWindow: { workspace.hostWindow },
                 onDismiss: { workspace.dismissOverlay() }
             )
         )

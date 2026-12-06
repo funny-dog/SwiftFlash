@@ -183,8 +183,10 @@ struct QuickOpenModalView: View {
         removeKeyMonitor()
         let box = countBox
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Respect IME composition and ignore events targeting other windows.
-            guard event.window === NSApp.keyWindow,
+            // Respect IME composition and only capture events targeting this workspace's key window.
+            guard let hostWindow = workspace.hostWindow,
+                  event.window === hostWindow,
+                  hostWindow.isKeyWindow,
                   !SwitcherKeyboardSupport.hasActiveMarkedText() else {
                 return event
             }

@@ -167,7 +167,9 @@ struct SymbolOutlineModalView: View {
         removeKeyMonitor()
         let box = countBox
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.window === NSApp.keyWindow,
+            guard let hostWindow = workspace.hostWindow,
+                  event.window === hostWindow,
+                  hostWindow.isKeyWindow,
                   !SwitcherKeyboardSupport.hasActiveMarkedText() else {
                 return event
             }

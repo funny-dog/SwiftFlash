@@ -1,3 +1,6 @@
+# typed: strict
+# frozen_string_literal: true
+
 cask "swiftflash" do
   version "1.0.0"
   sha256 "REPLACE_WITH_ZIP_SHA256"

@@ -22,6 +22,7 @@ final class EditorTerminalSplitController: NSSplitViewController {
     let workspace: WorkspaceState
     let terminalManager: TerminalTabManager
     private var terminalSplitItem: NSSplitViewItem!
+    private var terminalVisibleCancellable: AnyCancellable?
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -61,6 +62,16 @@ final class EditorTerminalSplitController: NSSplitViewController {
 
         addSplitViewItem(editorItem)
         addSplitViewItem(terminalSplitItem)
+
+        terminalVisibleCancellable = workspace.$isTerminalVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                guard let self, let item = self.terminalSplitItem else { return }
+                let shouldCollapse = !visible
+                if item.isCollapsed != shouldCollapse {
+                    item.isCollapsed = shouldCollapse
+                }
+            }
     }
 
     override func splitViewDidResizeSubviews(_ notification: Notification) {
@@ -107,6 +118,7 @@ final class MainSplitViewController: NSSplitViewController {
     private var sidebarItem: NSSplitViewItem!
     private var rightSplitController: EditorTerminalSplitController!
     private var hasAppliedInitialLayout = false
+    private var sidebarVisibleCancellable: AnyCancellable?
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -154,6 +166,16 @@ final class MainSplitViewController: NSSplitViewController {
         workspace.onNewTerminalTabAction = { [weak self] in
             self?.rightSplitController.createNewTerminalTab()
         }
+
+        sidebarVisibleCancellable = workspace.$isSidebarVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                guard let self, let item = self.sidebarItem else { return }
+                let shouldCollapse = !visible
+                if item.isCollapsed != shouldCollapse {
+                    item.isCollapsed = shouldCollapse
+                }
+            }
     }
 
     override func viewDidAppear() {

@@ -30,6 +30,7 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         super.init()
 
         window.delegate = self
+        workspace.hostWindow = window
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
@@ -38,8 +39,15 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         window.contentViewController = rootController
         updateWindowTitle()
 
-        titleCancellable = workspace.$rootURL
+        let primarySignals = workspace.$rootURL
             .combineLatest(workspace.$activeTabID, workspace.$openTabs, workspace.$hasWorkspaceOpen)
+            .map { _ in () }
+        let splitSignals = workspace.$secondaryTabID
+            .combineLatest(workspace.$focusedEditorPane, workspace.$isSplitEditorActive)
+            .map { _ in () }
+        titleCancellable = primarySignals
+            .merge(with: splitSignals)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updateWindowTitle()
             }
@@ -122,6 +130,7 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        workspace.activeOverlay = .none
         shutdownWindowResources()
         onDidClose?(self)
     }
@@ -138,7 +147,7 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
 // MARK: - AppDelegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var windowControllers: [IDEWindowController] = []
     private var themeCancellable: AnyCancellable?
     private var systemAppearanceObserver: NSObjectProtocol?
@@ -201,7 +210,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         buildMainMenu()
 
-        let mainController = createWindow(initialURL: initialFolder, restoreLastProjectIfNil: true)
+        let mainController = createWindow(
+            initialURL: initialFolder,
+            restoreLastProjectIfNil: initialFolder == nil && remainingURLs.isEmpty
+        )
 
         themeCancellable = ThemeManager.shared.$currentThemeID
             .receive(on: DispatchQueue.main)
@@ -251,8 +263,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pendingOpenURLs.append(contentsOf: urls)
             return
         }
-        controller.workspace.openExternalURLs(urls)
-        controller.show()
+        var fileURLs: [URL] = []
+        for url in urls {
+            if let target = WorkspaceState.parseExternalURL(url) {
+                var isDir: ObjCBool = false
+                let stdURL = target.url.standardized
+                if FileManager.default.fileExists(atPath: stdURL.path, isDirectory: &isDir), isDir.boolValue {
+                    if let existing = windowControllers.first(where: {
+                        $0.workspace.hasWorkspaceOpen && $0.workspace.rootURL.standardized.path == stdURL.path
+                    }) {
+                        existing.show()
+                    } else if controller.workspace.hasWorkspaceOpen {
+                        createWindow(initialURL: stdURL, restoreLastProjectIfNil: false)
+                    } else {
+                        controller.workspace.switchProject(to: stdURL)
+                        controller.show()
+                    }
+                    continue
+                }
+            }
+            fileURLs.append(url)
+        }
+        if !fileURLs.isEmpty {
+            controller.workspace.openExternalURLs(fileURLs)
+            controller.show()
+        }
+    }
+
+    func prepareForRestart() -> Bool {
+        for controller in windowControllers {
+            if !controller.workspace.confirmTerminationWithUnsavedChanges() {
+                return false
+            }
+        }
+        for controller in windowControllers {
+            controller.persistWindowGeometry()
+            controller.workspace.persistCurrentProjectSession()
+        }
+        return true
     }
 
     private func applyAppThemeAppearance() {
@@ -362,7 +410,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func closeTabAction(_ sender: Any?) {
-        activeWorkspace?.closeActiveTab()
+        if let keyWin = NSApp.keyWindow,
+           !windowControllers.contains(where: { $0.window === keyWin }) {
+            keyWin.performClose(sender)
+            return
+        }
+        guard let controller = activeController else { return }
+        if controller.workspace.openTabs.isEmpty {
+            controller.window.performClose(sender)
+        } else {
+            controller.workspace.closeActiveTab()
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let action = menuItem.action else { return true }
+        let responder = NSApp.keyWindow?.firstResponder
+        let isEditorFocused = responder is FlashTextView
+        let isTerminalFocused = responder is PTYTerminalNSView
+
+        switch action {
+        case #selector(toggleCommentAction(_:)),
+             #selector(selectNextOccurrenceAction(_:)),
+             #selector(deleteLineAction(_:)),
+             #selector(formatDocumentAction(_:)),
+             #selector(triggerCompletionAction(_:)),
+             #selector(goToDefinitionAction(_:)),
+             #selector(findReferencesAction(_:)),
+             #selector(showHoverAction(_:)):
+            return isEditorFocused
+        case #selector(navigateBackAction(_:)),
+             #selector(navigateForwardAction(_:)):
+            return !isTerminalFocused && activeWorkspace != nil
+        default:
+            return true
+        }
     }
 
     @objc private func quickOpenAction(_ sender: Any?) {

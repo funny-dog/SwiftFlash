@@ -8,7 +8,7 @@ struct SidebarView: View {
     @State private var newFileName = ""
 
     private var activeFilePath: String? {
-        workspace.activeTab?.url?.standardized.path
+        workspace.focusedTab?.url?.standardized.path
     }
 
     private var treeActions: FileTreeActions {

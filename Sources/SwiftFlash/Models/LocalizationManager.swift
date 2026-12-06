@@ -105,21 +105,79 @@ final class LocalizationManager: ObservableObject {
         loadedLanguageDisplayName = result.nativeName
     }
 
-    nonisolated static func extractFormatSpecifiers(from text: String) -> [String] {
+    struct ParsedFormatSpecifier: Equatable, Sendable {
+        let position: Int?
+        let conversion: String
+    }
+
+    nonisolated static func parseFormatSpecifiers(from text: String) -> [ParsedFormatSpecifier] {
         let ns = text as NSString
         let matches = formatSpecifierRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         return matches.compactMap { match in
             let token = ns.substring(with: match.range)
             if token == "%%" { return nil }
-            return token.last.map { String($0) }
+            guard let lastChar = token.last else { return nil }
+            var position: Int?
+            let afterPercent = token.dropFirst()
+            if let dollarIdx = afterPercent.firstIndex(of: "$") {
+                let digits = String(afterPercent[..<dollarIdx])
+                if let parsed = Int(digits) {
+                    position = parsed
+                } else {
+                    position = -1
+                }
+            }
+            return ParsedFormatSpecifier(position: position, conversion: String(lastChar))
         }
     }
 
+    nonisolated static func extractFormatSpecifiers(from text: String) -> [String] {
+        parseFormatSpecifiers(from: text).map(\.conversion)
+    }
+
     nonisolated static func hasMatchingFormatSpecifiers(_ candidate: String, reference: String) -> Bool {
-        extractFormatSpecifiers(from: candidate) == extractFormatSpecifiers(from: reference)
+        let refSpecs = parseFormatSpecifiers(from: reference)
+        let candSpecs = parseFormatSpecifiers(from: candidate)
+
+        // Reject unescaped stray '%' or invalid positional specs
+        guard candSpecs.count == refSpecs.count else { return false }
+        if refSpecs.isEmpty { return true }
+
+        // Build expected type list by 1-based argument index from reference
+        var refTypes = Array(repeating: "", count: refSpecs.count)
+        for (idx, spec) in refSpecs.enumerated() {
+            let slot = (spec.position ?? (idx + 1)) - 1
+            guard slot >= 0 && slot < refTypes.count else { return false }
+            refTypes[slot] = spec.conversion
+        }
+
+        let hasPositional = candSpecs.contains { $0.position != nil }
+        let hasSequential = candSpecs.contains { $0.position == nil }
+        // Never allow mixing positional (n$) and sequential specifiers in untrusted translations
+        if hasPositional && hasSequential { return false }
+
+        if hasPositional {
+            var seenPositions = Set<Int>()
+            for spec in candSpecs {
+                guard let pos = spec.position, pos >= 1, pos <= refTypes.count else {
+                    return false
+                }
+                guard seenPositions.insert(pos).inserted else { return false }
+                guard refTypes[pos - 1] == spec.conversion else { return false }
+            }
+            return true
+        } else {
+            return candSpecs.map(\.conversion) == refTypes
+        }
     }
 
     func restartApplication() {
+        // Confirm unsaved changes and persist sessions BEFORE launching a new app instance
+        // so cancelling never leaves duplicate instances running.
+        if let delegate = NSApp.delegate as? AppDelegate {
+            guard delegate.prepareForRestart() else { return }
+        }
+
         let bundleURL = Bundle.main.bundleURL
         if bundleURL.pathExtension == "app" {
             let config = NSWorkspace.OpenConfiguration()
@@ -202,7 +260,7 @@ final class LocalizationManager: ObservableObject {
         "menu.view.viewGitDiff": "View Git Diff",
         "menu.view.toggleTerminal": "Toggle Integrated Terminal",
 
-        "header.project.help": "Switch Project / Directory (⌘⇧O)",
+        "header.project.help": "Switch Project / Directory (⌃⌘O)",
         "header.worktree.local": "local",
         "header.worktree.help": "Switch Git Worktree (⌘⇧W)",
         "header.branch.help": "Switch Git Branch (⌘⇧B)",
@@ -254,7 +312,7 @@ final class LocalizationManager: ObservableObject {
         "settings.plugins.refreshHelp": "Refresh available languages",
         "settings.plugins.uninstallHelp": "Uninstall language pack",
 
-        "sidebar.explorer.switchProjectHelp": "Switch Project (⌘⇧O)",
+        "sidebar.explorer.switchProjectHelp": "Switch Project (⌃⌘O)",
         "sidebar.explorer.newFileHelp": "New File in Workspace",
         "sidebar.explorer.openFolderHelp": "Open Folder (⌘O)",
         "sidebar.explorer.refreshHelp": "Refresh Explorer",

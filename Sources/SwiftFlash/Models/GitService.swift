@@ -844,12 +844,14 @@ extension WorkspaceState {
 
     func openVirtualDiffTab(key: String, title: String, content: String) {
         let displayContent = content.isEmpty ? "# No diff output\n" : content
+        let targetPane: EditorPane = (isSplitEditorActive && focusedEditorPane == .secondary) ? .secondary : .primary
+        let targetTabID: UUID
         if let existingIdx = openTabs.firstIndex(where: { $0.virtualKey == key }) {
             openTabs[existingIdx].title = title
             openTabs[existingIdx].replaceBufferAndMarkSaved(displayContent)
             openTabs[existingIdx].language = .diff
             openTabs[existingIdx].externalReloadRevision += 1
-            activeTabID = openTabs[existingIdx].id
+            targetTabID = openTabs[existingIdx].id
         } else {
             let tab = EditorTab(
                 id: UUID(),
@@ -861,10 +863,17 @@ extension WorkspaceState {
                 language: .diff
             )
             openTabs.append(tab)
-            activeTabID = tab.id
+            targetTabID = tab.id
+        }
+        if targetPane == .secondary {
+            secondaryTabID = targetTabID
+            focusedEditorPane = .secondary
+        } else {
+            activeTabID = targetTabID
+            focusedEditorPane = .primary
         }
         statusMessage = title
-        onFocusEditorRequested?()
+        handlers(for: targetPane)?.focusEditor?()
     }
 
     private func runGitMutation(_ arguments: [String], in repoDir: URL, successMessage: String) {

@@ -4,19 +4,17 @@ import Foundation
 // MARK: - External URL Parsing, File CRUD, Save, Termination Guard & Find/Replace
 
 extension WorkspaceState {
-    static let maxEditableFileSizeBytes = 20 * 1024 * 1024
+    nonisolated static let maxEditableFileSizeBytes = 20 * 1024 * 1024
 
     // MARK: - Binary File Detection
 
     nonisolated static func isLikelyBinaryData(_ data: Data) -> Bool {
         guard !data.isEmpty else { return false }
-        // UTF-16 BOM is valid text even though UTF-16 contains 0x00 bytes.
-        if data.count >= 2 {
-            let b0 = data[data.startIndex]
-            let b1 = data[data.index(after: data.startIndex)]
-            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
-                return false
-            }
+        // Only treat UTF-16 BOM as text if byte count is even, decodes cleanly as UTF-16,
+        // and does not contain excessive control/NUL characters (prevents MP3/binary false negatives).
+        if let utf16Info = detectValidUTF16WithBOM(data) {
+            _ = utf16Info
+            return false
         }
         let sampleLen = min(data.count, 8192)
         var suspiciousControlCount = 0
@@ -32,15 +30,90 @@ extension WorkspaceState {
         return sampleLen >= 16 && Double(suspiciousControlCount) / Double(sampleLen) > 0.30
     }
 
-    nonisolated static func decodeTextFile(_ data: Data) -> String? {
-        guard !isLikelyBinaryData(data) else { return nil }
-        if let utf8 = String(data: data, encoding: .utf8) {
-            return utf8
+    private nonisolated static func detectValidUTF16WithBOM(_ data: Data) -> (text: String, encoding: String.Encoding)? {
+        guard data.count >= 2, data.count % 2 == 0 else { return nil }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.index(after: data.startIndex)]
+        let encoding: String.Encoding
+        if b0 == 0xFF && b1 == 0xFE {
+            encoding = .utf16LittleEndian
+        } else if b0 == 0xFE && b1 == 0xFF {
+            encoding = .utf16BigEndian
+        } else {
+            return nil
         }
-        if let utf16 = String(data: data, encoding: .utf16) {
+        // Decode with UTF-16 (which strips the BOM automatically when using .utf16, or drop 2-byte BOM for explicit endianness)
+        let payload = data.dropFirst(2)
+        guard let decoded = String(data: payload, encoding: encoding) else { return nil }
+        let sampleScalars = decoded.unicodeScalars.prefix(4096)
+        var total = 0
+        var suspicious = 0
+        for scalar in sampleScalars {
+            total += 1
+            let v = scalar.value
+            if v == 0 {
+                return nil
+            }
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D && v != 0x0C {
+                suspicious += 1
+            }
+        }
+        if total >= 8 && Double(suspicious) / Double(total) > 0.15 {
+            return nil
+        }
+        return (decoded, encoding)
+    }
+
+    nonisolated static func decodeTextFileWithEncoding(_ data: Data) -> (text: String, encoding: String.Encoding)? {
+        if data.isEmpty {
+            return ("", .utf8)
+        }
+        if let utf16 = detectValidUTF16WithBOM(data) {
             return utf16
         }
-        return String(data: data, encoding: .isoLatin1)
+        guard !isLikelyBinaryData(data) else { return nil }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return (utf8, .utf8)
+        }
+        if let latin1 = String(data: data, encoding: .isoLatin1) {
+            return (latin1, .isoLatin1)
+        }
+        return nil
+    }
+
+    /// Strict text decoder for automated batch replacement (no blind ISO-Latin-1 fallback).
+    nonisolated static func decodeTextFileStrict(_ data: Data) -> (text: String, encoding: String.Encoding)? {
+        if data.isEmpty {
+            return ("", .utf8)
+        }
+        if let utf16 = detectValidUTF16WithBOM(data) {
+            return utf16
+        }
+        guard !isLikelyBinaryData(data) else { return nil }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return (utf8, .utf8)
+        }
+        return nil
+    }
+
+    nonisolated static func decodeTextFile(_ data: Data) -> String? {
+        decodeTextFileWithEncoding(data)?.text
+    }
+
+    nonisolated static func encodeText(_ text: String, encoding: String.Encoding) -> Data? {
+        if encoding == .utf16LittleEndian {
+            var out = Data([0xFF, 0xFE])
+            guard let body = text.data(using: .utf16LittleEndian) else { return nil }
+            out.append(body)
+            return out
+        }
+        if encoding == .utf16BigEndian {
+            var out = Data([0xFE, 0xFF])
+            guard let body = text.data(using: .utf16BigEndian) else { return nil }
+            out.append(body)
+            return out
+        }
+        return text.data(using: encoding)
     }
 
     // MARK: - External URL Opening
@@ -214,7 +287,7 @@ extension WorkspaceState {
             return
         }
 
-        guard let content = Self.decodeTextFile(data) else {
+        guard let decoded = Self.decodeTextFileWithEncoding(data) else {
             statusMessage = L10n("status.binaryFileFormat", targetURL.lastPathComponent)
             return
         }
@@ -224,9 +297,10 @@ extension WorkspaceState {
             id: UUID(),
             url: targetURL,
             title: targetURL.lastPathComponent,
-            content: content,
-            savedContent: content,
+            content: decoded.text,
+            savedContent: decoded.text,
             language: CodeLanguage.detect(from: targetURL),
+            encoding: decoded.encoding,
             pendingJumpLine: line,
             pendingJumpColumn: column
         )
@@ -258,9 +332,15 @@ extension WorkspaceState {
             language: .swift
         )
         openTabs.append(tab)
-        activeTabID = tab.id
+        if isSplitEditorActive && focusedEditorPane == .secondary {
+            secondaryTabID = tab.id
+            handlers(for: .secondary)?.focusEditor?()
+        } else {
+            activeTabID = tab.id
+            focusedEditorPane = .primary
+            handlers(for: .primary)?.focusEditor?()
+        }
         statusMessage = L10n("status.createdBuffer")
-        onFocusEditorRequested?()
     }
 
     func validatedRelativeURL(named rawName: String, inside baseDir: URL) -> URL? {
@@ -536,7 +616,12 @@ extension WorkspaceState {
             if let updatedURL {
                 let oldLang = openTabs[idx].language
                 if isProductionDefaults {
-                    LSPManager.shared.notifyDocumentClosed(url: oldTabURL, language: oldLang, workspaceRoot: rootURL)
+                    LSPManager.shared.notifyDocumentClosed(
+                        url: oldTabURL,
+                        language: oldLang,
+                        workspaceRoot: rootURL,
+                        ownerID: openTabs[idx].id
+                    )
                 }
                 openTabs[idx].url = updatedURL
                 openTabs[idx].title = updatedURL.lastPathComponent
@@ -569,7 +654,12 @@ extension WorkspaceState {
         }
         for tab in affectedTabs {
             if let tabURL = tab.url, isProductionDefaults {
-                LSPManager.shared.notifyDocumentClosed(url: tabURL, language: tab.language, workspaceRoot: rootURL)
+                LSPManager.shared.notifyDocumentClosed(
+                    url: tabURL,
+                    language: tab.language,
+                    workspaceRoot: rootURL,
+                    ownerID: tab.id
+                )
             }
             tabViewStates.removeValue(forKey: tab.id)
         }
@@ -581,28 +671,44 @@ extension WorkspaceState {
         if let activeTabID, !openTabs.contains(where: { $0.id == activeTabID }) {
             self.activeTabID = openTabs.last?.id
         }
+        if let secID = secondaryTabID, !openTabs.contains(where: { $0.id == secID }) {
+            if let fallback = openTabs.first(where: { $0.id != activeTabID }) {
+                self.secondaryTabID = fallback.id
+            } else {
+                self.secondaryTabID = nil
+                self.isSplitEditorActive = false
+                self.focusedEditorPane = .primary
+            }
+        }
     }
 
     // MARK: - Save & Application Termination Guard
 
     @discardableResult
-    func saveActiveTab() -> Bool {
-        guard let targetID = focusedTabID,
-              let idx = openTabs.firstIndex(where: { $0.id == targetID }) else { return false }
+    func saveTab(id: UUID) -> Bool {
+        guard let idx = openTabs.firstIndex(where: { $0.id == id }) else { return false }
         return saveTab(at: idx)
     }
 
+    @discardableResult
+    func saveActiveTab() -> Bool {
+        guard let targetID = focusedTabID else { return false }
+        return saveTab(id: targetID)
+    }
+
     func saveActiveTabWithOptionalFormatting() {
-        guard let tab = focusedTab, tab.virtualKey == nil else {
-            _ = saveActiveTab()
+        guard let tab = focusedTab else { return }
+        let targetID = tab.id
+        guard tab.virtualKey == nil else {
+            _ = saveTab(id: targetID)
             return
         }
         if ThemeManager.shared.formatOnSave && isProductionDefaults {
             formatActiveDocument { [weak self] in
-                _ = self?.saveActiveTab()
+                _ = self?.saveTab(id: targetID)
             }
         } else {
-            _ = saveActiveTab()
+            _ = saveTab(id: targetID)
         }
     }
 
@@ -630,7 +736,11 @@ extension WorkspaceState {
         guard let targetURL = tab.url else { return false }
         do {
             let startTime = DispatchTime.now().uptimeNanoseconds
-            try tab.content.write(to: targetURL, atomically: true, encoding: .utf8)
+            if let encoded = Self.encodeText(tab.content, encoding: tab.encoding) {
+                try encoded.write(to: targetURL, options: .atomic)
+            } else {
+                try tab.content.write(to: targetURL, atomically: true, encoding: .utf8)
+            }
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
             tab.replaceBufferAndMarkSaved(tab.content)
             openTabs[idx] = tab

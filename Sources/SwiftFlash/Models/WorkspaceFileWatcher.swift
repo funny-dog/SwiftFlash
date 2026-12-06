@@ -18,9 +18,12 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var streamRef: FSEventStreamRef?
     private var watchedRootPath: String = ""
+    private var watchedGitDirs: [String] = []
     private var pendingBatch = WorkspaceFileChangeBatch()
     private var debounceWorkItem: DispatchWorkItem?
+    private var firstPendingEventTime: CFAbsoluteTime?
     private let debounceInterval: TimeInterval
+    private let maxDebounceInterval: TimeInterval = 1.5
     private let onBatch: @Sendable (WorkspaceFileChangeBatch) -> Void
 
     init(
@@ -40,10 +43,13 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
 
         let resolvedPath = rootURL.resolvingSymlinksInPath().standardized.path
         guard FileManager.default.fileExists(atPath: resolvedPath) else { return }
+        let extraGitDirs = Self.resolveGitWatchDirectories(for: URL(fileURLWithPath: resolvedPath))
 
         lock.lock()
         watchedRootPath = resolvedPath
+        watchedGitDirs = extraGitDirs
         pendingBatch = WorkspaceFileChangeBatch()
+        firstPendingEventTime = nil
         lock.unlock()
 
         var context = FSEventStreamContext(
@@ -54,7 +60,11 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
             copyDescription: nil
         )
 
-        let pathsToWatch = [resolvedPath] as CFArray
+        var watchList = [resolvedPath]
+        for dir in extraGitDirs where !watchList.contains(dir) {
+            watchList.append(dir)
+        }
+        let pathsToWatch = watchList as CFArray
         let flags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagUseCFTypes
                 | kFSEventStreamCreateFlagFileEvents
@@ -87,6 +97,8 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
         streamRef = nil
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
+        firstPendingEventTime = nil
+        watchedGitDirs = []
         pendingBatch = WorkspaceFileChangeBatch()
         lock.unlock()
 
@@ -97,13 +109,69 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
         }
     }
 
+    /// Resolves external `gitdir` and `commondir` directories for linked Git worktrees
+    /// where `.git` is a file containing `gitdir: <path>`.
+    static func resolveGitWatchDirectories(for rootURL: URL) -> [String] {
+        let fm = FileManager.default
+        let dotGitURL = rootURL.appendingPathComponent(".git")
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dotGitURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            return []
+        }
+        guard let content = try? String(contentsOf: dotGitURL, encoding: .utf8) else { return [] }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("gitdir:") else { return [] }
+        let rawGitDir = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawGitDir.isEmpty else { return [] }
+
+        let gitDirURL: URL = rawGitDir.hasPrefix("/")
+            ? URL(fileURLWithPath: rawGitDir).resolvingSymlinksInPath().standardized
+            : rootURL.appendingPathComponent(rawGitDir).resolvingSymlinksInPath().standardized
+
+        var dirs: [String] = []
+        if fm.fileExists(atPath: gitDirURL.path) {
+            dirs.append(gitDirURL.path)
+        }
+
+        let commonDirFile = gitDirURL.appendingPathComponent("commondir")
+        if let rawCommon = try? String(contentsOf: commonDirFile, encoding: .utf8) {
+            let trimmedCommon = rawCommon.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCommon.isEmpty {
+                let commonURL: URL = trimmedCommon.hasPrefix("/")
+                    ? URL(fileURLWithPath: trimmedCommon).resolvingSymlinksInPath().standardized
+                    : gitDirURL.appendingPathComponent(trimmedCommon).resolvingSymlinksInPath().standardized
+                if fm.fileExists(atPath: commonURL.path), !dirs.contains(commonURL.path) {
+                    dirs.append(commonURL.path)
+                }
+            }
+        }
+        return dirs
+    }
+
     /// Pure classifier exposed for deterministic unit testing.
     static func classifyEvent(
         path: String,
         flags: FSEventStreamEventFlags,
-        rootPath: String
+        rootPath: String,
+        externalGitDirs: [String] = []
     ) -> (structure: Bool, git: Bool, modifiedFilePath: String?) {
         let stdPath = URL(fileURLWithPath: path).standardized.path
+
+        // Check events inside external worktree gitdir / commondir first.
+        for gitDir in externalGitDirs {
+            if stdPath == gitDir || stdPath.hasPrefix(gitDir + "/") {
+                let rel = stdPath == gitDir ? "" : String(stdPath.dropFirst(gitDir.count + 1))
+                if rel.isEmpty
+                    || rel == "HEAD" || rel.hasPrefix("HEAD")
+                    || rel == "index" || rel.hasPrefix("index")
+                    || rel.hasPrefix("refs")
+                    || rel.hasPrefix("MERGE_HEAD")
+                    || rel.hasPrefix("packed-refs") {
+                    return (false, true, nil)
+                }
+                return (false, false, nil)
+            }
+        }
         let relative: String
         if stdPath == rootPath {
             relative = ""
@@ -166,10 +234,16 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
     private func handleRawEvents(paths: [String], flags: [FSEventStreamEventFlags]) {
         lock.lock()
         let rootPath = watchedRootPath
+        let gitDirs = watchedGitDirs
         var didUpdate = false
 
         for idx in 0..<min(paths.count, flags.count) {
-            let classified = Self.classifyEvent(path: paths[idx], flags: flags[idx], rootPath: rootPath)
+            let classified = Self.classifyEvent(
+                path: paths[idx],
+                flags: flags[idx],
+                rootPath: rootPath,
+                externalGitDirs: gitDirs
+            )
             if classified.structure {
                 pendingBatch.structureChanged = true
                 didUpdate = true
@@ -189,12 +263,25 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
             return
         }
 
+        let now = CFAbsoluteTimeGetCurrent()
+        if firstPendingEventTime == nil {
+            firstPendingEventTime = now
+        }
+        let elapsed = now - (firstPendingEventTime ?? now)
+        if elapsed >= maxDebounceInterval {
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
+            lock.unlock()
+            flushPendingBatch()
+            return
+        }
+
         debounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.flushPendingBatch()
         }
         debounceWorkItem = work
-        let delay = debounceInterval
+        let delay = min(debounceInterval, max(0.01, maxDebounceInterval - elapsed))
         lock.unlock()
 
         queue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -205,6 +292,7 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
         let batch = pendingBatch
         pendingBatch = WorkspaceFileChangeBatch()
         debounceWorkItem = nil
+        firstPendingEventTime = nil
         lock.unlock()
 
         guard !batch.isEmpty else { return }

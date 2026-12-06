@@ -158,7 +158,7 @@ struct StatusBarView: View {
             .buttonStyle(.plain)
             .help(L10n("statusbar.terminal.help"))
 
-            if let tab = workspace.activeTab {
+            if let tab = workspace.focusedTab {
                 Divider()
                     .frame(height: 11)
                     .overlay(Color(nsColor: ZedTheme.border))
@@ -197,7 +197,7 @@ struct StatusBarView: View {
     @ViewBuilder
     private func lspStatusPill(for def: LSPServerDefinition) -> some View {
         let status = lspManager.status(for: def.id)
-        let isRunning = lspManager.activeServerIDs.contains(def.id)
+        let isRunning = lspManager.hasActiveServer(id: def.id, workspaceRoot: workspace.rootURL)
 
         let dotColor: NSColor = {
             if isRunning { return ZedTheme.string }

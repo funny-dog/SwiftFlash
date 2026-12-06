@@ -6,7 +6,7 @@ struct LSPSettingsView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
 
     private var matchedServerIDForActiveTab: String? {
-        guard let tab = workspace.activeTab else { return nil }
+        guard let tab = workspace.focusedTab else { return nil }
         return lspManager.serverDefinition(for: tab.language, url: tab.url)?.id
     }
 

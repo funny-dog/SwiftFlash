@@ -261,6 +261,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -275,6 +276,10 @@ with plist_path.open("rb") as f:
 assert (info["CFBundleShortVersionString"], str(info["CFBundleVersion"])) == (version, build), (
     f"SwiftFlash.app 版本或构建号不匹配: {info['CFBundleShortVersionString']} ({info['CFBundleVersion']})"
 )
+
+binary_path = app / "Contents/MacOS/SwiftFlash"
+lipo_out = subprocess.run(["lipo", "-archs", str(binary_path)], check=True, capture_output=True, text=True).stdout.strip()
+assert lipo_out == "arm64", f"SwiftFlash 二进制架构应为 arm64，实际为: {lipo_out!r}"
 
 subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
 signature = subprocess.run(["codesign", "-dvv", str(app)], check=True, capture_output=True, text=True)
@@ -294,7 +299,24 @@ with zipfile.ZipFile(root / f"SwiftFlash-v{version}.zip") as z:
         f"ZIP 内 Info.plist 版本不匹配: {zip_info['CFBundleShortVersionString']} ({zip_info['CFBundleVersion']})"
     )
 
-print("深度资产校验通过：SwiftFlash.app 严格签名、Hardened Runtime、版本与 ZIP 组件均一致")
+with tempfile.TemporaryDirectory(prefix="swiftflash-dmg-verify-") as mount_dir:
+    subprocess.run(
+        ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mount_dir, str(root / "SwiftFlash.dmg")],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        dmg_plist = Path(mount_dir) / "SwiftFlash.app/Contents/Info.plist"
+        assert dmg_plist.exists(), "DMG 内缺少 SwiftFlash.app/Contents/Info.plist"
+        with dmg_plist.open("rb") as f:
+            dmg_info = plistlib.load(f)
+        assert (dmg_info["CFBundleShortVersionString"], str(dmg_info["CFBundleVersion"])) == (version, build), (
+            f"DMG 内 Info.plist 版本不匹配: {dmg_info['CFBundleShortVersionString']} ({dmg_info['CFBundleVersion']})"
+        )
+    finally:
+        subprocess.run(["hdiutil", "detach", mount_dir, "-quiet"], check=False)
+
+print("深度资产校验通过：SwiftFlash.app 严格签名、arm64、Hardened Runtime、DMG 与 ZIP 组件均一致")
 PY
   echo "发布资产校验：dmg / dmg.sha256 / zip / zip.sha256 齐备，校验和匹配"
 }
@@ -536,8 +558,14 @@ main() {
   TAG_AT_HEAD="$(git tag --points-at HEAD --list "v$VERSION")"
   IS_PREPARED=0
   if [ "$TAG_AT_HEAD" = "v$VERSION" ] && [ "$(current_version)" = "$VERSION" ]; then
-    echo "检测到 HEAD 已打上标签 v${VERSION}，重新校验发布资产。"
+    echo "检测到 HEAD 已打上标签 v${VERSION}，检查并校验发布资产。"
     IS_PREPARED=1
+    if [ ! -f "SwiftFlash.dmg" ] || [ ! -f "SwiftFlash.dmg.sha256" ] \
+       || [ ! -f "SwiftFlash-v${VERSION}.zip" ] || [ ! -f "SwiftFlash-v${VERSION}.zip.sha256" ] \
+       || [ ! -d "build/dmg-stage/SwiftFlash.app" ]; then
+      echo "发布资产缺失或不完整，重新执行签名与打包..."
+      run_timed_step "恢复发布：签名并打包发布件 (RELEASE=1 bash scripts/build.sh)" env RELEASE=1 bash scripts/build.sh
+    fi
     run_timed_step "恢复发布：深度校验发布资产与签名" verify_assets "$VERSION" "$(current_build)"
   fi
 

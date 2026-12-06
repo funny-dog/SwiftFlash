@@ -313,11 +313,14 @@ extension WorkspaceState {
 
             let openIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == url.path })
             let sourceText: String
+            let fileEncoding: String.Encoding
             if let openIdx {
                 sourceText = openTabs[openIdx].content
+                fileEncoding = openTabs[openIdx].encoding
             } else if let data = try? Data(contentsOf: url),
-                      let decoded = Self.decodeTextFile(data) {
-                sourceText = decoded
+                      let decoded = Self.decodeTextFileStrict(data) {
+                sourceText = decoded.text
+                fileEncoding = decoded.encoding
             } else {
                 continue
             }
@@ -331,8 +334,33 @@ extension WorkspaceState {
                 continue
             }
 
+            // Never silently flush unconfirmed dirty edits to disk during global replace;
+            // update the open dirty buffer in memory so isDirty and Undo remain intact.
+            if let openIdx, openTabs[openIdx].isDirty {
+                let targetID = openTabs[openIdx].id
+                _ = openTabs[openIdx].updateBufferContent(result.updated)
+                filesModified += 1
+                totalReplacements += result.count
+                for pane in [EditorPane.primary, .secondary] {
+                    handlers(for: pane)?.syncBufferExternally?(targetID, result.updated)
+                }
+                if isProductionDefaults {
+                    LSPManager.shared.notifyDocumentChanged(
+                        url: url,
+                        language: openTabs[openIdx].language,
+                        content: result.updated,
+                        workspaceRoot: rootURL
+                    )
+                }
+                continue
+            }
+
             do {
-                try result.updated.write(to: url, atomically: true, encoding: .utf8)
+                if let encoded = Self.encodeText(result.updated, encoding: fileEncoding) {
+                    try encoded.write(to: url, options: .atomic)
+                } else {
+                    try result.updated.write(to: url, atomically: true, encoding: .utf8)
+                }
                 filesModified += 1
                 totalReplacements += result.count
 

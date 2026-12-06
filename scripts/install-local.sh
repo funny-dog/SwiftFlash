@@ -23,14 +23,20 @@ else
   echo "签名有效"
 fi
 
-echo "=== 2. 退出正在运行的 SwiftFlash ==="
-pkill -f "$TARGET_APP/Contents/MacOS/SwiftFlash" 2>/dev/null || true
-for _ in {1..20}; do
-  if ! pgrep -f "$TARGET_APP/Contents/MacOS/SwiftFlash" >/dev/null; then
-    break
+echo "=== 2. 优雅退出正在运行的 SwiftFlash ==="
+if pgrep -f "$TARGET_APP/Contents/MacOS/SwiftFlash" >/dev/null 2>&1; then
+  osascript -e 'tell application id "dev.swiftflash.ide" to quit' >/dev/null 2>&1 || true
+  for _ in {1..50}; do
+    if ! pgrep -f "$TARGET_APP/Contents/MacOS/SwiftFlash" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  if pgrep -f "$TARGET_APP/Contents/MacOS/SwiftFlash" >/dev/null 2>&1; then
+    echo "错误：SwiftFlash 未在 10 秒内退出（可能有未保存文件待确认），已中止安装以防丢失数据。" >&2
+    exit 1
   fi
-  sleep 0.1
-done
+fi
 
 echo "=== 3. 覆盖安装到 $TARGET_APP ==="
 rm -rf "$TARGET_APP"

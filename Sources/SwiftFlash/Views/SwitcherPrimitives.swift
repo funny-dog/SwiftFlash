@@ -24,6 +24,7 @@ struct SwitcherKeyboardHandler: ViewModifier {
     let itemCount: Int
     @Binding var selectedIndex: Int
     @Binding var keyboardScrollNonce: Int
+    let hostWindow: () -> NSWindow?
     let onDismiss: () -> Void
 
     @State private var countBox = SwitcherCountBox()
@@ -52,7 +53,9 @@ struct SwitcherKeyboardHandler: ViewModifier {
         removeMonitor()
         let box = countBox
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.window === NSApp.keyWindow,
+            guard let host = hostWindow(),
+                  event.window === host,
+                  host.isKeyWindow,
                   !SwitcherKeyboardSupport.hasActiveMarkedText() else {
                 return event
             }
