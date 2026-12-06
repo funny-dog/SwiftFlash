@@ -2,27 +2,101 @@ import AppKit
 import SwiftUI
 
 struct SymbolOutlineModalView: View {
+    private struct DisplayRow: Identifiable {
+        let id: String
+        let name: String
+        let kind: LSPSymbolKind
+        let secondaryLabel: String?
+        let trailingLabel: String
+        let depth: Int
+        let fileURL: URL?
+        let line: Int
+        let column: Int
+    }
+
     @ObservedObject var workspace: WorkspaceState
+    var isWorkspaceMode: Bool = false
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
+    @State private var workspaceResults: [LSPWorkspaceSymbol] = []
+    @State private var searchTask: Task<Void, Never>?
     @State private var countBox = SwitcherCountBox()
     @State private var eventMonitor: Any?
     @FocusState private var isInputFocused: Bool
 
-    private var filteredSymbols: [LSPDocumentSymbol] {
+    private var displayRows: [DisplayRow] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return workspace.activeDocumentSymbols
+        if isWorkspaceMode {
+            if !workspaceResults.isEmpty {
+                return workspaceResults.map { sym in
+                    let url = URL(string: sym.location.uri)?.standardized
+                    let rel = workspace.relativePath(for: url)
+                    return DisplayRow(
+                        id: sym.id,
+                        name: sym.name,
+                        kind: sym.kind,
+                        secondaryLabel: sym.containerName ?? rel,
+                        trailingLabel: "\(url?.lastPathComponent ?? ""):\(sym.location.range.start.line + 1)",
+                        depth: 0,
+                        fileURL: url,
+                        line: sym.location.range.start.line + 1,
+                        column: sym.location.range.start.character + 1
+                    )
+                }
+            }
+            // Local fallback across open tabs when no workspace-symbol LSP is active
+            var localRows: [DisplayRow] = []
+            for tab in workspace.openTabs where tab.virtualKey == nil && !tab.isLargeFileMode {
+                let syms = SymbolOutlineService.extractLocalSymbols(from: tab.content, language: tab.language)
+                for sym in syms {
+                    if !trimmed.isEmpty && !switcherFuzzyMatches(query: trimmed, candidate: sym.name) {
+                        continue
+                    }
+                    localRows.append(DisplayRow(
+                        id: "\(tab.id.uuidString)::\(sym.id)",
+                        name: sym.name,
+                        kind: sym.kind,
+                        secondaryLabel: sym.containerName ?? tab.title,
+                        trailingLabel: "\(tab.title):\(sym.selectionRange.start.line + 1)",
+                        depth: 0,
+                        fileURL: tab.url,
+                        line: sym.selectionRange.start.line + 1,
+                        column: sym.selectionRange.start.character + 1
+                    ))
+                    if localRows.count >= 120 { break }
+                }
+                if localRows.count >= 120 { break }
+            }
+            return localRows
         }
-        return workspace.activeDocumentSymbols.filter { sym in
-            switcherFuzzyMatches(query: trimmed, candidate: sym.name)
-                || (sym.containerName.map { switcherFuzzyMatches(query: trimmed, candidate: $0) } ?? false)
+
+        let filtered: [LSPDocumentSymbol]
+        if trimmed.isEmpty {
+            filtered = workspace.activeDocumentSymbols
+        } else {
+            filtered = workspace.activeDocumentSymbols.filter { sym in
+                switcherFuzzyMatches(query: trimmed, candidate: sym.name)
+                    || (sym.containerName.map { switcherFuzzyMatches(query: trimmed, candidate: $0) } ?? false)
+            }
+        }
+        return filtered.map { sym in
+            DisplayRow(
+                id: sym.id,
+                name: sym.name,
+                kind: sym.kind,
+                secondaryLabel: sym.containerName ?? sym.detail,
+                trailingLabel: ":\(sym.selectionRange.start.line + 1)",
+                depth: sym.depth,
+                fileURL: nil,
+                line: sym.selectionRange.start.line + 1,
+                column: sym.selectionRange.start.character + 1
+            )
         }
     }
 
     var body: some View {
-        let items = filteredSymbols
+        let items = displayRows
         ZStack {
             Color.black.opacity(ZedTheme.isDark ? 0.42 : 0.22)
                 .ignoresSafeArea()
@@ -32,20 +106,23 @@ struct SymbolOutlineModalView: View {
 
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Image(systemName: "list.bullet.indent")
+                    Image(systemName: isWorkspaceMode ? "magnifyingglass.circle" : "list.bullet.indent")
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
 
-                    TextField(L10n("symbols.searchPlaceholder"), text: $query)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 14))
-                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                        .focused($isInputFocused)
-                        .onSubmit {
-                            jumpToSelected(items: items)
-                        }
+                    TextField(
+                        isWorkspaceMode ? L10n("symbols.workspacePlaceholder") : L10n("symbols.searchPlaceholder"),
+                        text: $query
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                    .focused($isInputFocused)
+                    .onSubmit {
+                        jumpToSelected(items: items)
+                    }
 
-                    Text("⌘⇧O")
+                    Text(isWorkspaceMode ? "⌘T" : "⌘⇧O")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .padding(.horizontal, 6)
@@ -59,7 +136,7 @@ struct SymbolOutlineModalView: View {
                 Divider().overlay(Color(nsColor: ZedTheme.border))
 
                 if items.isEmpty {
-                    Text(L10n("symbols.empty"))
+                    Text(isWorkspaceMode ? L10n("symbols.workspaceEmpty") : L10n("symbols.empty"))
                         .font(.system(size: 12.5))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .frame(maxWidth: .infinity)
@@ -68,38 +145,33 @@ struct SymbolOutlineModalView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 2) {
-                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, sym in
+                                ForEach(Array(items.enumerated()), id: \.element.id) { idx, row in
                                     let isSelected = idx == selectedIndex
                                     Button {
-                                        jump(to: sym)
+                                        jump(to: row)
                                     } label: {
                                         HStack(spacing: 8) {
-                                            if sym.depth > 0 {
+                                            if row.depth > 0 {
                                                 Spacer()
-                                                    .frame(width: CGFloat(min(sym.depth, 4)) * 12)
+                                                    .frame(width: CGFloat(min(row.depth, 4)) * 12)
                                             }
 
-                                            Image(systemName: sym.kind.iconName)
+                                            Image(systemName: row.kind.iconName)
                                                 .font(.system(size: 11, weight: .semibold))
-                                                .foregroundColor(Color(nsColor: NSColor(hex: sym.kind.badgeColorHex)))
+                                                .foregroundColor(Color(nsColor: NSColor(hex: row.kind.badgeColorHex)))
                                                 .frame(width: 18, height: 18)
                                                 .background(
                                                     RoundedRectangle(cornerRadius: 4)
-                                                        .fill(Color(nsColor: NSColor(hex: sym.kind.badgeColorHex)).opacity(0.14))
+                                                        .fill(Color(nsColor: NSColor(hex: row.kind.badgeColorHex)).opacity(0.14))
                                                 )
 
-                                            Text(sym.name)
+                                            Text(row.name)
                                                 .font(.system(size: 13, weight: isSelected ? .semibold : .regular, design: .monospaced))
                                                 .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                                                 .lineLimit(1)
 
-                                            if let container = sym.containerName, !container.isEmpty {
-                                                Text(container)
-                                                    .font(.system(size: 11))
-                                                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                                                    .lineLimit(1)
-                                            } else if let detail = sym.detail, !detail.isEmpty {
-                                                Text(detail)
+                                            if let sec = row.secondaryLabel, !sec.isEmpty {
+                                                Text(sec)
                                                     .font(.system(size: 11))
                                                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                                                     .lineLimit(1)
@@ -107,9 +179,10 @@ struct SymbolOutlineModalView: View {
 
                                             Spacer()
 
-                                            Text(":\(sym.selectionRange.start.line + 1)")
+                                            Text(row.trailingLabel)
                                                 .font(.system(size: 11, design: .monospaced))
                                                 .foregroundColor(Color(nsColor: ZedTheme.number))
+                                                .lineLimit(1)
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
@@ -131,7 +204,7 @@ struct SymbolOutlineModalView: View {
                     }
                 }
             }
-            .frame(width: 560)
+            .frame(width: 580)
             .background(Color(nsColor: ZedTheme.sidebarBackground))
             .cornerRadius(12)
             .overlay(
@@ -145,21 +218,46 @@ struct SymbolOutlineModalView: View {
         .onAppear {
             query = ""
             selectedIndex = 0
-            countBox.count = filteredSymbols.count
+            workspaceResults = []
+            countBox.count = displayRows.count
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
                 isInputFocused = true
             }
             installKeyMonitor()
+            if isWorkspaceMode {
+                triggerWorkspaceSymbolQuery("")
+            }
         }
-        .onChange(of: query) { _, _ in
+        .onChange(of: query) { _, newValue in
             selectedIndex = 0
-            countBox.count = filteredSymbols.count
+            if isWorkspaceMode {
+                triggerWorkspaceSymbolQuery(newValue)
+            }
+            countBox.count = displayRows.count
         }
         .onChange(of: workspace.activeDocumentSymbols) { _, _ in
-            countBox.count = filteredSymbols.count
+            countBox.count = displayRows.count
         }
         .onDisappear {
+            searchTask?.cancel()
             removeKeyMonitor()
+        }
+    }
+
+    private func triggerWorkspaceSymbolQuery(_ raw: String) {
+        searchTask?.cancel()
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = workspace.rootURL
+        searchTask = Task {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled else { return }
+            let results = await LSPManager.shared.requestWorkspaceSymbols(query: q, workspaceRoot: root)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                workspaceResults = results
+                selectedIndex = 0
+                countBox.count = displayRows.count
+            }
         }
     }
 
@@ -200,18 +298,19 @@ struct SymbolOutlineModalView: View {
         }
     }
 
-    private func jumpToSelected(items: [LSPDocumentSymbol]) {
+    private func jumpToSelected(items: [DisplayRow]) {
         guard !items.isEmpty else { return }
         let idx = min(max(0, selectedIndex), items.count - 1)
         jump(to: items[idx])
     }
 
-    private func jump(to symbol: LSPDocumentSymbol) {
+    private func jump(to row: DisplayRow) {
         workspace.recordCurrentNavigationLocation()
         workspace.dismissOverlay()
-        workspace.onJumpToLocationRequested?(
-            symbol.selectionRange.start.line + 1,
-            symbol.selectionRange.start.character + 1
-        )
+        if let url = row.fileURL {
+            workspace.openFile(url: url, atLine: row.line, atColumn: row.column, recordHistory: true)
+        } else {
+            workspace.onJumpToLocationRequested?(row.line, row.column)
+        }
     }
 }

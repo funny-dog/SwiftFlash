@@ -33,14 +33,15 @@ struct GlobalSearchView: View {
     }
 
     var body: some View {
+        @Bindable var searchState = workspace.searchState
         VStack(spacing: 0) {
             VStack(spacing: 6) {
                 // Search Query Row + Toggle Replace & Options
                 HStack(spacing: 5) {
                     Button {
-                        workspace.isGlobalReplaceExpanded.toggle()
+                        searchState.isGlobalReplaceExpanded.toggle()
                     } label: {
-                        Image(systemName: workspace.isGlobalReplaceExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: searchState.isGlobalReplaceExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                             .frame(width: 14, height: 18)
@@ -53,7 +54,7 @@ struct GlobalSearchView: View {
                             .font(.system(size: 10.5))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
 
-                        TextField(L10n("search.placeholder"), text: $workspace.searchQuery)
+                        TextField(L10n("search.placeholder"), text: $searchState.searchQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .foregroundColor(Color(nsColor: ZedTheme.primaryText))
@@ -61,13 +62,13 @@ struct GlobalSearchView: View {
                             .onSubmit {
                                 workspace.performGlobalSearch(debounceMs: 0)
                             }
-                            .onChange(of: workspace.searchQuery) { _, _ in
+                            .onChange(of: searchState.searchQuery) { _, _ in
                                 workspace.performGlobalSearch()
                             }
 
-                        if !workspace.searchQuery.isEmpty {
+                        if !searchState.searchQuery.isEmpty {
                             Button {
-                                workspace.searchQuery = ""
+                                searchState.searchQuery = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 10.5))
@@ -83,18 +84,18 @@ struct GlobalSearchView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(
-                                Color(nsColor: workspace.searchRegexError != nil ? ZedTheme.attribute : ZedTheme.border),
+                                Color(nsColor: searchState.searchRegexError != nil ? ZedTheme.attribute : ZedTheme.border),
                                 lineWidth: 1
                             )
                     )
                 }
 
                 // Replace Input Row
-                if workspace.isGlobalReplaceExpanded {
+                if searchState.isGlobalReplaceExpanded {
                     HStack(spacing: 5) {
                         Spacer().frame(width: 14)
 
-                        TextField(L10n("find.replacePlaceholder"), text: $workspace.globalReplaceQuery)
+                        TextField(L10n("find.replacePlaceholder"), text: $searchState.globalReplaceQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .foregroundColor(Color(nsColor: ZedTheme.primaryText))
@@ -117,24 +118,24 @@ struct GlobalSearchView: View {
                                 .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
                         }
                         .buttonStyle(.plain)
-                        .disabled(workspace.searchResults.isEmpty)
-                        .opacity(workspace.searchResults.isEmpty ? 0.45 : 1)
+                        .disabled(searchState.searchResults.isEmpty)
+                        .opacity(searchState.searchResults.isEmpty ? 0.45 : 1)
                         .help(L10n("search.replaceAll.help"))
                     }
                 }
 
                 // Option Toggles (Aa / Whole Word / Regex / File Globs)
                 HStack(spacing: 5) {
-                    optionPill("Aa", active: workspace.searchCaseSensitive, help: L10n("find.caseSensitiveHelp")) {
-                        workspace.searchCaseSensitive.toggle()
+                    optionPill("Aa", active: searchState.searchCaseSensitive, help: L10n("find.caseSensitiveHelp")) {
+                        searchState.searchCaseSensitive.toggle()
                         workspace.performGlobalSearch(debounceMs: 0)
                     }
-                    optionPill("W", active: workspace.searchWholeWord, help: L10n("search.wholeWordHelp")) {
-                        workspace.searchWholeWord.toggle()
+                    optionPill("W", active: searchState.searchWholeWord, help: L10n("search.wholeWordHelp")) {
+                        searchState.searchWholeWord.toggle()
                         workspace.performGlobalSearch(debounceMs: 0)
                     }
-                    optionPill(".*", active: workspace.searchUseRegex, help: L10n("find.regexHelp")) {
-                        workspace.searchUseRegex.toggle()
+                    optionPill(".*", active: searchState.searchUseRegex, help: L10n("find.regexHelp")) {
+                        searchState.searchUseRegex.toggle()
                         workspace.performGlobalSearch(debounceMs: 0)
                     }
 
@@ -150,7 +151,7 @@ struct GlobalSearchView: View {
                                 .font(.system(size: 10, weight: .medium))
                         }
                         .foregroundColor(
-                            Color(nsColor: (showFileFilters || !workspace.searchIncludeGlob.isEmpty || !workspace.searchExcludeGlob.isEmpty)
+                            Color(nsColor: (showFileFilters || !searchState.searchIncludeGlob.isEmpty || !searchState.searchExcludeGlob.isEmpty)
                                   ? ZedTheme.function
                                   : ZedTheme.mutedText)
                         )
@@ -165,31 +166,31 @@ struct GlobalSearchView: View {
                     VStack(spacing: 4) {
                         filterField(
                             placeholder: L10n("search.includePlaceholder"),
-                            text: $workspace.searchIncludeGlob
+                            text: $searchState.searchIncludeGlob
                         )
                         filterField(
                             placeholder: L10n("search.excludePlaceholder"),
-                            text: $workspace.searchExcludeGlob
+                            text: $searchState.searchExcludeGlob
                         )
                     }
                 }
 
                 // Status Summary Row
                 HStack {
-                    if let err = workspace.searchRegexError {
+                    if let err = searchState.searchRegexError {
                         Text(err)
                             .font(.system(size: 10))
                             .foregroundColor(Color(nsColor: ZedTheme.attribute))
                             .lineLimit(1)
-                    } else if workspace.isSearching {
+                    } else if searchState.isSearching {
                         ProgressView()
                             .scaleEffect(0.55)
                             .frame(width: 12, height: 12)
                         Text(L10n("search.searching"))
                             .font(.system(size: 10.5))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                    } else if !workspace.searchQuery.isEmpty {
-                        Text(L10n("search.matchesInFilesFormat", workspace.searchResults.count, groupedResults.count))
+                    } else if !searchState.searchQuery.isEmpty {
+                        Text(L10n("search.matchesInFilesFormat", searchState.searchResults.count, groupedResults.count))
                             .font(.system(size: 10.5))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     } else {
@@ -226,7 +227,7 @@ struct GlobalSearchView: View {
         .onAppear {
             requestFocus()
         }
-        .onChange(of: workspace.searchFocusNonce) { _, _ in
+        .onChange(of: searchState.searchFocusNonce) { _, _ in
             requestFocus()
         }
     }

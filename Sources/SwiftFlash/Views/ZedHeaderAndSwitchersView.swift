@@ -382,7 +382,10 @@ struct WorkspaceOverlayHostView: View {
                 CommandPaletteModalView(workspace: workspace)
 
             case .symbolOutline:
-                SymbolOutlineModalView(workspace: workspace)
+                SymbolOutlineModalView(workspace: workspace, isWorkspaceMode: false)
+
+            case .workspaceSymbols:
+                SymbolOutlineModalView(workspace: workspace, isWorkspaceMode: true)
 
             case .projectSwitcher:
                 dropdownHost(leadingPadding: 74, width: 340) {

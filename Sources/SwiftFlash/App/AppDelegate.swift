@@ -587,6 +587,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         activeWorkspace?.toggleOverlay(.symbolOutline)
     }
 
+    @objc private func workspaceSymbolsAction(_ sender: Any?) {
+        activeWorkspace?.toggleOverlay(.workspaceSymbols)
+    }
+
     @objc private func switchProjectAction(_ sender: Any?) {
         activeWorkspace?.toggleOverlay(.projectSwitcher)
     }
@@ -840,6 +844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         goMenu.addItem(NSMenuItem.separator())
         goMenu.addItem(makeItem(L10n("menu.view.quickOpen"), action: #selector(quickOpenAction(_:)), key: "p"))
         goMenu.addItem(makeItem(L10n("symbols.title"), action: #selector(symbolOutlineAction(_:)), key: "O"))
+        goMenu.addItem(makeItem(L10n("symbols.workspaceTitle"), action: #selector(workspaceSymbolsAction(_:)), key: "t"))
         goMenu.addItem(makeItem(L10n("menu.edit.goToLine"), action: #selector(goToLineAction(_:)), key: "l"))
         goMenu.addItem(NSMenuItem.separator())
         let prevTabItem = NSMenuItem(title: L10n("menu.go.previousTab"), action: #selector(previousTabAction(_:)), keyEquivalent: "[")

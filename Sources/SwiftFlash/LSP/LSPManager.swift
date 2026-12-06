@@ -766,6 +766,53 @@ final class LSPManager: ObservableObject {
         return (try? await conn.semanticTokensRange(url: url, range: range)) ?? []
     }
 
+    func requestSignatureHelp(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        line: Int,
+        character: Int,
+        workspaceRoot: URL
+    ) async -> LSPSignatureHelp? {
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url) else {
+            return nil
+        }
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        guard let conn = sessions[sKey], conn.isInitialized else {
+            return nil
+        }
+        let dKey = documentKey(url: url)
+        latestDocumentContents[dKey] = content
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestDocumentContents[dKey] ?? content,
+            connection: conn
+        )
+        return try? await conn.signatureHelp(url: url, line: line, character: character)
+    }
+
+    func requestWorkspaceSymbols(query: String, workspaceRoot: URL) async -> [LSPWorkspaceSymbol] {
+        let suffix = "::" + workspaceRoot.standardized.path
+        let activeConns = sessions.compactMap { key, conn -> LSPServerConnection? in
+            (key.hasSuffix(suffix) && conn.isInitialized) ? conn : nil
+        }
+        guard !activeConns.isEmpty else { return [] }
+
+        var merged: [LSPWorkspaceSymbol] = []
+        var seen = Set<String>()
+        for conn in activeConns {
+            if let list = try? await conn.workspaceSymbols(query: query) {
+                for sym in list where seen.insert(sym.id).inserted {
+                    merged.append(sym)
+                }
+            }
+        }
+        return merged
+    }
+
     func shutdownAll() {
         for (_, task) in pendingChangeTasks {
             task.cancel()

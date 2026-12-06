@@ -41,6 +41,15 @@ struct CommandPaletteModalView: View {
                 action: { workspace.toggleOverlay(.symbolOutline) }
             ),
             PaletteCommand(
+                id: "symbols.workspace",
+                title: L10n("symbols.workspaceTitle"),
+                category: "Go",
+                shortcut: "⌘T",
+                icon: "magnifyingglass.circle",
+                keywords: "workspace symbol global type function class struct",
+                action: { workspace.toggleOverlay(.workspaceSymbols) }
+            ),
+            PaletteCommand(
                 id: "editor.format",
                 title: L10n("menu.edit.formatDocument"),
                 category: "Editor",

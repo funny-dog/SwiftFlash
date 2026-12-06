@@ -24,24 +24,59 @@ enum WorkspaceSearchEngine {
         return try NSRegularExpression(pattern: pattern, options: regexOptions)
     }
 
-    /// Matches a relative path against comma-separated glob patterns (e.g. `*.swift, Sources/**`).
-    static func matchesGlobs(relativePath: String, rawGlobs: String) -> Bool {
-        let patterns = rawGlobs
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !patterns.isEmpty else { return true }
-        let fileName = (relativePath as NSString).lastPathComponent
-        for glob in patterns {
-            let target = glob.contains("/") ? relativePath : fileName
-            if globMatches(pattern: glob, string: target) || globMatches(pattern: glob, string: relativePath) {
-                return true
-            }
+    struct CompiledGlobMatcher: Sendable {
+        private struct Entry: @unchecked Sendable {
+            let regex: NSRegularExpression
+            let matchFullPathOnly: Bool
         }
-        return false
+
+        private let entries: [Entry]
+        var isEmpty: Bool { entries.isEmpty }
+
+        init(rawGlobs: String) {
+            let patterns = rawGlobs
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            var compiled: [Entry] = []
+            compiled.reserveCapacity(patterns.count)
+            for glob in patterns {
+                let regexPattern = WorkspaceSearchEngine.globToRegexPattern(glob)
+                if let regex = try? NSRegularExpression(pattern: regexPattern, options: [.caseInsensitive]) {
+                    compiled.append(Entry(regex: regex, matchFullPathOnly: glob.contains("/")))
+                }
+            }
+            self.entries = compiled
+        }
+
+        func matches(relativePath: String) -> Bool {
+            guard !entries.isEmpty else { return true }
+            let fileName = (relativePath as NSString).lastPathComponent
+            let relNS = relativePath as NSString
+            let relRange = NSRange(location: 0, length: relNS.length)
+            let nameNS = fileName as NSString
+            let nameRange = NSRange(location: 0, length: nameNS.length)
+
+            for entry in entries {
+                if !entry.matchFullPathOnly,
+                   entry.regex.firstMatch(in: fileName, range: nameRange) != nil {
+                    return true
+                }
+                if entry.regex.firstMatch(in: relativePath, range: relRange) != nil {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
-    static func globMatches(pattern: String, string: String) -> Bool {
+    /// Matches a relative path against comma-separated glob patterns (e.g. `*.swift, Sources/**`).
+    static func matchesGlobs(relativePath: String, rawGlobs: String) -> Bool {
+        let matcher = CompiledGlobMatcher(rawGlobs: rawGlobs)
+        return matcher.matches(relativePath: relativePath)
+    }
+
+    static func globToRegexPattern(_ pattern: String) -> String {
         var regex = "^"
         var i = pattern.startIndex
         while i < pattern.endIndex {
@@ -67,9 +102,16 @@ enum WorkspaceSearchEngine {
             i = pattern.index(after: i)
         }
         regex += "$"
+        return regex
+    }
+
+    static func globMatches(pattern: String, string: String) -> Bool {
+        let regex = globToRegexPattern(pattern)
         return string.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// Streams ripgrep output incrementally and terminates the `rg` child process immediately
+    /// once `maxMatches` is reached or the parent `Task` is cancelled.
     static func searchWithRipgrepIfAvailable(
         query: String,
         options: WorkspaceSearchOptions,
@@ -94,33 +136,48 @@ enum WorkspaceSearchEngine {
         }
         args.append(contentsOf: ["--", query, "."])
 
-        let res = ProcessRunner.run(
-            executablePath: rgPath,
-            arguments: args,
-            currentDirectoryURL: rootURL,
-            timeoutSeconds: 12
-        )
-        // rg exit code: 0 = matches found, 1 = no matches, 2 = error
-        guard res.exitCode == 0 || res.exitCode == 1 else {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: rgPath)
+        process.arguments = args
+        process.currentDirectoryURL = rootURL
+        process.environment = ToolchainEnvironment.augmentedEnvironment()
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+        } catch {
             return nil
         }
-        guard res.exitCode == 0 else { return [] }
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
 
+        let errHandle = errPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? errHandle.readToEnd()
+        }
+
+        let deadline = Date().addingTimeInterval(12.0)
+        var decoder = IncrementalLineDecoder()
         var matches: [SearchMatch] = []
         matches.reserveCapacity(min(256, maxMatches))
+        var stoppedEarly = false
 
-        for rawLine in res.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
-            if matches.count >= maxMatches { break }
-            let line = String(rawLine)
-            guard let firstColon = line.firstIndex(of: ":") else { continue }
+        func parseRGLine(_ line: String) {
+            guard matches.count < maxMatches else { return }
+            guard let firstColon = line.firstIndex(of: ":") else { return }
             let afterFirst = line.index(after: firstColon)
-            guard afterFirst < line.endIndex, let secondColon = line[afterFirst...].firstIndex(of: ":") else { continue }
+            guard afterFirst < line.endIndex, let secondColon = line[afterFirst...].firstIndex(of: ":") else { return }
 
             var relPath = String(line[..<firstColon])
             if relPath.hasPrefix("./") {
                 relPath = String(relPath.dropFirst(2))
             }
-            guard let lineNum = Int(line[afterFirst..<secondColon]), lineNum > 0 else { continue }
+            guard let lineNum = Int(line[afterFirst..<secondColon]), lineNum > 0 else { return }
             let preview = String(line[line.index(after: secondColon)...]).trimmingCharacters(in: .whitespaces)
             let fileURL = rootURL.appendingPathComponent(relPath).standardized
 
@@ -133,6 +190,42 @@ enum WorkspaceSearchEngine {
                 )
             )
         }
+
+        let outHandle = outPipe.fileHandleForReading
+        while true {
+            if Task.isCancelled || Date() > deadline {
+                stoppedEarly = true
+                ProcessRunner.terminateProcessTree(rootPID: process.processIdentifier)
+                break
+            }
+            let chunk = (try? outHandle.read(upToCount: 32_768)) ?? Data()
+            if chunk.isEmpty { break }
+            for line in decoder.append(chunk) {
+                parseRGLine(line)
+                if matches.count >= maxMatches {
+                    stoppedEarly = true
+                    ProcessRunner.terminateProcessTree(rootPID: process.processIdentifier)
+                    break
+                }
+            }
+            if stoppedEarly { break }
+        }
+
+        if !stoppedEarly {
+            for line in decoder.flush() {
+                parseRGLine(line)
+            }
+        }
+        try? outHandle.close()
+        process.waitUntilExit()
+
+        if stoppedEarly {
+            return matches
+        }
+        // rg exit code: 0 = matches found, 1 = no matches, 2 = error
+        guard process.terminationStatus == 0 || process.terminationStatus == 1 else {
+            return nil
+        }
         return matches
     }
 
@@ -144,8 +237,8 @@ enum WorkspaceSearchEngine {
         maxMatches: Int = 1500
     ) throws -> [SearchMatch] {
         let regex = try buildRegex(query: query, options: options)
-        let hasInclude = !options.includeGlob.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasExclude = !options.excludeGlob.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let includeMatcher = CompiledGlobMatcher(rawGlobs: options.includeGlob)
+        let excludeMatcher = CompiledGlobMatcher(rawGlobs: options.excludeGlob)
 
         var matches: [SearchMatch] = []
         for url in files {
@@ -154,10 +247,10 @@ enum WorkspaceSearchEngine {
                 ? String(url.path.dropFirst(rootPath.count + 1))
                 : url.lastPathComponent
 
-            if hasInclude && !matchesGlobs(relativePath: relPath, rawGlobs: options.includeGlob) {
+            if !includeMatcher.isEmpty && !includeMatcher.matches(relativePath: relPath) {
                 continue
             }
-            if hasExclude && matchesGlobs(relativePath: relPath, rawGlobs: options.excludeGlob) {
+            if !excludeMatcher.isEmpty && excludeMatcher.matches(relativePath: relPath) {
                 continue
             }
             if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), size > 2_000_000 {

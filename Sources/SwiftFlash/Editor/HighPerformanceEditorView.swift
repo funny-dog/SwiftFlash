@@ -1925,6 +1925,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
 
+        if insertedString == "(" || insertedString == "," {
+            triggerSignatureHelp()
+            return
+        }
+        if insertedString == ")" {
+            dismissHover()
+            return
+        }
         if insertedString == "." {
             triggerCompletion(forceShow: false)
             return
@@ -2184,6 +2192,42 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func showHoverAtCursor() {
         let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
         scheduleHover(atOffset: offset, delayMs: 0)
+    }
+
+    func triggerSignatureHelp() {
+        guard !isLargeFileMode,
+              let workspace,
+              let tab = displayedTab,
+              let fileURL = tab.url else {
+            return
+        }
+        let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
+        guard let pos = lspPosition(for: offset) else { return }
+
+        hoverTask?.cancel()
+        hoverRevision &+= 1
+        let rev = hoverRevision
+        let content = tab.content
+        let language = tab.language
+        let root = workspace.rootURL
+
+        hoverTask = Task { [weak self] in
+            let sig = await LSPManager.shared.requestSignatureHelp(
+                url: fileURL,
+                language: language,
+                content: content,
+                line: pos.line,
+                character: pos.character,
+                workspaceRoot: root
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.hoverRevision == rev else { return }
+                if let sig {
+                    self.showHoverPopup(text: sig.formattedDisplayString(), anchorOffset: offset)
+                }
+            }
+        }
     }
 
     private func showHoverPopup(text: String, anchorOffset: Int) {

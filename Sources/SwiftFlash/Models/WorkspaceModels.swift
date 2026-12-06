@@ -531,6 +531,7 @@ enum OverlayPanelMode: Equatable, Sendable {
     case quickOpen
     case commandPalette
     case symbolOutline
+    case workspaceSymbols
     case settings
 }
 

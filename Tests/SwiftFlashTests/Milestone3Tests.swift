@@ -328,4 +328,147 @@ final class Milestone3Tests: XCTestCase {
         container.scheduleViewportHighlight(debounceMs: 0)
         XCTAssertEqual(container.viewportHighlightApplyCount, 0)
     }
+
+    // MARK: - Task 3.4: Multi-Cursor Completion, SignatureHelp, Workspace Symbols & @Observable State Isolation
+
+    @MainActor
+    func testMultiCursorCommentIndentDuplicateMoveAndAutoPair() {
+        let tv = FlashTextView(
+            string: "alpha\nbeta\ngamma\ndelta\n",
+            font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+            textColor: .white,
+            lineHeightMultiplier: 1.4,
+            wrapLines: false,
+            isEditable: true,
+            isSelectable: true,
+            letterSpacing: 1.0,
+            useSystemCursor: false,
+            delegate: nil
+        )
+        tv.currentLanguage = .swift
+        tv.indentStyle = .spaces(2)
+
+        // Two cursors on line 0 ("alpha") and line 2 ("gamma")
+        let locAlpha = (tv.string as NSString).range(of: "alpha").location
+        let locGamma = (tv.string as NSString).range(of: "gamma").location
+        tv.selectionManager.setSelectedRanges([
+            NSRange(location: locAlpha, length: 0),
+            NSRange(location: locGamma, length: 0)
+        ])
+
+        // 1. Multi-cursor toggleComment -> comments both lines, second call uncomments both
+        tv.toggleComment()
+        XCTAssertEqual(tv.string, "// alpha\nbeta\n// gamma\ndelta\n")
+        XCTAssertEqual(tv.selectionManager.textSelections.count, 2)
+        tv.toggleComment()
+        XCTAssertEqual(tv.string, "alpha\nbeta\ngamma\ndelta\n")
+
+        // 2. Multi-cursor indent & unindent
+        tv.indentSelectedLines(unindent: false)
+        XCTAssertEqual(tv.string, "  alpha\nbeta\n  gamma\ndelta\n")
+        tv.indentSelectedLines(unindent: true)
+        XCTAssertEqual(tv.string, "alpha\nbeta\ngamma\ndelta\n")
+
+        // 3. Multi-cursor auto-pair `(` wraps/inserts at both cursors with synced offsets
+        let endAlpha = (tv.string as NSString).range(of: "alpha").max
+        let endGamma = (tv.string as NSString).range(of: "gamma").max
+        tv.selectionManager.setSelectedRanges([
+            NSRange(location: endAlpha, length: 0),
+            NSRange(location: endGamma, length: 0)
+        ])
+        XCTAssertTrue(tv.handleAutoPairCharacter("("))
+        XCTAssertEqual(tv.string, "alpha()\nbeta\ngamma()\ndelta\n")
+        XCTAssertEqual(tv.selectionManager.textSelections.count, 2)
+
+        // 4. Multi-cursor duplicate lines down
+        tv.duplicateSelectedLines(up: false)
+        XCTAssertEqual(tv.string, "alpha()\nalpha()\nbeta\ngamma()\ngamma()\ndelta\n")
+
+        // 5. Multi-cursor move lines up
+        tv.selectionManager.setSelectedRanges([
+            NSRange(location: (tv.string as NSString).range(of: "beta").location, length: 0),
+            NSRange(location: (tv.string as NSString).range(of: "delta").location, length: 0)
+        ])
+        tv.moveSelectedLines(up: true)
+        XCTAssertEqual(tv.string, "alpha()\nbeta\nalpha()\ngamma()\ndelta\ngamma()\n")
+    }
+
+    func testLSPSignatureHelpAndWorkspaceSymbolParsing() throws {
+        let sigPayload: [String: Any] = [
+            "activeSignature": 0,
+            "activeParameter": 1,
+            "signatures": [
+                [
+                    "label": "connect(host: String, port: Int, tls: Bool)",
+                    "parameters": [
+                        ["label": "host: String"],
+                        ["label": [22, 31]],
+                        ["label": "tls: Bool"]
+                    ],
+                    "documentation": ["kind": "markdown", "value": "Opens a network socket"]
+                ]
+            ]
+        ]
+        let sig = try XCTUnwrap(LSPPayloadParser.parseSignatureHelp(from: sigPayload))
+        XCTAssertEqual(sig.parameters.map(\.label), ["host: String", "port: Int", "tls: Bool"])
+        XCTAssertEqual(sig.activeParameter, 1)
+        let formatted = sig.formattedDisplayString()
+        XCTAssertTrue(formatted.contains("«port: Int»"))
+        XCTAssertTrue(formatted.contains("Opens a network socket"))
+
+        let wsSymPayload: [[String: Any]] = [
+            [
+                "name": "WorkspaceState",
+                "kind": 5,
+                "containerName": "SwiftFlash",
+                "location": [
+                    "uri": "file:///tmp/WorkspaceState.swift",
+                    "range": [
+                        "start": ["line": 32, "character": 0],
+                        "end": ["line": 32, "character": 14]
+                    ]
+                ]
+            ]
+        ]
+        let syms = LSPPayloadParser.parseWorkspaceSymbols(from: wsSymPayload)
+        XCTAssertEqual(syms.count, 1)
+        XCTAssertEqual(syms[0].name, "WorkspaceState")
+        XCTAssertEqual(syms[0].kind, .class)
+        XCTAssertEqual(syms[0].location.range.start.line, 32)
+    }
+
+    @MainActor
+    func testObservableSearchAndGitDraftDoNotTriggerWorkspaceObjectWillChange() throws {
+        let dir = try makeTempDir("m3-t34-obs")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let swiftFile = dir.appendingPathComponent("Alpha.swift")
+        let mdFile = dir.appendingPathComponent("README.md")
+        try "let a = 1\n".write(to: swiftFile, atomically: true, encoding: .utf8)
+        try "# hello\n".write(to: mdFile, atomically: true, encoding: .utf8)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
+        var publishCount = 0
+        let cancellable = ws.objectWillChange.sink { _ in
+            publishCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        ws.searchQuery = "hello"
+        ws.globalReplaceQuery = "world"
+        ws.searchCaseSensitive = true
+        ws.gitCommitMessage = "feat: fast search"
+        ws.gitCommitActionMode = .commitStaged
+
+        XCTAssertEqual(publishCount, 0, "High-frequency @Observable search/git draft edits must not trigger WorkspaceState objectWillChange")
+
+        // Verify precompiled glob matcher & fast file scan
+        let matcher = WorkspaceSearchEngine.CompiledGlobMatcher(rawGlobs: "*.swift, Sources/**")
+        XCTAssertTrue(matcher.matches(relativePath: "Alpha.swift"))
+        XCTAssertTrue(matcher.matches(relativePath: "Sources/Foo/Bar.txt"))
+        XCTAssertFalse(matcher.matches(relativePath: "README.md"))
+
+        let scanned = WorkspaceState.scanAllFiles(under: dir, limit: 100)
+        XCTAssertEqual(Set(scanned.map(\.lastPathComponent)), Set(["Alpha.swift", "README.md"]))
+    }
 }

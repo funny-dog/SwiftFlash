@@ -400,10 +400,11 @@ struct ZedGitPanelView: View {
     // MARK: Commit Editor & Action Bar
 
     private var commitEditorSection: some View {
-        VStack(spacing: 0) {
+        @Bindable var gitDraft = workspace.gitDraft
+        return VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 CommitMessageEditorView(
-                    text: $workspace.gitCommitMessage,
+                    text: $gitDraft.commitMessage,
                     font: commitNSFont,
                     textColor: ZedTheme.primaryText,
                     cursorColor: ZedTheme.cursor,
@@ -416,7 +417,7 @@ struct ZedGitPanelView: View {
                 .padding(.top, 2)
                 .padding(.bottom, 2)
 
-                if workspace.gitCommitMessage.isEmpty {
+                if gitDraft.commitMessage.isEmpty {
                     Text(L10n("git.commit.placeholder"))
                         .font(commitFont)
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
@@ -453,11 +454,11 @@ struct ZedGitPanelView: View {
                 Menu {
                     ForEach(GitCommitActionMode.allCases, id: \.self) { mode in
                         Button {
-                            workspace.gitCommitActionMode = mode
+                            gitDraft.commitActionMode = mode
                         } label: {
                             HStack {
                                 Text(mode.localizedTitle)
-                                if workspace.gitCommitActionMode == mode {
+                                if gitDraft.commitActionMode == mode {
                                     Image(systemName: "checkmark")
                                 }
                             }
@@ -487,19 +488,19 @@ struct ZedGitPanelView: View {
                 Spacer()
 
                 splitPillButton(
-                    title: workspace.gitCommitActionMode.localizedTitle,
-                    isEmphasized: !workspace.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    title: gitDraft.commitActionMode.localizedTitle,
+                    isEmphasized: !gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                     primaryAction: {
                         workspace.commitGitChanges()
                     },
                     menuContent: {
                         ForEach(GitCommitActionMode.allCases, id: \.self) { mode in
                             Button {
-                                workspace.gitCommitActionMode = mode
+                                gitDraft.commitActionMode = mode
                             } label: {
                                 HStack {
                                     Text(mode.localizedTitle)
-                                    if workspace.gitCommitActionMode == mode {
+                                    if gitDraft.commitActionMode == mode {
                                         Image(systemName: "checkmark")
                                     }
                                 }

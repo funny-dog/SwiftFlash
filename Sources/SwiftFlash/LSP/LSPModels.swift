@@ -86,6 +86,47 @@ struct LSPSemanticToken: Equatable, Sendable {
     let tokenType: String
 }
 
+struct LSPSignatureParameter: Equatable, Sendable {
+    let label: String
+}
+
+struct LSPSignatureHelp: Equatable, Sendable {
+    let label: String
+    let parameters: [LSPSignatureParameter]
+    let activeParameter: Int?
+    let documentation: String?
+
+    func formattedDisplayString() -> String {
+        guard let activeIdx = activeParameter,
+              activeIdx >= 0,
+              activeIdx < parameters.count else {
+            if let doc = documentation, !doc.isEmpty {
+                return "\(label)\n\n\(doc)"
+            }
+            return label
+        }
+        let paramLabel = parameters[activeIdx].label
+        var highlighted = label
+        if !paramLabel.isEmpty, let r = highlighted.range(of: paramLabel) {
+            highlighted.replaceSubrange(r, with: "«\(paramLabel)»")
+        }
+        if let doc = documentation, !doc.isEmpty {
+            return "\(highlighted)\n\n\(doc)"
+        }
+        return highlighted
+    }
+}
+
+struct LSPWorkspaceSymbol: Identifiable, Equatable, Sendable {
+    var id: String {
+        "\(location.uri)::\(location.range.start.line):\(location.range.start.character)::\(name)::\(kind.rawValue)"
+    }
+    let name: String
+    let kind: LSPSymbolKind
+    let containerName: String?
+    let location: LSPLocation
+}
+
 enum LSPSymbolKind: Int, Codable, Equatable, Hashable, Sendable {
     case file = 1
     case module = 2

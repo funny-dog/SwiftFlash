@@ -1,6 +1,33 @@
 import AppKit
 import Combine
 import Foundation
+import Observation
+
+// MARK: - Isolated @Observable High-Frequency UI Sub-Models (Zero Whole-Window Redraws)
+
+@MainActor
+@Observable
+final class GlobalSearchState {
+    var searchQuery: String = ""
+    var searchResults: [SearchMatch] = []
+    var isSearching: Bool = false
+    var searchFocusNonce: Int = 0
+    var searchCaseSensitive: Bool = false
+    var searchWholeWord: Bool = false
+    var searchUseRegex: Bool = false
+    var searchIncludeGlob: String = ""
+    var searchExcludeGlob: String = ""
+    var globalReplaceQuery: String = ""
+    var isGlobalReplaceExpanded: Bool = false
+    var searchRegexError: String? = nil
+}
+
+@MainActor
+@Observable
+final class GitDraftState {
+    var commitActionMode: GitCommitActionMode = .commitTracked
+    var commitMessage: String = ""
+}
 
 // MARK: - Editor Pane Handler Registration (Supports Split Editor)
 
@@ -81,8 +108,15 @@ final class WorkspaceState: ObservableObject {
     @Published var isGitOperationInProgress: Bool = false
     @Published var gitPanelTab: GitPanelTab = .changes
     @Published var gitChangeFilter: GitChangeFilter = .all
-    @Published var gitCommitActionMode: GitCommitActionMode = .commitTracked
-    @Published var gitCommitMessage: String = ""
+    let gitDraft = GitDraftState()
+    var gitCommitActionMode: GitCommitActionMode {
+        get { gitDraft.commitActionMode }
+        set { gitDraft.commitActionMode = newValue }
+    }
+    var gitCommitMessage: String {
+        get { gitDraft.commitMessage }
+        set { gitDraft.commitMessage = newValue }
+    }
     @Published var gitChanges: [GitChangedFileItem] = []
     @Published var gitCommitHistory: [GitCommitLogItem] = []
     @Published var lastCommitSubject: String = ""
@@ -92,19 +126,56 @@ final class WorkspaceState: ObservableObject {
     var gitRepoTopLevel: URL?
     private var activeGitOperationCount: Int = 0
 
-    // Advanced Global Search & Replace State
-    @Published var searchQuery: String = ""
-    @Published var searchResults: [SearchMatch] = []
-    @Published var isSearching: Bool = false
-    @Published var searchFocusNonce: Int = 0
-    @Published var searchCaseSensitive: Bool = false
-    @Published var searchWholeWord: Bool = false
-    @Published var searchUseRegex: Bool = false
-    @Published var searchIncludeGlob: String = ""
-    @Published var searchExcludeGlob: String = ""
-    @Published var globalReplaceQuery: String = ""
-    @Published var isGlobalReplaceExpanded: Bool = false
-    @Published var searchRegexError: String? = nil
+    // Advanced Global Search & Replace State (isolated in @Observable sub-model)
+    let searchState = GlobalSearchState()
+    var searchQuery: String {
+        get { searchState.searchQuery }
+        set { searchState.searchQuery = newValue }
+    }
+    var searchResults: [SearchMatch] {
+        get { searchState.searchResults }
+        set { searchState.searchResults = newValue }
+    }
+    var isSearching: Bool {
+        get { searchState.isSearching }
+        set { searchState.isSearching = newValue }
+    }
+    var searchFocusNonce: Int {
+        get { searchState.searchFocusNonce }
+        set { searchState.searchFocusNonce = newValue }
+    }
+    var searchCaseSensitive: Bool {
+        get { searchState.searchCaseSensitive }
+        set { searchState.searchCaseSensitive = newValue }
+    }
+    var searchWholeWord: Bool {
+        get { searchState.searchWholeWord }
+        set { searchState.searchWholeWord = newValue }
+    }
+    var searchUseRegex: Bool {
+        get { searchState.searchUseRegex }
+        set { searchState.searchUseRegex = newValue }
+    }
+    var searchIncludeGlob: String {
+        get { searchState.searchIncludeGlob }
+        set { searchState.searchIncludeGlob = newValue }
+    }
+    var searchExcludeGlob: String {
+        get { searchState.searchExcludeGlob }
+        set { searchState.searchExcludeGlob = newValue }
+    }
+    var globalReplaceQuery: String {
+        get { searchState.globalReplaceQuery }
+        set { searchState.globalReplaceQuery = newValue }
+    }
+    var isGlobalReplaceExpanded: Bool {
+        get { searchState.isGlobalReplaceExpanded }
+        set { searchState.isGlobalReplaceExpanded = newValue }
+    }
+    var searchRegexError: String? {
+        get { searchState.searchRegexError }
+        set { searchState.searchRegexError = newValue }
+    }
 
     // High-frequency editor status isolated into its own ObservableObject
     let editorStatus = EditorStatusModel()
@@ -1105,7 +1176,66 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    private nonisolated static func scanAllFiles(under root: URL, limit: Int) -> [URL] {
+    nonisolated static func scanAllFiles(under root: URL, limit: Int) -> [URL] {
+        // 1. Fastest path: ripgrep `--files` (respects .gitignore & skips ignored dirs natively in C/Rust)
+        if let rgPath = LSPManager.findExecutableInCommonPaths("rg") {
+            let rgRes = ProcessRunner.run(
+                executablePath: rgPath,
+                arguments: [
+                    "--files",
+                    "--hidden",
+                    "--glob", "!.git",
+                    "--glob", "!node_modules",
+                    "--glob", "!.build",
+                    "--glob", "!target",
+                    "--glob", "!DerivedData",
+                    "--glob", "!.DS_Store"
+                ],
+                currentDirectoryURL: root,
+                maxStdoutBytes: 8 * 1024 * 1024,
+                timeoutSeconds: 6
+            )
+            if rgRes.exitCode == 0 && !rgRes.timedOut {
+                var urls: [URL] = []
+                urls.reserveCapacity(min(limit, 1024))
+                for rawLine in rgRes.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+                    if urls.count >= limit { break }
+                    let rel = String(rawLine)
+                    urls.append(root.appendingPathComponent(rel).standardized)
+                }
+                if !urls.isEmpty {
+                    return urls.sorted { $0.path < $1.path }
+                }
+            }
+        }
+
+        // 2. Second fast path: `git ls-files -co --exclude-standard` inside a Git repo
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) {
+            let gitRes = GitService.runGit(
+                ["--no-optional-locks", "ls-files", "-co", "--exclude-standard"],
+                in: root,
+                maxStdoutBytes: 8 * 1024 * 1024,
+                timeoutSeconds: 6
+            )
+            if gitRes.exitCode == 0 && !gitRes.timedOut {
+                let fm = FileManager.default
+                var urls: [URL] = []
+                urls.reserveCapacity(min(limit, 1024))
+                for rawLine in gitRes.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+                    if urls.count >= limit { break }
+                    let rel = GitService.unquoteGitPath(String(rawLine))
+                    let url = root.appendingPathComponent(rel).standardized
+                    if fm.fileExists(atPath: url.path) {
+                        urls.append(url)
+                    }
+                }
+                if !urls.isEmpty {
+                    return urls.sorted { $0.path < $1.path }
+                }
+            }
+        }
+
+        // 3. Fallback: FileManager.enumerator checking isRegularFile (skipping FIFOs/sockets)
         var results: [URL] = []
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(

@@ -559,6 +559,72 @@ enum LSPPayloadParser {
         }
         return result
     }
+
+    static func parseSignatureHelp(from result: Any?) -> LSPSignatureHelp? {
+        guard let dict = result as? [String: Any],
+              let signatures = dict["signatures"] as? [[String: Any]],
+              !signatures.isEmpty else {
+            return nil
+        }
+        let activeSigIdx = min(max(0, (dict["activeSignature"] as? Int) ?? 0), signatures.count - 1)
+        let sig = signatures[activeSigIdx]
+        guard let label = sig["label"] as? String, !label.isEmpty else { return nil }
+
+        let rawParams = (sig["parameters"] as? [[String: Any]]) ?? []
+        let params: [LSPSignatureParameter] = rawParams.compactMap { p in
+            if let strLabel = p["label"] as? String {
+                return LSPSignatureParameter(label: strLabel)
+            }
+            if let offsets = p["label"] as? [Int], offsets.count == 2 {
+                let ns = label as NSString
+                let start = max(0, min(offsets[0], ns.length))
+                let end = max(start, min(offsets[1], ns.length))
+                return LSPSignatureParameter(label: ns.substring(with: NSRange(location: start, length: end - start)))
+            }
+            return nil
+        }
+
+        let activeParam = (sig["activeParameter"] as? Int) ?? (dict["activeParameter"] as? Int)
+        let doc: String?
+        if let strDoc = sig["documentation"] as? String {
+            doc = strDoc
+        } else if let objDoc = sig["documentation"] as? [String: Any] {
+            doc = objDoc["value"] as? String
+        } else {
+            doc = nil
+        }
+        return LSPSignatureHelp(
+            label: label,
+            parameters: params,
+            activeParameter: activeParam,
+            documentation: doc?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    static func parseWorkspaceSymbols(from result: Any?) -> [LSPWorkspaceSymbol] {
+        guard let rawItems = result as? [[String: Any]] else { return [] }
+        var symbols: [LSPWorkspaceSymbol] = []
+        symbols.reserveCapacity(rawItems.count)
+        for item in rawItems {
+            guard let name = item["name"] as? String, !name.isEmpty,
+                  let locDict = item["location"] as? [String: Any],
+                  let uri = locDict["uri"] as? String else {
+                continue
+            }
+            let range = (locDict["range"] as? [String: Any]).flatMap(parseRange)
+                ?? LSPRange(start: LSPPosition(line: 0, character: 0), end: LSPPosition(line: 0, character: 0))
+            let rawKind = item["kind"] as? Int ?? LSPSymbolKind.function.rawValue
+            let kind = LSPSymbolKind(rawValue: rawKind) ?? .function
+            let containerName = item["containerName"] as? String
+            symbols.append(LSPWorkspaceSymbol(
+                name: name,
+                kind: kind,
+                containerName: containerName,
+                location: LSPLocation(uri: uri, range: range)
+            ))
+        }
+        return symbols
+    }
 }
 
 // MARK: - LSP Server Connection (Stdio JSON-RPC 2.0)
@@ -954,6 +1020,12 @@ final class LSPServerConnection: @unchecked Sendable {
                     "hover": [
                         "contentFormat": ["markdown", "plaintext"]
                     ],
+                    "signatureHelp": [
+                        "signatureInformation": [
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "parameterInformation": ["labelOffsetSupport": true]
+                        ]
+                    ],
                     "references": [:],
                     "formatting": [:],
                     "codeAction": [
@@ -1216,6 +1288,27 @@ final class LSPServerConnection: @unchecked Sendable {
             return []
         }
         return LSPPayloadParser.decodeSemanticTokens(data: rawData, legend: legend)
+    }
+
+    func signatureHelp(url: URL, line: Int, character: Int) async throws -> LSPSignatureHelp? {
+        let payload = try await sendRequestPayload(
+            method: "textDocument/signatureHelp",
+            params: [
+                "textDocument": ["uri": url.absoluteString],
+                "position": ["line": line, "character": character]
+            ],
+            timeoutSeconds: 3.0
+        )
+        return LSPPayloadParser.parseSignatureHelp(from: Self.extractResult(from: payload))
+    }
+
+    func workspaceSymbols(query: String) async throws -> [LSPWorkspaceSymbol] {
+        let payload = try await sendRequestPayload(
+            method: "workspace/symbol",
+            params: ["query": query],
+            timeoutSeconds: 4.0
+        )
+        return LSPPayloadParser.parseWorkspaceSymbols(from: Self.extractResult(from: payload))
     }
 
     func shutdownNow() {
