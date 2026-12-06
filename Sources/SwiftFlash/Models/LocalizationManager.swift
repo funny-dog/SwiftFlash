@@ -682,7 +682,9 @@ final class LocalizationManager: ObservableObject {
         "statusbar.largeFileMode.help": "File exceeds 5 MB: full regex highlighting, symbol scan, and LSP are paused for 120Hz scrolling",
         "symbols.workspaceTitle": "Go to Symbol in Workspace...",
         "symbols.workspacePlaceholder": "Search symbols across workspace...",
-        "symbols.workspaceEmpty": "No matching workspace symbols"
+        "symbols.workspaceEmpty": "No matching workspace symbols",
+        "settings.section.communityThemes": "Community Themes",
+        "settings.theme.uninstallPlugin": "Uninstall Theme Plugin"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -912,6 +914,8 @@ final class LocalizationManager: ObservableObject {
         "statusbar.largeFileMode.help": "文件超过 5 MB：已自动挂起全量高亮、符号扫描与 LSP，保持视口丝滑滚动与查找",
         "symbols.workspaceTitle": "转到工作区符号...",
         "symbols.workspacePlaceholder": "搜索整个工作区中的类型与函数...",
-        "symbols.workspaceEmpty": "未找到匹配的工作区符号"
+        "symbols.workspaceEmpty": "未找到匹配的工作区符号",
+        "settings.section.communityThemes": "社区主题插件",
+        "settings.theme.uninstallPlugin": "卸载主题插件"
     ]
 }

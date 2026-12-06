@@ -57,6 +57,74 @@ struct ThemePalette: Sendable, Equatable {
     var previewSwatches: [UInt32] {
         [backgroundHex, sidebarBackgroundHex, pillBackgroundHex, functionHex, keywordHex, stringHex]
     }
+}
+
+// MARK: - Community JSON Theme Plugin Schema (28 Color Slots)
+
+struct CustomThemeJSONSchema: Codable, Equatable, Sendable {
+    let name: String
+    let isDark: Bool
+    let colors: [String: String]
+
+    static func parseHexColor(_ raw: String?) -> UInt32? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        if s.hasPrefix("#") {
+            s.removeFirst()
+        } else if s.lowercased().hasPrefix("0x") {
+            s.removeFirst(2)
+        }
+        guard s.count == 6, let value = UInt32(s, radix: 16) else { return nil }
+        return value
+    }
+
+    func makePalette(baseID: ThemeID? = nil) -> ThemePalette {
+        let fallback = ThemePalette.palette(for: baseID ?? (isDark ? .zedOneDark : .zedOneLight))
+        func slot(_ key: String, fallbackVal: UInt32) -> UInt32 {
+            Self.parseHexColor(colors[key]) ?? fallbackVal
+        }
+        return ThemePalette(
+            id: fallback.id,
+            isDark: isDark,
+            backgroundHex: slot("background", fallbackVal: fallback.backgroundHex),
+            sidebarBackgroundHex: slot("sidebarBackground", fallbackVal: fallback.sidebarBackgroundHex),
+            tabBarBackgroundHex: slot("tabBarBackground", fallbackVal: fallback.tabBarBackgroundHex),
+            activeTabBackgroundHex: slot("activeTabBackground", fallbackVal: fallback.activeTabBackgroundHex),
+            statusBarBackgroundHex: slot("statusBarBackground", fallbackVal: fallback.statusBarBackgroundHex),
+            gutterBackgroundHex: slot("gutterBackground", fallbackVal: fallback.gutterBackgroundHex),
+            borderHex: slot("border", fallbackVal: fallback.borderHex),
+            activeLineBackgroundHex: slot("activeLineBackground", fallbackVal: fallback.activeLineBackgroundHex),
+            selectionBackgroundHex: slot("selectionBackground", fallbackVal: fallback.selectionBackgroundHex),
+            cursorHex: slot("cursor", fallbackVal: fallback.cursorHex),
+            primaryTextHex: slot("primaryText", fallbackVal: fallback.primaryTextHex),
+            secondaryTextHex: slot("secondaryText", fallbackVal: fallback.secondaryTextHex),
+            mutedTextHex: slot("mutedText", fallbackVal: fallback.mutedTextHex),
+            hoverBackgroundHex: slot("hoverBackground", fallbackVal: fallback.hoverBackgroundHex),
+            pillBackgroundHex: slot("pillBackground", fallbackVal: fallback.pillBackgroundHex),
+            pillTextHex: slot("pillText", fallbackVal: fallback.pillTextHex),
+            plainTextHex: slot("plainText", fallbackVal: fallback.plainTextHex),
+            gutterTextHex: slot("gutterText", fallbackVal: fallback.gutterTextHex),
+            gutterActiveTextHex: slot("gutterActiveText", fallbackVal: fallback.gutterActiveTextHex),
+            keywordHex: slot("keyword", fallbackVal: fallback.keywordHex),
+            typeNameHex: slot("typeName", fallbackVal: fallback.typeNameHex),
+            functionHex: slot("function", fallbackVal: fallback.functionHex),
+            stringHex: slot("string", fallbackVal: fallback.stringHex),
+            commentHex: slot("comment", fallbackVal: fallback.commentHex),
+            numberHex: slot("number", fallbackVal: fallback.numberHex),
+            attributeHex: slot("attribute", fallbackVal: fallback.attributeHex),
+            operatorHex: slot("operator", fallbackVal: fallback.operatorHex)
+        )
+    }
+}
+
+struct InstalledPluginTheme: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let palette: ThemePalette
+}
+
+extension ThemePalette {
 
     static func palette(for id: ThemeID) -> ThemePalette {
         switch id {
@@ -356,6 +424,7 @@ final class ThemeManager: ObservableObject {
 
     private enum Keys {
         static let themeID = "swiftflash.themeID"
+        static let activeThemePluginID = "swiftflash.activeThemePluginID"
         static let editorFontFamily = "swiftflash.editorFontFamily"
         static let editorFontSize = "swiftflash.editorFontSize"
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
@@ -379,9 +448,27 @@ final class ThemeManager: ObservableObject {
 
     @Published var currentThemeID: ThemeID {
         didSet {
-            resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: currentThemeID))
+            if activeThemePluginID == nil {
+                resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: currentThemeID))
+            }
             UserDefaults.standard.set(currentThemeID.rawValue, forKey: Keys.themeID)
         }
+    }
+
+    @Published var activeThemePluginID: String? {
+        didSet {
+            UserDefaults.standard.set(activeThemePluginID, forKey: Keys.activeThemePluginID)
+            refreshResolvedColors()
+        }
+    }
+
+    @Published private(set) var installedPluginThemes: [InstalledPluginTheme] = []
+
+    var activeThemeCacheKey: String {
+        if let pluginID = activeThemePluginID {
+            return "plugin:\(pluginID)"
+        }
+        return "builtin:\(currentThemeID.rawValue)"
     }
 
     @Published var editorFontFamily: String {
@@ -503,6 +590,7 @@ final class ThemeManager: ObservableObject {
             initialTheme = .zedOneDark
         }
         self.currentThemeID = initialTheme
+        self.activeThemePluginID = defaults.string(forKey: Keys.activeThemePluginID)
         self.resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: initialTheme))
 
         if let savedFamily = defaults.string(forKey: Keys.editorFontFamily),
@@ -529,6 +617,52 @@ final class ThemeManager: ObservableObject {
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
+        reloadInstalledThemePlugins()
+    }
+
+    func selectBuiltInTheme(_ id: ThemeID) {
+        activeThemePluginID = nil
+        currentThemeID = id
+        refreshResolvedColors()
+    }
+
+    func selectPluginTheme(pluginID: String) {
+        guard installedPluginThemes.contains(where: { $0.id == pluginID }) else { return }
+        activeThemePluginID = pluginID
+    }
+
+    func reloadInstalledThemePlugins() {
+        let plugins = PluginManager.shared.installedThemePlugins
+        var loaded: [InstalledPluginTheme] = []
+        let decoder = JSONDecoder()
+        for plugin in plugins {
+            guard let contribution = plugin.manifest.contributes?.theme,
+                  let themeURL = PluginStorage.validatedRelativeFile(contribution.themeFile, inside: plugin.installURL),
+                  let data = try? Data(contentsOf: themeURL),
+                  let schema = try? decoder.decode(CustomThemeJSONSchema.self, from: data) else {
+                continue
+            }
+            let display = contribution.displayName.isEmpty ? schema.name : contribution.displayName
+            loaded.append(InstalledPluginTheme(
+                id: plugin.id,
+                displayName: display,
+                palette: schema.makePalette()
+            ))
+        }
+        installedPluginThemes = loaded.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        if let activeID = activeThemePluginID, !installedPluginThemes.contains(where: { $0.id == activeID }) {
+            activeThemePluginID = nil
+        }
+        refreshResolvedColors()
+    }
+
+    private func refreshResolvedColors() {
+        if let pluginID = activeThemePluginID,
+           let match = installedPluginThemes.first(where: { $0.id == pluginID }) {
+            resolvedColors = ResolvedThemeColors(palette: match.palette)
+        } else {
+            resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: currentThemeID))
+        }
     }
 
     func increaseFontSize() {

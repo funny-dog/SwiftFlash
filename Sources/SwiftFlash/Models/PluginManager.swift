@@ -49,8 +49,15 @@ struct LocalizationContribution: Codable, Equatable, Sendable {
     let stringsFile: String
 }
 
+struct ThemeContribution: Codable, Equatable, Sendable {
+    let displayName: String
+    let themeFile: String
+    let isDark: Bool?
+}
+
 struct PluginContributions: Codable, Equatable, Sendable {
     let localization: LocalizationContribution?
+    let theme: ThemeContribution?
 }
 
 struct PluginManifest: Codable, Identifiable, Equatable, Sendable {
@@ -147,6 +154,14 @@ final class PluginManager: ObservableObject {
         remotePlugins.filter { $0.type == .language }
     }
 
+    var installedThemePlugins: [InstalledPlugin] {
+        installedPlugins.filter { $0.manifest.type == .theme }
+    }
+
+    var remoteThemePlugins: [RemotePluginEntry] {
+        remotePlugins.filter { $0.type == .theme }
+    }
+
     func installedPlugin(id: String) -> InstalledPlugin? {
         installedPlugins.first { $0.id == id }
     }
@@ -232,6 +247,9 @@ final class PluginManager: ObservableObject {
 
             if activateIfLanguage && manifest.type == .language {
                 LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
+            } else if manifest.type == .theme {
+                ThemeManager.shared.reloadInstalledThemePlugins()
+                ThemeManager.shared.selectPluginTheme(pluginID: manifest.id)
             }
             return true
         } catch let err as PluginError {
@@ -251,6 +269,7 @@ final class PluginManager: ObservableObject {
         if LocalizationManager.shared.selectedLanguagePluginID == id {
             LocalizationManager.shared.selectLanguagePlugin(id: LocalizationManager.builtInEnglishID)
         }
+        ThemeManager.shared.reloadInstalledThemePlugins()
     }
 
     // MARK: - Networking
@@ -349,6 +368,17 @@ final class PluginManager: ObservableObject {
             guard let stringsData = try? Data(contentsOf: stringsURL),
                   (try? JSONDecoder().decode([String: String].self, from: stringsData)) != nil else {
                 throw PluginError.invalidPluginPackage("Invalid \(loc.stringsFile)")
+            }
+        } else if manifest.type == .theme {
+            guard let theme = manifest.contributes?.theme else {
+                throw PluginError.invalidPluginPackage("Missing theme contribution")
+            }
+            guard let themeURL = PluginStorage.validatedRelativeFile(theme.themeFile, inside: pluginSourceDir) else {
+                throw PluginError.invalidPluginPackage("Invalid themeFile path: \(theme.themeFile)")
+            }
+            guard let themeData = try? Data(contentsOf: themeURL),
+                  (try? JSONDecoder().decode(CustomThemeJSONSchema.self, from: themeData)) != nil else {
+                throw PluginError.invalidPluginPackage("Invalid \(theme.themeFile)")
             }
         }
 

@@ -88,6 +88,45 @@ struct ThemeAndFontSettingsModalView: View {
                                 ForEach(ThemeID.allCases) { themeID in
                                     themeCard(for: themeID)
                                 }
+                                ForEach(themeManager.installedPluginThemes) { pluginTheme in
+                                    pluginThemeCard(for: pluginTheme)
+                                }
+                            }
+
+                            let uninstalledRemoteThemes = pluginManager.remoteThemePlugins.filter { remote in
+                                !themeManager.installedPluginThemes.contains(where: { $0.id == remote.id })
+                            }
+                            if !uninstalledRemoteThemes.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(L10n("settings.section.communityThemes"))
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                    ForEach(uninstalledRemoteThemes) { entry in
+                                        HStack(spacing: 8) {
+                                            Text(entry.name)
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                            Spacer()
+                                            let isInstalling = pluginManager.installingPluginIDs.contains(entry.id)
+                                            Button {
+                                                Task { _ = await pluginManager.installPlugin(entry) }
+                                            } label: {
+                                                Text(isInstalling ? L10n("settings.plugins.downloading") : L10n("settings.lsp.installButton"))
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isInstalling)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: ZedTheme.background)))
+                                    }
+                                }
+                                .padding(.top, 4)
                             }
                         }
 
@@ -630,9 +669,9 @@ struct ThemeAndFontSettingsModalView: View {
 
     private func themeCard(for id: ThemeID) -> some View {
         let palette = ThemePalette.palette(for: id)
-        let isSelected = themeManager.currentThemeID == id
+        let isSelected = themeManager.activeThemePluginID == nil && themeManager.currentThemeID == id
         return Button {
-            themeManager.currentThemeID = id
+            themeManager.selectBuiltInTheme(id)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -678,6 +717,68 @@ struct ThemeAndFontSettingsModalView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    private func pluginThemeCard(for theme: InstalledPluginTheme) -> some View {
+        let isSelected = themeManager.activeThemePluginID == theme.id
+        return HStack(spacing: 0) {
+            Button {
+                themeManager.selectPluginTheme(pluginID: theme.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(theme.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            .lineLimit(1)
+                        Spacer()
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(Color(nsColor: ZedTheme.function))
+                        }
+                        Button {
+                            pluginManager.uninstallPlugin(id: theme.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n("settings.theme.uninstallPlugin"))
+                    }
+
+                    HStack(spacing: 5) {
+                        ForEach(Array(theme.palette.previewSwatches.enumerated()), id: \.offset) { _, hex in
+                            Circle()
+                                .fill(Color(nsColor: NSColor(hex: hex)))
+                                .frame(width: 11, height: 11)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 0.6)
+                                )
+                        }
+                        Spacer()
+                        Text(theme.palette.isDark ? L10n("settings.theme.dark") : L10n("settings.theme.light"))
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                }
+                .padding(10)
+            }
+            .buttonStyle(.plain)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: isSelected ? ZedTheme.activeTabBackground : ZedTheme.background))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(
+                    Color(nsColor: isSelected ? ZedTheme.cursor : ZedTheme.border),
+                    lineWidth: isSelected ? 1.5 : 1
+                )
+        )
     }
 
     private func stepperControls(

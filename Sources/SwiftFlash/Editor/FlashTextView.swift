@@ -6,6 +6,7 @@ import AppKit
 @MainActor
 final class FlashTextView: TextView {
     var currentLanguage: CodeLanguage = .swift
+    var customLineCommentPrefix: String?
     var indentStyle: IndentStyle = .spaces(4)
 
     private let autoPairs: [Character: Character] = [
@@ -388,7 +389,7 @@ final class FlashTextView: TextView {
 
     func toggleComment() {
         guard isEditable else { return }
-        let prefix = currentLanguage.lineCommentPrefix ?? "//"
+        let prefix = customLineCommentPrefix ?? currentLanguage.lineCommentPrefix ?? "//"
         let isHTMLBlockComment = (currentLanguage == .html || prefix == "<!--")
         let blockSuffix = isHTMLBlockComment ? "-->" : nil
         let nsString = textStorage.string as NSString

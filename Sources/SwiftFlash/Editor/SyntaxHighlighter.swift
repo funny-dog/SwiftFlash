@@ -288,9 +288,10 @@ final class SyntaxHighlighter: @unchecked Sendable {
         baseOffset: Int,
         language: CodeLanguage,
         palette: ThemePalette = ThemePalette.palette(for: .zedOneDark),
-        initialState: LexicalBlockState = .normal
+        initialState: LexicalBlockState = .normal,
+        customLanguage: CustomLanguageConfig? = nil
     ) -> [HighlightToken] {
-        guard language != .plainText, !slice.isEmpty else { return [] }
+        guard (language != .plainText || customLanguage != nil), !slice.isEmpty else { return [] }
         let nsSlice = slice as NSString
         let fullRange = NSRange(location: 0, length: nsSlice.length)
 
@@ -338,13 +339,26 @@ final class SyntaxHighlighter: @unchecked Sendable {
 
         // 1. Lex strings and comments in a single left-to-right pass so comments inside strings
         //    (e.g. `"https://example.com"`, `"#ff0055"`) and quotes inside comments are never miscolored.
+        let effectiveLang: CodeLanguage
+        if language == .plainText, let custom = customLanguage {
+            let comment = custom.lineComment?.trimmingCharacters(in: .whitespaces) ?? "//"
+            effectiveLang = comment == "#" ? .python : .swift
+        } else {
+            effectiveLang = language
+        }
         let protectedSpans = scanStringsAndComments(
             nsSlice: nsSlice,
-            language: language,
+            language: effectiveLang,
             palette: palette,
-            initialState: initialState
+            initialState: initialState,
+            customLineComment: customLanguage?.lineComment
         )
-        let keywords = LanguageKeywords.keywordSet(for: language)
+        let keywords: Set<String>
+        if let customKW = customLanguage?.keywords, !customKW.isEmpty {
+            keywords = Set(customKW)
+        } else {
+            keywords = LanguageKeywords.keywordSet(for: language)
+        }
 
         // 2. Numbers (outside strings/comments)
         for m in numberRegex.matches(in: slice, range: fullRange) where !overlapsProtected(m.range, in: protectedSpans) {
@@ -537,14 +551,23 @@ final class SyntaxHighlighter: @unchecked Sendable {
         nsSlice: NSString,
         language: CodeLanguage,
         palette: ThemePalette,
-        initialState: LexicalBlockState = .normal
+        initialState: LexicalBlockState = .normal,
+        customLineComment: String? = nil
     ) -> [ProtectedSpan] {
         let length = nsSlice.length
         guard length > 0 else { return [] }
 
-        let usesHashComment = (language == .python || language == .shell || language == .yaml || language == .toml)
-        let usesSlashComment = (language == .swift || language == .rust || language == .typescript
-            || language == .javascript || language == .c || language == .css || language == .go)
+        let customCommentTrimmed = customLineComment?.trimmingCharacters(in: .whitespaces)
+        let customCommentUnits: [unichar]? = {
+            guard let c = customCommentTrimmed, !c.isEmpty, c != "//", c != "#" else { return nil }
+            let ns = c as NSString
+            return (0..<ns.length).map { ns.character(at: $0) }
+        }()
+        let usesHashComment = (customCommentTrimmed == "#")
+            || (customCommentTrimmed == nil && (language == .python || language == .shell || language == .yaml || language == .toml))
+        let usesSlashComment = (customCommentTrimmed == "//")
+            || (customCommentTrimmed == nil && (language == .swift || language == .rust || language == .typescript
+                || language == .javascript || language == .c || language == .css || language == .go))
         let usesSingleQuoteStrings = (language == .python || language == .javascript || language == .typescript || language == .shell || language == .yaml || language == .toml)
         let usesCharLiterals = (language == .c || language == .go)
         let usesBacktickStrings = (language == .javascript || language == .typescript || language == .go)
@@ -640,6 +663,22 @@ final class SyntaxHighlighter: @unchecked Sendable {
                 }
                 spans.append(ProtectedSpan(range: NSRange(location: start, length: i - start), colorHex: palette.commentHex))
                 continue
+            }
+            if let units = customCommentUnits, i + units.count <= length {
+                var matched = true
+                for k in 0..<units.count where nsSlice.character(at: i + k) != units[k] {
+                    matched = false
+                    break
+                }
+                if matched {
+                    let start = i
+                    i += units.count
+                    while i < length && nsSlice.character(at: i) != newline {
+                        i += 1
+                    }
+                    spans.append(ProtectedSpan(range: NSRange(location: start, length: i - start), colorHex: palette.commentHex))
+                    continue
+                }
             }
 
             // Block comment (`/* ... */`)

@@ -482,6 +482,119 @@ enum LSPServerCatalog {
     ]
 
     static func definition(forID id: String) -> LSPServerDefinition? {
-        all.first { $0.id == id }
+        all.first { $0.id == id } ?? CustomLanguageRegistry.shared.customLSPDefinition(forID: id)
+    }
+}
+
+// MARK: - User-Defined Languages & External Stdio LSP (~/.config/swiftflash/languages.json)
+
+struct CustomLanguageLSPConfig: Codable, Equatable, Sendable {
+    let id: String?
+    let displayName: String?
+    let command: String
+    let args: [String]?
+}
+
+struct CustomLanguageConfig: Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let extensions: [String]
+    let lineComment: String?
+    let keywords: [String]?
+    let lsp: CustomLanguageLSPConfig?
+
+    var normalizedExtensions: Set<String> {
+        Set(extensions.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased() }.filter { !$0.isEmpty })
+    }
+
+    var lspServerDefinition: LSPServerDefinition? {
+        guard let lsp, !lsp.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let serverID = (lsp.id?.isEmpty == false ? lsp.id! : "custom-\(id)")
+        let exeName = (lsp.command as NSString).lastPathComponent
+        return LSPServerDefinition(
+            id: serverID,
+            displayName: lsp.displayName ?? "\(name) LSP (\(exeName))",
+            languageSummary: name,
+            executableName: lsp.command,
+            arguments: lsp.args ?? [],
+            installStrategy: .systemToolchain(xcrunTool: exeName),
+            manualInstallHint: "Install \(lsp.command) and ensure it is on PATH"
+        )
+    }
+}
+
+struct CustomLanguagesFileSchema: Codable, Equatable, Sendable {
+    let languages: [CustomLanguageConfig]
+}
+
+final class CustomLanguageRegistry: @unchecked Sendable {
+    static let shared = CustomLanguageRegistry()
+
+    static var defaultConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("swiftflash", isDirectory: true)
+            .appendingPathComponent("languages.json")
+    }
+
+    private let lock = NSLock()
+    private var configsByExtension: [String: CustomLanguageConfig] = [:]
+    private var configsList: [CustomLanguageConfig] = []
+
+    private init() {
+        reload(from: Self.defaultConfigURL)
+    }
+
+    @discardableResult
+    func reload(from url: URL = defaultConfigURL) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let schema = try? JSONDecoder().decode(CustomLanguagesFileSchema.self, from: data) else {
+            lock.withLock {
+                configsList = []
+                configsByExtension = [:]
+            }
+            return false
+        }
+        var extMap: [String: CustomLanguageConfig] = [:]
+        for lang in schema.languages {
+            for ext in lang.normalizedExtensions {
+                extMap[ext] = lang
+            }
+        }
+        lock.withLock {
+            configsList = schema.languages
+            configsByExtension = extMap
+        }
+        return true
+    }
+
+    func resetToEmpty() {
+        lock.withLock {
+            configsList = []
+            configsByExtension = [:]
+        }
+    }
+
+    func config(forExtension ext: String) -> CustomLanguageConfig? {
+        let key = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        guard !key.isEmpty else { return nil }
+        return lock.withLock { configsByExtension[key] }
+    }
+
+    func config(forURL url: URL?) -> CustomLanguageConfig? {
+        guard let ext = url?.pathExtension, !ext.isEmpty else { return nil }
+        return config(forExtension: ext)
+    }
+
+    func allCustomLSPDefinitions() -> [LSPServerDefinition] {
+        lock.withLock {
+            configsList.compactMap(\.lspServerDefinition)
+        }
+    }
+
+    func customLSPDefinition(forID id: String) -> LSPServerDefinition? {
+        lock.withLock {
+            configsList.compactMap(\.lspServerDefinition).first { $0.id == id }
+        }
     }
 }

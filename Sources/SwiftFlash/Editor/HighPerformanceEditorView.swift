@@ -895,8 +895,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         resourceBag.setKeyMonitor(monitor)
 
         let tm = ThemeManager.shared
-        Publishers.Merge4(
+        Publishers.Merge5(
             tm.$currentThemeID.dropFirst().map { _ in () },
+            tm.$activeThemePluginID.dropFirst().map { _ in () },
             tm.$editorFontFamily.dropFirst().map { _ in () },
             tm.$editorFontSize.dropFirst().map { _ in () },
             tm.$lineHeightMultiplier.dropFirst().map { _ in () }
@@ -1053,6 +1054,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             semanticTokensTask?.cancel()
             isProgrammaticUpdate = true
             textView.currentLanguage = tab.language
+            textView.customLineCommentPrefix = CustomLanguageRegistry.shared.config(forURL: tab.url)?.lineComment
             textView.typingAttributes = [
                 .font: editorFont,
                 .foregroundColor: ZedTheme.plainText
@@ -1673,6 +1675,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             guard let snapshot, !Task.isCancelled else { return }
 
+            let customLang = await MainActor.run { [weak self] in
+                CustomLanguageRegistry.shared.config(forURL: self?.currentTabURL)
+            }
             let clockStart = DispatchTime.now().uptimeNanoseconds
             let tokens = await Task.detached(priority: .userInitiated) {
                 SyntaxHighlighter.shared.tokenize(
@@ -1680,7 +1685,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     baseOffset: snapshot.start,
                     language: snapshot.language,
                     palette: snapshot.palette,
-                    initialState: snapshot.initialState
+                    initialState: snapshot.initialState,
+                    customLanguage: customLang
                 )
             }.value
             let tokenizeMs = Double(DispatchTime.now().uptimeNanoseconds - clockStart) / 1_000_000.0

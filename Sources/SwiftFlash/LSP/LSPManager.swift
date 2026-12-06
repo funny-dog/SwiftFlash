@@ -90,7 +90,7 @@ final class LSPManager: ObservableObject {
             guard let self else { return }
             let previouslyReady = Set(self.statuses.filter { $0.value.isReady }.keys)
             var updated = self.statuses
-            for def in LSPServerCatalog.all {
+            for def in LSPServerCatalog.all + CustomLanguageRegistry.shared.allCustomLSPDefinitions() {
                 if case .installing = self.statuses[def.id] {
                     continue
                 }
@@ -157,6 +157,10 @@ final class LSPManager: ObservableObject {
     }
 
     func serverDefinition(for language: CodeLanguage, url: URL? = nil) -> LSPServerDefinition? {
+        if let custom = CustomLanguageRegistry.shared.config(forURL: url),
+           let customDef = custom.lspServerDefinition {
+            return customDef
+        }
         switch language {
         case .swift:
             return LSPServerCatalog.definition(forID: "sourcekit-lsp")
@@ -184,6 +188,9 @@ final class LSPManager: ObservableObject {
     }
 
     func lspLanguageID(for language: CodeLanguage, url: URL?) -> String? {
+        if let custom = CustomLanguageRegistry.shared.config(forURL: url), !custom.id.isEmpty {
+            return custom.id
+        }
         switch language {
         case .swift: return "swift"
         case .rust: return "rust"
@@ -985,7 +992,16 @@ final class LSPManager: ObservableObject {
         }
 
         await ensureStatusesScanned()
-        guard let executablePath = status(for: def.id).executablePath else {
+        let executablePath: String?
+        if let known = status(for: def.id).executablePath {
+            executablePath = known
+        } else if def.executableName.hasPrefix("/"),
+                  FileManager.default.isExecutableFile(atPath: def.executableName) {
+            executablePath = def.executableName
+        } else {
+            executablePath = Self.findExecutableInCommonPaths(def.executableName)
+        }
+        guard let executablePath else {
             return nil
         }
 
@@ -1078,8 +1094,10 @@ final class LSPManager: ObservableObject {
 
     private nonisolated static func probeAllStatuses() -> [String: LSPServerStatus] {
         var result: [String: LSPServerStatus] = [:]
-        for def in LSPServerCatalog.all {
-            if let installedPath = findManagedExecutable(for: def) {
+        for def in LSPServerCatalog.all + CustomLanguageRegistry.shared.allCustomLSPDefinitions() {
+            if def.executableName.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: def.executableName) {
+                result[def.id] = .detected(path: def.executableName)
+            } else if let installedPath = findManagedExecutable(for: def) {
                 result[def.id] = .installed(path: installedPath)
             } else if let detectedPath = findSystemExecutable(for: def) {
                 result[def.id] = .detected(path: detectedPath)

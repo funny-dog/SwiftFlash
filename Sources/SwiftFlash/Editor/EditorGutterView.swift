@@ -69,7 +69,7 @@ final class EditorGutterView: NSView {
     }
 
     private func cachedGlyph(forLineNumber lineNumber: Int, isCurrent: Bool) -> CachedLineNumberGlyph {
-        let themeKey = ThemeManager.shared.currentThemeID.rawValue
+        let themeKey = ThemeManager.shared.activeThemeCacheKey
         if themeKey != cachedThemeID {
             cachedThemeID = themeKey
             invalidateLineNumberCache()
