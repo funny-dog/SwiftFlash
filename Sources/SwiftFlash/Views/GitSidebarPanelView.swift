@@ -377,8 +377,52 @@ struct ZedGitPanelView: View {
 
     // MARK: Branch & Fetch Bar
 
+    private var branchSyncBadge: String? {
+        var parts: [String] = []
+        if workspace.gitAheadCount > 0 {
+            parts.append("↑\(workspace.gitAheadCount)")
+        }
+        if workspace.gitBehindCount > 0 {
+            parts.append("↓\(workspace.gitBehindCount)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    private var primaryRemoteAction: (action: String, title: String, icon: String, isEmphasized: Bool) {
+        if workspace.gitAheadCount > 0 {
+            return (
+                action: "push",
+                title: "\(L10n("git.remote.push")) (\(workspace.gitAheadCount))",
+                icon: "arrow.up",
+                isEmphasized: true
+            )
+        }
+        if workspace.gitBehindCount > 0 {
+            return (
+                action: "pull",
+                title: "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))",
+                icon: "arrow.down",
+                isEmphasized: true
+            )
+        }
+        return (
+            action: "fetch",
+            title: L10n("git.remote.fetch"),
+            icon: "arrow.clockwise",
+            isEmphasized: false
+        )
+    }
+
     private var branchAndFetchBar: some View {
-        HStack(spacing: 6) {
+        let remotePrimary = primaryRemoteAction
+        let pullMenuTitle = workspace.gitBehindCount > 0
+            ? "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))"
+            : L10n("git.remote.pull")
+        let pushMenuTitle = workspace.gitAheadCount > 0
+            ? "\(L10n("git.remote.push")) (\(workspace.gitAheadCount))"
+            : L10n("git.remote.push")
+
+        return HStack(spacing: 6) {
             Button {
                 workspace.toggleOverlay(.branchSwitcher)
             } label: {
@@ -391,10 +435,11 @@ struct ZedGitPanelView: View {
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
 
-                    if workspace.gitAheadCount > 0 || workspace.gitBehindCount > 0 {
-                        Text("↑\(workspace.gitAheadCount) ↓\(workspace.gitBehindCount)")
+                    if let branchSyncBadge {
+                        Text(branchSyncBadge)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .lineLimit(1)
                     }
                 }
                 .contentShape(Rectangle())
@@ -405,20 +450,21 @@ struct ZedGitPanelView: View {
             Spacer()
 
             splitPillButton(
-                title: L10n("git.remote.fetch"),
-                leadingIcon: workspace.isGitOperationInProgress ? nil : "arrow.clockwise",
+                title: remotePrimary.title,
+                leadingIcon: workspace.isGitOperationInProgress ? nil : remotePrimary.icon,
                 isLoading: workspace.isGitOperationInProgress,
+                isEmphasized: remotePrimary.isEmphasized,
                 primaryAction: {
-                    workspace.performGitRemoteAction("fetch")
+                    workspace.performGitRemoteAction(remotePrimary.action)
                 },
                 menuContent: {
                     Button(L10n("git.remote.fetchPrune")) {
                         workspace.performGitRemoteAction("fetch")
                     }
-                    Button(L10n("git.remote.pull")) {
+                    Button(pullMenuTitle) {
                         workspace.performGitRemoteAction("pull")
                     }
-                    Button(L10n("git.remote.push")) {
+                    Button(pushMenuTitle) {
                         workspace.performGitRemoteAction("push")
                     }
                 }
