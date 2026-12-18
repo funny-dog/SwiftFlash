@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Security
 
 // MARK: - AI Commit Message Configuration & Generator
 
@@ -9,6 +10,145 @@ struct CommitMessageAIConfig: Equatable, Sendable {
     let apiURL: String
     let model: String
     let apiKeyEnvVar: String
+}
+
+enum CommitMessageProviderPreset: String, CaseIterable, Identifiable, Sendable {
+    case openAI
+    case deepSeek
+    case openRouter
+    case ollama
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .openAI: return "OpenAI"
+        case .deepSeek: return "DeepSeek"
+        case .openRouter: return "OpenRouter"
+        case .ollama: return "Ollama"
+        }
+    }
+
+    var apiURL: String {
+        switch self {
+        case .openAI: return "https://api.openai.com/v1"
+        case .deepSeek: return "https://api.deepseek.com/v1"
+        case .openRouter: return "https://openrouter.ai/api/v1"
+        case .ollama: return "http://127.0.0.1:11434/v1"
+        }
+    }
+
+    var defaultModel: String {
+        switch self {
+        case .openAI: return "gpt-4o-mini"
+        case .deepSeek: return "deepseek-chat"
+        case .openRouter: return "openai/gpt-4o-mini"
+        case .ollama: return "qwen2.5-coder:7b"
+        }
+    }
+
+    var defaultEnvVar: String {
+        switch self {
+        case .openAI: return "OPENAI_API_KEY"
+        case .deepSeek: return "DEEPSEEK_API_KEY"
+        case .openRouter: return "OPENROUTER_API_KEY"
+        case .ollama: return ""
+        }
+    }
+}
+
+enum CommitMessageSourceMode: String, CaseIterable, Identifiable, Sendable {
+    case openAI
+    case deepSeek
+    case openRouter
+    case ollama
+    case custom
+
+    var id: String { rawValue }
+
+    var preset: CommitMessageProviderPreset? {
+        switch self {
+        case .openAI: return .openAI
+        case .deepSeek: return .deepSeek
+        case .openRouter: return .openRouter
+        case .ollama: return .ollama
+        case .custom: return nil
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .openAI: return "OpenAI"
+        case .deepSeek: return "DeepSeek"
+        case .openRouter: return "OpenRouter"
+        case .ollama: return "Ollama"
+        case .custom: return "Custom"
+        }
+    }
+
+    var keychainAccount: String {
+        "api-key.\(rawValue)"
+    }
+}
+
+struct CommitMessageProfile: Codable, Equatable, Sendable {
+    var apiURL: String
+    var model: String
+    var apiKeyEnvVar: String
+
+    static let empty = CommitMessageProfile(apiURL: "", model: "", apiKeyEnvVar: "")
+}
+
+enum CommitMessageKeychain {
+    static let service = "dev.swiftflash.ide.commitAI"
+    static let legacyAccount = "custom-api-key"
+
+    @discardableResult
+    static func saveAPIKey(_ key: String, account: String) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+            return deleteAPIKey(account: account)
+        }
+        deleteAPIKey(account: account)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: data
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func loadAPIKey(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    @discardableResult
+    static func deleteAPIKey(account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 enum CommitMessageGeneratorError: LocalizedError, Sendable {
@@ -40,57 +180,210 @@ final class CommitMessageSettingsStore: ObservableObject {
     static let shared = CommitMessageSettingsStore()
 
     private enum Keys {
-        static let customAPIURL = "swiftflash.commitAI.customAPIURL"
-        static let customModel = "swiftflash.commitAI.customModel"
-        static let customAPIKeyEnvVar = "swiftflash.commitAI.customAPIKeyEnvVar"
+        static let activeSource = "swiftflash.commitAI.activeSource"
+        static let profiles = "swiftflash.commitAI.profiles"
+        // Legacy flat keys migrated once into `profiles`.
+        static let legacyCustomAPIURL = "swiftflash.commitAI.customAPIURL"
+        static let legacyCustomModel = "swiftflash.commitAI.customModel"
+        static let legacyCustomAPIKeyEnvVar = "swiftflash.commitAI.customAPIKeyEnvVar"
     }
 
-    @Published var customAPIURL: String {
+    private let userDefaults: UserDefaults
+    private let usesSystemKeychain: Bool
+
+    @Published private(set) var activeSource: CommitMessageSourceMode {
         didSet {
-            UserDefaults.standard.set(customAPIURL, forKey: Keys.customAPIURL)
+            userDefaults.set(activeSource.rawValue, forKey: Keys.activeSource)
         }
     }
 
-    @Published var customModel: String {
+    @Published private var profiles: [String: CommitMessageProfile] {
         didSet {
-            UserDefaults.standard.set(customModel, forKey: Keys.customModel)
-        }
-    }
-
-    @Published var customAPIKeyEnvVar: String {
-        didSet {
-            UserDefaults.standard.set(customAPIKeyEnvVar, forKey: Keys.customAPIKeyEnvVar)
+            if let data = try? JSONEncoder().encode(profiles) {
+                userDefaults.set(data, forKey: Keys.profiles)
+            }
         }
     }
 
     @Published private(set) var detectedZedConfig: CommitMessageAIConfig?
+    @Published private(set) var hasStoredAPIKey: Bool
 
-    private init() {
-        self.customAPIURL = UserDefaults.standard.string(forKey: Keys.customAPIURL) ?? ""
-        self.customModel = UserDefaults.standard.string(forKey: Keys.customModel) ?? ""
-        self.customAPIKeyEnvVar = UserDefaults.standard.string(forKey: Keys.customAPIKeyEnvVar) ?? ""
-        self.detectedZedConfig = CommitMessageGenerator.loadZedConfig()
+    init(
+        userDefaults: UserDefaults = .standard,
+        usesSystemKeychain: Bool = true,
+        detectedZedConfig: CommitMessageAIConfig? = nil
+    ) {
+        self.userDefaults = userDefaults
+        self.usesSystemKeychain = usesSystemKeychain
+        let loadedZed = detectedZedConfig ?? (usesSystemKeychain ? CommitMessageGenerator.loadZedConfig() : nil)
+        self.detectedZedConfig = loadedZed
+
+        var loadedProfiles: [String: CommitMessageProfile] = [:]
+        if let data = userDefaults.data(forKey: Keys.profiles),
+           let decoded = try? JSONDecoder().decode([String: CommitMessageProfile].self, from: data) {
+            loadedProfiles = decoded
+        }
+
+        var initialSource: CommitMessageSourceMode
+        if let rawSource = userDefaults.string(forKey: Keys.activeSource) {
+            if rawSource == "zed" {
+                initialSource = .custom
+            } else if let parsed = CommitMessageSourceMode(rawValue: rawSource) {
+                initialSource = parsed
+            } else {
+                initialSource = .custom
+            }
+        } else {
+            // Migrate legacy flat custom settings once without losing user data.
+            let legacyURL = userDefaults.string(forKey: Keys.legacyCustomAPIURL)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let legacyModel = userDefaults.string(forKey: Keys.legacyCustomModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let legacyEnv = userDefaults.string(forKey: Keys.legacyCustomAPIKeyEnvVar)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !legacyURL.isEmpty || !legacyModel.isEmpty || !legacyEnv.isEmpty {
+                let matchedPreset = CommitMessageProviderPreset.allCases.first { $0.apiURL == legacyURL }
+                let target: CommitMessageSourceMode
+                switch matchedPreset {
+                case .openAI: target = .openAI
+                case .deepSeek: target = .deepSeek
+                case .openRouter: target = .openRouter
+                case .ollama: target = .ollama
+                case nil: target = .custom
+                }
+                if loadedProfiles[target.rawValue] == nil {
+                    loadedProfiles[target.rawValue] = CommitMessageProfile(
+                        apiURL: legacyURL,
+                        model: legacyModel,
+                        apiKeyEnvVar: legacyEnv
+                    )
+                }
+                initialSource = target
+                if usesSystemKeychain,
+                   let legacyKey = CommitMessageKeychain.loadAPIKey(account: CommitMessageKeychain.legacyAccount),
+                   CommitMessageKeychain.loadAPIKey(account: target.keychainAccount) == nil {
+                    if CommitMessageKeychain.saveAPIKey(legacyKey, account: target.keychainAccount) {
+                        CommitMessageKeychain.deleteAPIKey(account: CommitMessageKeychain.legacyAccount)
+                    }
+                }
+            } else {
+                initialSource = .custom
+            }
+        }
+
+        self.profiles = loadedProfiles
+        self.activeSource = initialSource
+        self.hasStoredAPIKey = usesSystemKeychain
+            ? CommitMessageKeychain.loadAPIKey(account: initialSource.keychainAccount) != nil
+            : false
+    }
+
+    var activeProfile: CommitMessageProfile {
+        if let saved = profiles[activeSource.rawValue] {
+            return saved
+        }
+        if let preset = activeSource.preset {
+            return CommitMessageProfile(
+                apiURL: preset.apiURL,
+                model: preset.defaultModel,
+                apiKeyEnvVar: preset.defaultEnvVar
+            )
+        }
+        return .empty
+    }
+
+    var activeAPIURL: String {
+        get { activeProfile.apiURL }
+        set { updateActiveProfile { $0.apiURL = newValue } }
+    }
+
+    var activeModel: String {
+        get { activeProfile.model }
+        set { updateActiveProfile { $0.model = newValue } }
+    }
+
+    var activeAPIKeyEnvVar: String {
+        get { activeProfile.apiKeyEnvVar }
+        set { updateActiveProfile { $0.apiKeyEnvVar = newValue } }
+    }
+
+    private func updateActiveProfile(_ mutate: (inout CommitMessageProfile) -> Void) {
+        var profile = activeProfile
+        mutate(&profile)
+        profiles[activeSource.rawValue] = profile
+    }
+
+    /// Switches active source without overwriting any previously saved profile or Keychain key.
+    func selectSource(_ mode: CommitMessageSourceMode) {
+        if profiles[mode.rawValue] == nil, let preset = mode.preset {
+            profiles[mode.rawValue] = CommitMessageProfile(
+                apiURL: preset.apiURL,
+                model: preset.defaultModel,
+                apiKeyEnvVar: preset.defaultEnvVar
+            )
+        }
+        activeSource = mode
+        refreshStoredAPIKeyStatus()
+    }
+
+    func resetActivePresetToDefault() {
+        guard let preset = activeSource.preset else { return }
+        profiles[activeSource.rawValue] = CommitMessageProfile(
+            apiURL: preset.apiURL,
+            model: preset.defaultModel,
+            apiKeyEnvVar: preset.defaultEnvVar
+        )
+    }
+
+    func clearActiveSource() {
+        profiles.removeValue(forKey: activeSource.rawValue)
+        if usesSystemKeychain {
+            CommitMessageKeychain.deleteAPIKey(account: activeSource.keychainAccount)
+        }
+        hasStoredAPIKey = false
+    }
+
+    @discardableResult
+    func saveActiveAPIKey(_ key: String) -> Bool {
+        guard usesSystemKeychain else { return false }
+        let ok = CommitMessageKeychain.saveAPIKey(key, account: activeSource.keychainAccount)
+        refreshStoredAPIKeyStatus()
+        return ok
+    }
+
+    func deleteActiveAPIKey() {
+        guard usesSystemKeychain else { return }
+        CommitMessageKeychain.deleteAPIKey(account: activeSource.keychainAccount)
+        hasStoredAPIKey = false
     }
 
     func reloadZedConfig() {
         CommitMessageGenerator.clearAPIKeyCache()
         detectedZedConfig = CommitMessageGenerator.loadZedConfig()
+        refreshStoredAPIKeyStatus()
+    }
+
+    private func refreshStoredAPIKeyStatus() {
+        hasStoredAPIKey = usesSystemKeychain
+            ? CommitMessageKeychain.loadAPIKey(account: activeSource.keychainAccount) != nil
+            : false
     }
 
     func resolvedConfig() -> CommitMessageAIConfig? {
-        let trimmedURL = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = customModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = activeProfile
+        let trimmedURL = profile.apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedURL.isEmpty && !trimmedModel.isEmpty {
-            let trimmedEnv = customAPIKeyEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedEnv = profile.apiKeyEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
             return CommitMessageAIConfig(
-                sourceLabel: "Custom",
-                providerName: "custom",
+                sourceLabel: activeSource.displayName,
+                providerName: "custom:\(activeSource.rawValue)",
                 apiURL: trimmedURL,
                 model: trimmedModel,
-                apiKeyEnvVar: trimmedEnv.isEmpty ? "DEEPSEEK_API_KEY" : trimmedEnv
+                apiKeyEnvVar: trimmedEnv
             )
         }
-        return detectedZedConfig
+        if activeSource == .custom {
+            return detectedZedConfig
+        }
+        return nil
     }
 }
 
@@ -175,7 +468,7 @@ enum CommitMessageGenerator {
         }
 
         return CommitMessageAIConfig(
-            sourceLabel: "Zed (\(matchedProviderKey))",
+            sourceLabel: "Custom (\(matchedProviderKey))",
             providerName: matchedProviderKey,
             apiURL: apiURL,
             model: model,
@@ -183,8 +476,8 @@ enum CommitMessageGenerator {
         )
     }
 
-    /// Derives the Zed-compatible environment variable name for a provider,
-    /// e.g. `"workbuddy"` -> `"WORKBUDDY_API_KEY"`, `"deepseek"` -> `"DEEPSEEK_API_KEY"`.
+    /// Derives a standard environment variable name for a provider,
+    /// e.g. `"local-proxy"` -> `"LOCAL_PROXY_API_KEY"`, `"openai"` -> `"OPENAI_API_KEY"`.
     static func defaultAPIKeyEnvVar(for provider: String) -> String {
         var result = ""
         var lastWasUnderscore = false
@@ -204,7 +497,7 @@ enum CommitMessageGenerator {
             result.removeLast()
         }
         if result.isEmpty {
-            return "DEEPSEEK_API_KEY"
+            return "OPENAI_API_KEY"
         }
         return "\(result)_API_KEY"
     }
@@ -319,6 +612,15 @@ enum CommitMessageGenerator {
     }
 
     static func resolveAPIKey(config: CommitMessageAIConfig) -> String? {
+        if config.providerName.hasPrefix("custom:") {
+            let rawSource = String(config.providerName.dropFirst("custom:".count))
+            if let source = CommitMessageSourceMode(rawValue: rawSource),
+               let stored = CommitMessageKeychain.loadAPIKey(account: source.keychainAccount),
+               !stored.isEmpty {
+                return stored
+            }
+        }
+
         let envVar = config.apiKeyEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isSafeEnvVarName(envVar) else { return nil }
 

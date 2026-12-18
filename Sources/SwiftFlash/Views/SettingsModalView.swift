@@ -13,6 +13,8 @@ struct ThemeAndFontSettingsModalView: View {
     @State private var pendingInstallEntry: RemotePluginEntry?
     @State private var isCloseHovered = false
     @State private var isCommitAICustomExpanded = false
+    @State private var apiKeyDraft = ""
+    @State private var apiKeySaveFeedback: String? = nil
 
     private let lineHeights: [CGFloat] = [1.2, 1.38, 1.5, 1.65]
 
@@ -242,6 +244,19 @@ struct ThemeAndFontSettingsModalView: View {
                             }
 
                             HStack {
+                                Text(L10n("settings.terminalFontSize"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                Spacer()
+                                stepperControls(
+                                    valueText: "\(Int(themeManager.terminalFontSize)) pt",
+                                    onMinus: { themeManager.decreaseTerminalFontSize() },
+                                    onPlus: { themeManager.increaseTerminalFontSize() },
+                                    onReset: { themeManager.resetTerminalFontSize() }
+                                )
+                            }
+
+                            HStack {
                                 Text(L10n("settings.lineHeight"))
                                     .font(.system(size: 12.5))
                                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
@@ -354,11 +369,7 @@ struct ThemeAndFontSettingsModalView: View {
         .shadow(color: .black.opacity(ZedTheme.isDark ? 0.55 : 0.22), radius: 26, y: 12)
         .onAppear {
             commitSettings.reloadZedConfig()
-            let hasCustom = !commitSettings.customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !commitSettings.customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasCustom {
-                isCommitAICustomExpanded = true
-            }
+            isCommitAICustomExpanded = true
             if pluginManager.remotePlugins.isEmpty && !pluginManager.isFetchingRegistry {
                 Task {
                     await pluginManager.fetchRemoteRegistry()
@@ -390,35 +401,92 @@ struct ThemeAndFontSettingsModalView: View {
 
     private var commitAISection: some View {
         let resolved = commitSettings.resolvedConfig()
+        let activeSource = commitSettings.activeSource
+        let isLocalEndpoint = resolved.map {
+            CommitMessageGenerator.isLoopbackHost(CommitMessageGenerator.completionsEndpointURL(from: $0.apiURL)?.host)
+        } ?? false
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(L10n("settings.section.commitAI"))
                     .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                 Spacer()
-                Button {
-                    commitSettings.reloadZedConfig()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(L10n("settings.commitAI.reloadZed"))
+                if activeSource.preset != nil {
+                    Button {
+                        commitSettings.resetActivePresetToDefault()
+                    } label: {
+                        Text(L10n("common.reset"))
                             .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
                     }
-                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color(nsColor: ZedTheme.background))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-                    )
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        commitSettings.reloadZedConfig()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(L10n("settings.commitAI.reloadZed"))
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        commitSettings.clearActiveSource()
+                        apiKeyDraft = ""
+                        apiKeySaveFeedback = nil
+                    } label: {
+                        Text(L10n("settings.commitAI.clearOverride"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(CommitMessageSourceMode.allCases) { mode in
+                        let isSelected = activeSource == mode
+                        let label = mode == .custom ? L10n("settings.commitAI.sourceCustom") : mode.displayName
+                        Button {
+                            commitSettings.selectSource(mode)
+                            apiKeyDraft = ""
+                            apiKeySaveFeedback = nil
+                        } label: {
+                            Text(label)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                .foregroundColor(Color(nsColor: isSelected ? ZedTheme.pillText : ZedTheme.secondaryText))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(Color(nsColor: isSelected ? ZedTheme.pillBackground : ZedTheme.background))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             HStack(spacing: 8) {
@@ -436,36 +504,114 @@ struct ThemeAndFontSettingsModalView: View {
                         .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                 }
                 Spacer()
+                if let resolved {
+                    let keyBadge: String = {
+                        if commitSettings.hasStoredAPIKey {
+                            return L10n("settings.commitAI.keyBadgeKeychain")
+                        }
+                        if isLocalEndpoint && resolved.apiKeyEnvVar.isEmpty {
+                            return L10n("settings.commitAI.keyBadgeLocal")
+                        }
+                        return resolved.apiKeyEnvVar.isEmpty
+                            ? L10n("settings.commitAI.keyBadgeNone")
+                            : L10n("settings.commitAI.keyBadgeEnv")
+                    }()
+                    Text(keyBadge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.hoverBackground)))
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: ZedTheme.background)))
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
 
-            DisclosureGroup(isExpanded: $isCommitAICustomExpanded) {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                     commitAIFieldRow(
                         label: L10n("settings.commitAI.apiURL"),
-                        placeholder: "https://api.deepseek.com/v1",
-                        text: $commitSettings.customAPIURL
+                        placeholder: activeSource.preset?.apiURL ?? "https://api.openai.com/v1",
+                        text: $commitSettings.activeAPIURL
                     )
                     commitAIFieldRow(
                         label: L10n("settings.commitAI.model"),
-                        placeholder: "deepseek-chat",
-                        text: $commitSettings.customModel
+                        placeholder: activeSource.preset?.defaultModel ?? "gpt-4o-mini",
+                        text: $commitSettings.activeModel
                     )
+                    HStack(spacing: 10) {
+                        Text(L10n("settings.commitAI.apiKey"))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .frame(width: 150, alignment: .leading)
+                        SecureField(
+                            commitSettings.hasStoredAPIKey
+                                ? L10n("settings.commitAI.apiKeySavedPlaceholder")
+                                : L10n("settings.commitAI.apiKeyPlaceholder"),
+                            text: $apiKeyDraft
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                        .onSubmit {
+                            saveAPIKeyDraft()
+                        }
+
+                        Button {
+                            saveAPIKeyDraft()
+                        } label: {
+                            Text(L10n("common.save"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if commitSettings.hasStoredAPIKey {
+                            Button {
+                                commitSettings.deleteActiveAPIKey()
+                                apiKeySaveFeedback = nil
+                            } label: {
+                                Text(L10n("settings.commitAI.clearKey"))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4.5)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     commitAIFieldRow(
                         label: L10n("settings.commitAI.envVar"),
-                        placeholder: "DEEPSEEK_API_KEY",
-                        text: $commitSettings.customAPIKeyEnvVar
+                        placeholder: activeSource.preset?.defaultEnvVar ?? "OPENAI_API_KEY",
+                        text: $commitSettings.activeAPIKeyEnvVar
                     )
+                    Text(apiKeySaveFeedback ?? L10n("settings.commitAI.privacyNote"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                 }
-                .padding(.top, 8)
-            } label: {
-                Text(L10n("settings.commitAI.customize"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-            }
+                .padding(.top, 2)
+        }
+    }
+
+    private func saveAPIKeyDraft() {
+        let trimmed = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if commitSettings.saveActiveAPIKey(trimmed) {
+            apiKeyDraft = ""
+            apiKeySaveFeedback = L10n("settings.commitAI.apiKeySaved")
+        } else {
+            apiKeySaveFeedback = L10n("settings.commitAI.apiKeySaveFailed")
         }
     }
 

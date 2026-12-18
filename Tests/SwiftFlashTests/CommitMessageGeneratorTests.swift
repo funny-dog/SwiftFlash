@@ -10,12 +10,12 @@ final class CommitMessageGeneratorTests: XCTestCase {
           // line comment before language_models
           "language_models": {
             "openai_compatible": {
-              "workbuddy": {
-                "api_url": "http://127.0.0.1:47615/workbuddy/v1", // inline comment
+              "local-proxy": {
+                "api_url": "http://127.0.0.1:11434/v1", // inline comment
                 "available_models": [
                   {
-                    "name": "deepseek-v4.1-flash",
-                    "display_name": "DeepSeek V4.1 Flash",
+                    "name": "example-model",
+                    "display_name": "Example Model",
                   },
                 ],
               },
@@ -25,8 +25,8 @@ final class CommitMessageGeneratorTests: XCTestCase {
              spanning multiple lines */
           "agent": {
             "commit_message_model": {
-              "provider": "workbuddy",
-              "model": "deepseek-v4.1-flash",
+              "provider": "local-proxy",
+              "model": "example-model",
             },
           },
         }
@@ -36,11 +36,11 @@ final class CommitMessageGeneratorTests: XCTestCase {
         XCTAssertEqual(
             config,
             CommitMessageAIConfig(
-                sourceLabel: "Zed (workbuddy)",
-                providerName: "workbuddy",
-                apiURL: "http://127.0.0.1:47615/workbuddy/v1",
-                model: "deepseek-v4.1-flash",
-                apiKeyEnvVar: "WORKBUDDY_API_KEY"
+                sourceLabel: "Custom (local-proxy)",
+                providerName: "local-proxy",
+                apiURL: "http://127.0.0.1:11434/v1",
+                model: "example-model",
+                apiKeyEnvVar: "LOCAL_PROXY_API_KEY"
             )
         )
     }
@@ -52,7 +52,7 @@ final class CommitMessageGeneratorTests: XCTestCase {
             "openai_compatible": {
               "my-provider": {
                 "api_url": "https://example.com/v1",
-                "available_models": [{ "name": "deepseek-chat" }]
+                "available_models": [{ "name": "example-chat" }]
               }
             }
           },
@@ -64,7 +64,7 @@ final class CommitMessageGeneratorTests: XCTestCase {
         }
         """
         let parsed = CommitMessageGenerator.parseZedConfig(from: jsonWithFirstModel)
-        XCTAssertEqual(parsed?.model, "deepseek-chat")
+        XCTAssertEqual(parsed?.model, "example-chat")
         XCTAssertEqual(parsed?.apiKeyEnvVar, "MY_PROVIDER_API_KEY")
 
         let deepseekOnly = """
@@ -83,34 +83,46 @@ final class CommitMessageGeneratorTests: XCTestCase {
     }
 
     func testDefaultAPIKeyEnvVarAndSafeNameValidation() {
-        XCTAssertEqual(CommitMessageGenerator.defaultAPIKeyEnvVar(for: "workbuddy"), "WORKBUDDY_API_KEY")
+        XCTAssertEqual(CommitMessageGenerator.defaultAPIKeyEnvVar(for: "local-proxy"), "LOCAL_PROXY_API_KEY")
         XCTAssertEqual(CommitMessageGenerator.defaultAPIKeyEnvVar(for: "deepseek"), "DEEPSEEK_API_KEY")
         XCTAssertEqual(CommitMessageGenerator.defaultAPIKeyEnvVar(for: "my--openai.compat "), "MY_OPENAI_COMPAT_API_KEY")
-        XCTAssertTrue(CommitMessageGenerator.isSafeEnvVarName("WORKBUDDY_API_KEY"))
+        XCTAssertEqual(CommitMessageGenerator.defaultAPIKeyEnvVar(for: "---"), "OPENAI_API_KEY")
+        XCTAssertTrue(CommitMessageGenerator.isSafeEnvVarName("LOCAL_PROXY_API_KEY"))
         XCTAssertFalse(CommitMessageGenerator.isSafeEnvVarName("FOO;rm -rf /"))
         XCTAssertFalse(CommitMessageGenerator.isSafeEnvVarName(""))
     }
 
+    func testProviderPresetsHaveValidEndpointsAndNoEmbeddedSecrets() {
+        for preset in CommitMessageProviderPreset.allCases {
+            XCTAssertNotNil(CommitMessageGenerator.completionsEndpointURL(from: preset.apiURL))
+            XCTAssertFalse(preset.defaultModel.isEmpty)
+        }
+        XCTAssertTrue(CommitMessageProviderPreset.ollama.defaultEnvVar.isEmpty)
+        XCTAssertTrue(CommitMessageGenerator.isLoopbackHost(
+            CommitMessageGenerator.completionsEndpointURL(from: CommitMessageProviderPreset.ollama.apiURL)?.host
+        ))
+    }
+
     func testEndpointURLAndLoopbackDetection() {
         XCTAssertEqual(
-            CommitMessageGenerator.completionsEndpointURL(from: "http://127.0.0.1:47615/workbuddy/v1/")?.absoluteString,
-            "http://127.0.0.1:47615/workbuddy/v1/chat/completions"
+            CommitMessageGenerator.completionsEndpointURL(from: "http://127.0.0.1:11434/v1/")?.absoluteString,
+            "http://127.0.0.1:11434/v1/chat/completions"
         )
         XCTAssertEqual(
-            CommitMessageGenerator.completionsEndpointURL(from: "https://api.deepseek.com/v1/chat/completions")?.absoluteString,
-            "https://api.deepseek.com/v1/chat/completions"
+            CommitMessageGenerator.completionsEndpointURL(from: "https://api.openai.com/v1/chat/completions")?.absoluteString,
+            "https://api.openai.com/v1/chat/completions"
         )
         XCTAssertNil(CommitMessageGenerator.completionsEndpointURL(from: "ftp://example.com/v1"))
         XCTAssertTrue(CommitMessageGenerator.isLoopbackHost("127.0.0.1"))
         XCTAssertTrue(CommitMessageGenerator.isLoopbackHost("localhost"))
-        XCTAssertFalse(CommitMessageGenerator.isLoopbackHost("api.deepseek.com"))
+        XCTAssertFalse(CommitMessageGenerator.isLoopbackHost("api.openai.com"))
     }
 
     func testSanitizeGeneratedMessageStripsThinkAndCodeFences() {
-        let rawWithThink = "<think>analyze diff carefully\nline 2</think>\n```text\nfeat: integrate DeepSeek commit message generator\n\n- Parse Zed settings.json\n```"
+        let rawWithThink = "<think>analyze diff carefully\nline 2</think>\n```text\nfeat: add commit message generator\n\n- Parse local settings.json\n```"
         XCTAssertEqual(
             CommitMessageGenerator.sanitizeGeneratedMessage(rawWithThink),
-            "feat: integrate DeepSeek commit message generator\n\n- Parse Zed settings.json"
+            "feat: add commit message generator\n\n- Parse local settings.json"
         )
 
         let rawQuoted = "\"fix: preserve URL slashes in JSONC parser\""
@@ -125,5 +137,74 @@ final class CommitMessageGeneratorTests: XCTestCase {
         let truncated = CommitMessageGenerator.truncateByLines(longText, maxChars: 200)
         XCTAssertTrue(truncated.count <= 200)
         XCTAssertTrue(truncated.hasSuffix("... (diff truncated)"))
+    }
+
+    @MainActor
+    func testSwitchingSourcesPreservesEachProfileAndMigratesLegacyKeys() {
+        let suite = "dev.swiftflash.tests.commitai.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        // Seed legacy flat custom settings.
+        defaults.set("https://example.com/v1", forKey: "swiftflash.commitAI.customAPIURL")
+        defaults.set("legacy-model", forKey: "swiftflash.commitAI.customModel")
+        defaults.set("LEGACY_API_KEY", forKey: "swiftflash.commitAI.customAPIKeyEnvVar")
+
+        let localDetected = CommitMessageAIConfig(
+            sourceLabel: "Custom (example)",
+            providerName: "example",
+            apiURL: "http://127.0.0.1:11434/v1",
+            model: "local-model",
+            apiKeyEnvVar: "EXAMPLE_API_KEY"
+        )
+        let store = CommitMessageSettingsStore(
+            userDefaults: defaults,
+            usesSystemKeychain: false,
+            detectedZedConfig: localDetected
+        )
+
+        // Legacy values migrated cleanly into `.custom`.
+        XCTAssertEqual(store.activeSource, .custom)
+        XCTAssertEqual(store.activeAPIURL, "https://example.com/v1")
+        XCTAssertEqual(store.activeModel, "legacy-model")
+
+        // Customize DeepSeek & OpenAI, clear custom to verify fallback to auto-detected config.
+        store.selectSource(.deepSeek)
+        store.activeModel = "deepseek-reasoner"
+
+        store.selectSource(.openAI)
+        store.activeModel = "gpt-4.1-mini"
+
+        store.selectSource(.custom)
+        XCTAssertEqual(store.activeAPIURL, "https://example.com/v1")
+        XCTAssertEqual(store.activeModel, "legacy-model")
+        XCTAssertEqual(store.activeAPIKeyEnvVar, "LEGACY_API_KEY")
+
+        store.clearActiveSource()
+        XCTAssertEqual(store.resolvedConfig(), localDetected)
+
+        store.selectSource(.deepSeek)
+        XCTAssertEqual(store.activeModel, "deepseek-reasoner")
+        XCTAssertEqual(store.activeAPIURL, "https://api.deepseek.com/v1")
+
+        store.selectSource(.openAI)
+        XCTAssertEqual(store.activeModel, "gpt-4.1-mini")
+
+        // Legacy "zed" activeSource value migrates smoothly to `.custom`.
+        defaults.set("zed", forKey: "swiftflash.commitAI.activeSource")
+        let migratedFromLegacySource = CommitMessageSettingsStore(
+            userDefaults: defaults,
+            usesSystemKeychain: false,
+            detectedZedConfig: localDetected
+        )
+        XCTAssertEqual(migratedFromLegacySource.activeSource, .custom)
+        XCTAssertEqual(migratedFromLegacySource.resolvedConfig(), localDetected)
+
+        // Legacy theme raw names still resolve cleanly.
+        XCTAssertEqual(ThemeID.fromPersistedValue("Zed One Dark"), .zedOneDark)
+        XCTAssertEqual(ThemeID.fromPersistedValue("One Dark"), .zedOneDark)
+        XCTAssertEqual(ThemeID.fromPersistedValue("Zed Gruvbox Light"), .zedGruvboxLight)
+        XCTAssertEqual(ThemeID.fromPersistedValue("Zed One Light"), .zedOneLight)
     }
 }

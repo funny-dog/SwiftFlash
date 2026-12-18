@@ -1640,7 +1640,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
                 self?.needsDisplay = true
             }
             .store(in: &themeCancellables)
-        tm.$editorFontSize
+        tm.$terminalFontSize
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updateFontMetrics()
@@ -1669,7 +1669,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func updateFontMetrics() {
-        let size = max(11, ThemeManager.shared.editorFontSize - 1)
+        let size = ThemeManager.shared.terminalFontSize
         let base = ThemeManager.shared.terminalFont(size: size)
         terminalFont = base
         boldTerminalFont = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)

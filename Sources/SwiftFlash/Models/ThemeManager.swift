@@ -7,14 +7,26 @@ import SwiftUI
 // MARK: - Theme Identifiers
 
 enum ThemeID: String, CaseIterable, Identifiable, Sendable {
-    case zedOneDark = "Zed One Dark"
-    case zedGruvboxLight = "Zed Gruvbox Light"
-    case zedOneLight = "Zed One Light"
+    case zedOneDark = "One Dark"
+    case zedGruvboxLight = "Gruvbox Light"
+    case zedOneLight = "One Light"
     case tokyoNight = "Tokyo Night"
     case catppuccinMocha = "Catppuccin Mocha"
     case githubDarkDimmed = "GitHub Dark Dimmed"
 
     var id: String { rawValue }
+
+    static func fromPersistedValue(_ raw: String) -> ThemeID? {
+        if let exact = ThemeID(rawValue: raw) {
+            return exact
+        }
+        switch raw {
+        case "Zed One Dark": return .zedOneDark
+        case "Zed Gruvbox Light": return .zedGruvboxLight
+        case "Zed One Light": return .zedOneLight
+        default: return nil
+        }
+    }
 }
 
 // MARK: - Theme Palette (Sendable Hex Definition)
@@ -433,6 +445,7 @@ final class ThemeManager: ObservableObject {
         static let editorFontFamily = "swiftflash.editorFontFamily"
         static let uiFontFamily = "swiftflash.uiFontFamily"
         static let editorFontSize = "swiftflash.editorFontSize"
+        static let terminalFontSize = "swiftflash.terminalFontSize"
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
         static let uiFontSize = "swiftflash.uiFontSize"
         static let formatOnSave = "swiftflash.formatOnSave"
@@ -572,6 +585,17 @@ final class ThemeManager: ObservableObject {
                 return
             }
             UserDefaults.standard.set(Double(clamped), forKey: Keys.editorFontSize)
+        }
+    }
+
+    @Published var terminalFontSize: CGFloat {
+        didSet {
+            let clamped = min(max(terminalFontSize, 10), 24)
+            if clamped != terminalFontSize {
+                terminalFontSize = clamped
+                return
+            }
+            UserDefaults.standard.set(Double(clamped), forKey: Keys.terminalFontSize)
         }
     }
 
@@ -743,7 +767,7 @@ final class ThemeManager: ObservableObject {
         let defaults = UserDefaults.standard
         let initialTheme: ThemeID
         if let savedTheme = defaults.string(forKey: Keys.themeID),
-           let parsedTheme = ThemeID(rawValue: savedTheme) {
+           let parsedTheme = ThemeID.fromPersistedValue(savedTheme) {
             initialTheme = parsedTheme
         } else {
             initialTheme = .zedOneDark
@@ -776,6 +800,9 @@ final class ThemeManager: ObservableObject {
 
         let savedSize = defaults.double(forKey: Keys.editorFontSize)
         self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 13.0
+
+        let savedTerminalSize = defaults.double(forKey: Keys.terminalFontSize)
+        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 12.0
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
         self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.38
@@ -845,5 +872,17 @@ final class ThemeManager: ObservableObject {
 
     func resetFontSize() {
         editorFontSize = 13.0
+    }
+
+    func increaseTerminalFontSize() {
+        terminalFontSize = min(24, terminalFontSize + 1)
+    }
+
+    func decreaseTerminalFontSize() {
+        terminalFontSize = max(10, terminalFontSize - 1)
+    }
+
+    func resetTerminalFontSize() {
+        terminalFontSize = 12.0
     }
 }
