@@ -423,7 +423,8 @@ struct ResolvedThemeColors {
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
 
-    static let claudeSansDisplayName = "Claude Sans"
+    static let editorialSansDisplayName = "Editorial Sans"
+    private static let legacyEditorialSansDisplayName = "Claude Sans"
     static let systemUIDisplayName = "System UI"
 
     private enum Keys {
@@ -441,7 +442,7 @@ final class ThemeManager: ObservableObject {
     }
 
     private static let preferredFontOrder = [
-        claudeSansDisplayName,
+        editorialSansDisplayName,
         "JetBrains Mono",
         "SF Mono",
         "Menlo",
@@ -506,10 +507,7 @@ final class ThemeManager: ObservableObject {
         let fmWeight = fontManagerWeight(for: weight)
         let fontManager = NSFontManager.shared
 
-        if family == claudeSansDisplayName {
-            if let nativeClaude = fontManager.font(withFamily: claudeSansDisplayName, traits: [], weight: fmWeight, size: size) {
-                return nativeClaude
-            }
+        if family == editorialSansDisplayName || family == legacyEditorialSansDisplayName {
             if let anthropic = fontManager.font(withFamily: "Anthropic Sans", traits: [], weight: fmWeight, size: size) {
                 return anthropic
             }
@@ -625,7 +623,7 @@ final class ThemeManager: ObservableObject {
 
     private(set) var resolvedColors: ResolvedThemeColors
 
-    /// Lazily enumerates preferred fonts (including Claude Sans if available locally),
+    /// Lazily enumerates preferred fonts (including Editorial Sans if available locally),
     /// fixed-pitch system fonts, and remaining installed font families.
     lazy var availableMonospacedFonts: [String] = {
         let fontManager = NSFontManager.shared
@@ -664,8 +662,8 @@ final class ThemeManager: ObservableObject {
         var fontList: [String] = [Self.systemUIDisplayName]
         var seen = Set<String>([Self.systemUIDisplayName])
 
-        if Self.isFontAvailable(Self.claudeSansDisplayName), seen.insert(Self.claudeSansDisplayName).inserted {
-            fontList.append(Self.claudeSansDisplayName)
+        if Self.isFontAvailable(Self.editorialSansDisplayName), seen.insert(Self.editorialSansDisplayName).inserted {
+            fontList.append(Self.editorialSansDisplayName)
         }
         for candidate in Self.preferredUIFontOrder {
             if Self.isFontAvailable(candidate), seen.insert(candidate).inserted {
@@ -754,8 +752,9 @@ final class ThemeManager: ObservableObject {
         self.activeThemePluginID = defaults.string(forKey: Keys.activeThemePluginID)
         self.resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: initialTheme))
 
-        if let savedFamily = defaults.string(forKey: Keys.editorFontFamily),
-           Self.isFontAvailable(savedFamily) {
+        let rawSavedFamily = defaults.string(forKey: Keys.editorFontFamily)
+        let savedFamily = rawSavedFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedFamily
+        if let savedFamily, Self.isFontAvailable(savedFamily) {
             self.editorFontFamily = savedFamily
         } else if NSFont(name: "JetBrains Mono", size: 13) != nil {
             self.editorFontFamily = "JetBrains Mono"
@@ -763,12 +762,13 @@ final class ThemeManager: ObservableObject {
             self.editorFontFamily = "SF Mono"
         } else {
             self.editorFontFamily = Self.preferredFontOrder.first(where: {
-                $0 != Self.claudeSansDisplayName && Self.isFontAvailable($0)
+                $0 != Self.editorialSansDisplayName && Self.isFontAvailable($0)
             }) ?? "System Monospace"
         }
 
-        if let savedUIFamily = defaults.string(forKey: Keys.uiFontFamily),
-           Self.isFontAvailable(savedUIFamily) {
+        let rawSavedUIFamily = defaults.string(forKey: Keys.uiFontFamily)
+        let savedUIFamily = rawSavedUIFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedUIFamily
+        if let savedUIFamily, Self.isFontAvailable(savedUIFamily) {
             self.uiFontFamily = savedUIFamily
         } else {
             self.uiFontFamily = Self.systemUIDisplayName

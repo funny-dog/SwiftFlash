@@ -342,6 +342,8 @@ struct TabViewState {
 }
 
 struct EditorTab: Identifiable, Equatable {
+    static let markdownPreviewKeyPrefix = "md-preview:"
+
     let id: UUID
     var url: URL?
     var virtualKey: String? = nil
@@ -358,6 +360,10 @@ struct EditorTab: Identifiable, Equatable {
     var externalReloadRevision: Int = 0
     var hasExternalConflict: Bool = false
     var isLargeFileMode: Bool = false
+
+    var isMarkdownPreview: Bool {
+        virtualKey?.hasPrefix(Self.markdownPreviewKeyPrefix) == true
+    }
 
     @MainActor
     var content: String {

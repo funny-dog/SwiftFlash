@@ -20,8 +20,13 @@ struct ZedGitPanelView: View {
         isUnstageMode ? L10n("git.action.unstageAll") : L10n("git.action.stageAll")
     }
 
+    private var uiSize: CGFloat { themeManager.uiFontSize }
+    private var compactSize: CGFloat { max(10, uiSize - 1) }
+    private var metaSize: CGFloat { max(9.5, uiSize - 2) }
+    private var badgeSize: CGFloat { max(9, uiSize - 2.5) }
+
     private var commitNSFont: NSFont {
-        themeManager.editorFont(size: max(11.5, themeManager.uiFontSize - 0.5))
+        themeManager.editorFont(size: max(11.5, uiSize - 0.5))
     }
 
     private var commitFont: Font {
@@ -72,7 +77,7 @@ struct ZedGitPanelView: View {
             }
         } label: {
             Text(tab.localizedTitle)
-                .font(.system(size: 12, weight: isActive ? .medium : .regular))
+                .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: isActive ? .medium : .regular))
                 .foregroundColor(
                     Color(nsColor: isActive ? ZedTheme.primaryText : ZedTheme.mutedText)
                 )
@@ -92,7 +97,7 @@ struct ZedGitPanelView: View {
                 .font(.system(size: 26))
                 .foregroundColor(Color(nsColor: ZedTheme.mutedText))
             Text(L10n("git.notARepo.title"))
-                .font(.system(size: 13, weight: .medium))
+                .font(themeManager.uiSwiftUIFont(size: uiSize + 0.5, weight: .medium))
                 .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
             Button {
                 workspace.initializeGitRepository()
@@ -101,7 +106,7 @@ struct ZedGitPanelView: View {
                     Image(systemName: "plus.circle.fill")
                     Text(L10n("git.init.button"))
                 }
-                .font(.system(size: 12, weight: .medium))
+                .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: .medium))
                 .foregroundColor(Color(nsColor: ZedTheme.pillText))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -137,7 +142,7 @@ struct ZedGitPanelView: View {
             } label: {
                 HStack(spacing: 3) {
                     Text(workspace.gitChangeFilter.localizedTitle)
-                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -234,7 +239,7 @@ struct ZedGitPanelView: View {
                             ? L10n("git.empty.noChanges")
                             : L10n("git.empty.filteredFormat", workspace.gitChangeFilter.localizedTitle.lowercased())
                     )
-                    .font(.system(size: 12.5))
+                    .font(themeManager.uiSwiftUIFont(size: uiSize))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     Spacer()
                 }
@@ -292,7 +297,7 @@ struct ZedGitPanelView: View {
                         .font(.system(size: 12))
                         .foregroundColor(Color(nsColor: checkboxColor))
                     Text(allStaged ? L10n("git.action.deselectAll") : L10n("git.action.selectAll"))
-                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                         .lineLimit(1)
                 }
@@ -304,7 +309,7 @@ struct ZedGitPanelView: View {
             Spacer(minLength: 4)
 
             Text("\(fullyStagedCount)/\(items.count)")
-                .font(.system(size: 10.5, design: .monospaced))
+                .font(.system(size: metaSize, design: .monospaced))
                 .foregroundColor(Color(nsColor: ZedTheme.mutedText))
         }
         .padding(.horizontal, 10)
@@ -319,7 +324,7 @@ struct ZedGitPanelView: View {
     private var historyToolbar: some View {
         HStack(spacing: 6) {
             Text(L10n("git.history.recentCommitsFormat", workspace.gitCommitHistory.count))
-                .font(.system(size: 11.5, weight: .medium))
+                .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                 .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
 
             Spacer()
@@ -349,7 +354,7 @@ struct ZedGitPanelView: View {
                 VStack {
                     Spacer()
                     Text(L10n("git.history.empty"))
-                        .font(.system(size: 12.5))
+                        .font(themeManager.uiSwiftUIFont(size: uiSize))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     Spacer()
                 }
@@ -431,13 +436,13 @@ struct ZedGitPanelView: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     Text(workspace.gitBranch)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
 
                     if let branchSyncBadge {
                         Text(branchSyncBadge)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: badgeSize, design: .monospaced))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                             .lineLimit(1)
                     }
@@ -626,7 +631,7 @@ struct ZedGitPanelView: View {
                 }
             } label: {
                 Text(workspace.lastCommitSubject.isEmpty ? L10n("git.history.empty") : workspace.lastCommitSubject)
-                    .font(.system(size: 11.5))
+                    .font(themeManager.uiSwiftUIFont(size: compactSize))
                     .foregroundColor(
                         Color(nsColor: workspace.lastCommitSubject.isEmpty ? ZedTheme.mutedText : ZedTheme.primaryText)
                     )
@@ -697,7 +702,7 @@ struct ZedGitPanelView: View {
                             .font(.system(size: 10.5))
                     }
                     Text(title)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
@@ -797,13 +802,13 @@ private struct GitChangedFileRowView: View {
 
             HStack(spacing: 5) {
                 Text(item.fileName)
-                    .font(themeManager.uiSwiftUIFont(size: 12))
+                    .font(themeManager.uiSwiftUIFont(size: themeManager.uiFontSize))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                     .lineLimit(1)
 
                 if let dir = directoryPart {
                     Text(dir)
-                        .font(themeManager.uiSwiftUIFont(size: 10.5))
+                        .font(themeManager.uiSwiftUIFont(size: max(9.5, themeManager.uiFontSize - 2)))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .lineLimit(1)
                         .truncationMode(.head)
@@ -839,9 +844,9 @@ private struct GitChangedFileRowView: View {
             }
 
             Text(item.displayStatus)
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .font(.system(size: max(9.5, themeManager.uiFontSize - 2), weight: .bold, design: .monospaced))
                 .foregroundColor(Color(nsColor: statusColor))
-                .frame(width: 14, alignment: .trailing)
+                .frame(minWidth: 14, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4.5)
@@ -888,20 +893,25 @@ private struct GitChangedFileRowView: View {
 private struct GitCommitHistoryRowView: View {
     let commit: GitCommitLogItem
     let onTap: () -> Void
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        let uiSize = themeManager.uiFontSize
+        let metaSize = max(9.5, uiSize - 2)
+        let badgeSize = max(9, uiSize - 2.5)
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(commit.subject)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(themeManager.uiSwiftUIFont(size: uiSize, weight: .medium))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 HStack(spacing: 6) {
                     Text(commit.shortHash)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: badgeSize, weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.pillText))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
@@ -911,14 +921,14 @@ private struct GitCommitHistoryRowView: View {
                         )
 
                     Text(commit.author)
-                        .font(.system(size: 10.5))
+                        .font(themeManager.uiSwiftUIFont(size: metaSize))
                         .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                         .lineLimit(1)
 
                     Spacer()
 
                     Text(commit.relativeDate)
-                        .font(.system(size: 10.5))
+                        .font(themeManager.uiSwiftUIFont(size: metaSize))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .lineLimit(1)
                 }

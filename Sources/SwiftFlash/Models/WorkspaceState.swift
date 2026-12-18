@@ -89,6 +89,10 @@ final class WorkspaceState: ObservableObject {
     @Published var secondaryTabID: UUID?
     @Published var focusedEditorPane: EditorPane = .primary
 
+    // Markdown Preview State (independent virtual tabs survive closing the source tab)
+    var markdownPreviewSources: [UUID: MarkdownPreviewSource] = [:]
+    let markdownContentDidChange = PassthroughSubject<UUID, Never>()
+
     @Published var sidebarMode: SidebarMode = .explorer
     @Published var isSidebarVisible: Bool = true
     @Published var isTerminalVisible: Bool = true
@@ -584,6 +588,7 @@ final class WorkspaceState: ObservableObject {
                         openTabs[idx].encoding = decoded.encoding
                         openTabs[idx].replaceBufferAndMarkSaved(diskText)
                         openTabs[idx].externalReloadRevision += 1
+                        syncMarkdownPreviewIfOpen(forSourceURL: tabURL, content: diskText)
                         if isProductionDefaults {
                             LSPManager.shared.notifyDocumentChanged(
                                 url: tabURL,
@@ -603,6 +608,27 @@ final class WorkspaceState: ObservableObject {
                     }
                 }
             }
+
+            // Also keep detached Markdown preview tabs fresh if their source file changed on disk after closing.
+            for idx in openTabs.indices where openTabs[idx].isMarkdownPreview {
+                let previewID = openTabs[idx].id
+                guard let source = markdownPreviewSources[previewID],
+                      let sourceURL = source.sourceURL else { continue }
+                let sourcePath = sourceURL.standardized.path
+                let resolvedPath = sourceURL.resolvingSymlinksInPath().standardized.path
+                guard modifiedSet.contains(sourcePath) || modifiedSet.contains(resolvedPath) else { continue }
+                let hasDirtySourceTab = openTabs.contains {
+                    !$0.isMarkdownPreview && $0.isDirty && $0.url?.standardized.path == sourcePath
+                }
+                guard !hasDirtySourceTab,
+                      FileManager.default.fileExists(atPath: sourcePath),
+                      Self.isWithinEditableFileSizeLimit(sourceURL),
+                      let data = try? Data(contentsOf: sourceURL),
+                      let decoded = Self.decodeTextFileWithEncoding(data),
+                      openTabs[idx].content != decoded.text else { continue }
+                openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
+                openTabs[idx].externalReloadRevision += 1
+            }
         }
     }
 
@@ -618,6 +644,7 @@ final class WorkspaceState: ObservableObject {
         openTabs[idx].encoding = decoded.encoding
         openTabs[idx].replaceBufferAndMarkSaved(diskText)
         openTabs[idx].externalReloadRevision += 1
+        syncMarkdownPreviewIfOpen(forSourceURL: url, content: diskText)
         statusMessage = L10n("status.reloadedFromDiskFormat", openTabs[idx].title)
         if isProductionDefaults {
             LSPManager.shared.notifyDocumentChanged(
@@ -717,6 +744,157 @@ final class WorkspaceState: ObservableObject {
         focusedEditorPane = .primary
         handlers(for: .primary)?.focusEditor?()
         persistCurrentProjectSession()
+    }
+
+    // MARK: - Markdown Preview Controls (Independent Virtual Tabs)
+
+    struct MarkdownPreviewSource: Equatable, Sendable {
+        let sourceKey: String
+        let sourceURL: URL?
+        let sourceTitle: String
+    }
+
+    private func markdownSourceKey(for tab: EditorTab) -> String {
+        if let url = tab.url {
+            return url.standardized.path
+        }
+        return tab.id.uuidString
+    }
+
+    func markdownPreviewSourceURL(for previewTabID: UUID) -> URL? {
+        markdownPreviewSources[previewTabID]?.sourceURL
+    }
+
+    func hasOpenMarkdownPreview(for sourceTab: EditorTab) -> Bool {
+        let key = EditorTab.markdownPreviewKeyPrefix + markdownSourceKey(for: sourceTab)
+        return openTabs.contains { $0.virtualKey == key }
+    }
+
+    func canOpenMarkdownSource(forPreviewTabID previewTabID: UUID) -> Bool {
+        guard let source = markdownPreviewSources[previewTabID] else { return false }
+        if let url = source.sourceURL, FileManager.default.fileExists(atPath: url.path) {
+            return true
+        }
+        return openTabs.contains { !$0.isMarkdownPreview && markdownSourceKey(for: $0) == source.sourceKey }
+    }
+
+    func syncMarkdownPreviewIfOpen(forSourceURL url: URL, content: String) {
+        let key = EditorTab.markdownPreviewKeyPrefix + url.standardized.path
+        guard let previewIdx = openTabs.firstIndex(where: { $0.virtualKey == key }) else { return }
+        if openTabs[previewIdx].content != content {
+            openTabs[previewIdx].replaceBufferAndMarkSaved(content)
+            openTabs[previewIdx].externalReloadRevision += 1
+        }
+    }
+
+    @discardableResult
+    func openMarkdownPreview(for sourceTab: EditorTab, fullOnly: Bool = false) -> UUID? {
+        guard sourceTab.language == .markdown, !sourceTab.isMarkdownPreview else { return nil }
+        let sourceKey = markdownSourceKey(for: sourceTab)
+        let virtualKey = EditorTab.markdownPreviewKeyPrefix + sourceKey
+        let previewTitle = L10n("editor.markdown.previewTabTitleFormat", sourceTab.title)
+
+        let previewID: UUID
+        if let existingIdx = openTabs.firstIndex(where: { $0.virtualKey == virtualKey }) {
+            if openTabs[existingIdx].content != sourceTab.content {
+                openTabs[existingIdx].replaceBufferAndMarkSaved(sourceTab.content)
+                openTabs[existingIdx].externalReloadRevision += 1
+            }
+            previewID = openTabs[existingIdx].id
+        } else {
+            let tab = EditorTab(
+                id: UUID(),
+                url: nil,
+                virtualKey: virtualKey,
+                title: previewTitle,
+                content: sourceTab.content,
+                savedContent: sourceTab.content,
+                language: .markdown
+            )
+            if let sourceIdx = openTabs.firstIndex(where: { $0.id == sourceTab.id }) {
+                openTabs.insert(tab, at: sourceIdx + 1)
+            } else {
+                openTabs.append(tab)
+            }
+            previewID = tab.id
+        }
+
+        markdownPreviewSources[previewID] = MarkdownPreviewSource(
+            sourceKey: sourceKey,
+            sourceURL: sourceTab.url?.standardized,
+            sourceTitle: sourceTab.title
+        )
+
+        if fullOnly {
+            isSplitEditorActive = false
+            secondaryTabID = nil
+            activeTabID = previewID
+            focusedEditorPane = .primary
+        } else {
+            let sourcePane: EditorPane
+            if isSplitEditorActive && secondaryTabID == sourceTab.id && activeTabID != sourceTab.id {
+                sourcePane = .secondary
+                activeTabID = previewID
+            } else {
+                sourcePane = .primary
+                secondaryTabID = previewID
+            }
+            isSplitEditorActive = true
+            focusedEditorPane = sourcePane
+        }
+        return previewID
+    }
+
+    func focusPreviewOnly(tabID: UUID) {
+        guard openTabs.contains(where: { $0.id == tabID }) else { return }
+        isSplitEditorActive = false
+        secondaryTabID = nil
+        activeTabID = tabID
+        focusedEditorPane = .primary
+    }
+
+    func openMarkdownSourceBeside(previewTabID: UUID) {
+        guard let source = markdownPreviewSources[previewTabID] else { return }
+        if let existingSource = openTabs.first(where: { !$0.isMarkdownPreview && markdownSourceKey(for: $0) == source.sourceKey }) {
+            activeTabID = existingSource.id
+            secondaryTabID = previewTabID
+            isSplitEditorActive = true
+            focusedEditorPane = .primary
+            handlers(for: .primary)?.focusEditor?()
+        } else if let url = source.sourceURL, FileManager.default.fileExists(atPath: url.path) {
+            secondaryTabID = previewTabID
+            isSplitEditorActive = true
+            openFile(url: url, targetPane: .primary)
+        }
+    }
+
+    func toggleMarkdownPreview() {
+        guard let tab = focusedTab, tab.language == .markdown else { return }
+        if tab.isMarkdownPreview {
+            openMarkdownSourceBeside(previewTabID: tab.id)
+            return
+        }
+        let virtualKey = EditorTab.markdownPreviewKeyPrefix + markdownSourceKey(for: tab)
+        if isSplitEditorActive,
+           let previewTab = openTabs.first(where: { $0.virtualKey == virtualKey }),
+           (activeTabID == previewTab.id || secondaryTabID == previewTab.id) {
+            closeTab(id: previewTab.id)
+            return
+        }
+        openMarkdownPreview(for: tab, fullOnly: false)
+    }
+
+    func toggleFullMarkdownPreview() {
+        guard let tab = focusedTab, tab.language == .markdown else { return }
+        if tab.isMarkdownPreview {
+            if isSplitEditorActive {
+                focusPreviewOnly(tabID: tab.id)
+            } else {
+                openMarkdownSourceBeside(previewTabID: tab.id)
+            }
+            return
+        }
+        openMarkdownPreview(for: tab, fullOnly: true)
     }
 
     func openInSecondaryPane(tabID: UUID) {
@@ -1358,6 +1536,7 @@ final class WorkspaceState: ObservableObject {
             )
         }
         tabViewStates.removeValue(forKey: id)
+        markdownPreviewSources.removeValue(forKey: id)
         openTabs.remove(at: index)
 
         if activeTabID == id {
@@ -1380,6 +1559,13 @@ final class WorkspaceState: ObservableObject {
         if openTabs.isEmpty {
             isSplitEditorActive = false
             focusedEditorPane = .primary
+        } else if isSplitEditorActive && openTabs.count <= 1 {
+            isSplitEditorActive = false
+            secondaryTabID = nil
+            focusedEditorPane = .primary
+        } else if isSplitEditorActive && activeTabID == secondaryTabID,
+                  let other = openTabs.first(where: { $0.id != activeTabID }) {
+            secondaryTabID = other.id
         }
         refreshTasksForCurrentContext()
         refreshActiveDocumentSymbols()
@@ -1495,6 +1681,14 @@ final class WorkspaceState: ObservableObject {
             openTabs[idx] = updated
         } else {
             tab.content = newContent
+        }
+
+        if tab.language == .markdown && !tab.isMarkdownPreview {
+            let virtualKey = EditorTab.markdownPreviewKeyPrefix + markdownSourceKey(for: tab)
+            if let previewTab = openTabs.first(where: { $0.virtualKey == virtualKey }) {
+                previewTab.content = newContent
+                markdownContentDidChange.send(previewTab.id)
+            }
         }
 
         // Mirror edits immediately to the sibling pane if both panes show the same file.

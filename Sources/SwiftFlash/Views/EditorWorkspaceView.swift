@@ -65,6 +65,11 @@ struct EditorWorkspaceView: View {
                             Button(L10n("tab.context.openToSide")) {
                                 workspace.openInSecondaryPane(tabID: tab.id)
                             }
+                            if tab.language == .markdown && !tab.isMarkdownPreview {
+                                Button(L10n("tab.context.openPreviewToSide")) {
+                                    workspace.openMarkdownPreview(for: tab, fullOnly: false)
+                                }
+                            }
                             Divider()
                             Button(L10n("tab.context.close")) {
                                 workspace.closeTab(id: tab.id)
@@ -94,13 +99,27 @@ struct EditorWorkspaceView: View {
             }
 
             if !workspace.openTabs.isEmpty {
-                ChromeGhostIconButton(
-                    icon: workspace.isSplitEditorActive ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
-                    isActive: workspace.isSplitEditorActive,
-                    accentColor: workspace.isSplitEditorActive ? ZedTheme.function : nil,
-                    helpText: L10n("editor.split.toggleHelp")
-                ) {
-                    workspace.toggleSplitEditor()
+                HStack(spacing: 2) {
+                    if let focused = workspace.focusedTab, focused.language == .markdown {
+                        let isPreviewing = focused.isMarkdownPreview || workspace.hasOpenMarkdownPreview(for: focused)
+                        ChromeGhostIconButton(
+                            icon: isPreviewing ? "eye.fill" : "eye",
+                            isActive: isPreviewing,
+                            accentColor: isPreviewing ? ZedTheme.function : nil,
+                            helpText: L10n("editor.markdown.previewHelp")
+                        ) {
+                            workspace.toggleMarkdownPreview()
+                        }
+                    }
+
+                    ChromeGhostIconButton(
+                        icon: workspace.isSplitEditorActive ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+                        isActive: workspace.isSplitEditorActive,
+                        accentColor: workspace.isSplitEditorActive ? ZedTheme.function : nil,
+                        helpText: L10n("editor.split.toggleHelp")
+                    ) {
+                        workspace.toggleSplitEditor()
+                    }
                 }
                 .padding(.horizontal, 6)
             }
@@ -125,7 +144,7 @@ struct EditorWorkspaceView: View {
             }
 
             if let tab {
-                if themeManager.showBreadcrumbs {
+                if themeManager.showBreadcrumbs && !tab.isMarkdownPreview {
                     breadcrumbBar(for: tab, isFocusedPane: isFocusedPane)
                         .layoutPriority(1)
                 }
@@ -135,9 +154,15 @@ struct EditorWorkspaceView: View {
                         .layoutPriority(1)
                 }
 
-                HighPerformanceEditorRepresentable(workspace: workspace, activeTab: tab, pane: pane)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+                if tab.isMarkdownPreview {
+                    MarkdownPreviewView(workspace: workspace, tab: tab, pane: pane)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                } else {
+                    HighPerformanceEditorRepresentable(workspace: workspace, activeTab: tab, pane: pane)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                }
             } else {
                 Spacer()
             }
@@ -169,9 +194,9 @@ struct EditorWorkspaceView: View {
             } label: {
                 HStack(spacing: 5) {
                     if let tab {
-                        Image(systemName: tab.language.iconName)
+                        Image(systemName: tab.isMarkdownPreview ? "eye" : tab.language.iconName)
                             .font(.system(size: 10.5))
-                            .foregroundColor(Color(nsColor: tab.language.iconColor))
+                            .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor))
                         Text(tab.title)
                             .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
                             .foregroundColor(Color(nsColor: isFocused ? ZedTheme.primaryText : ZedTheme.secondaryText))
@@ -481,9 +506,9 @@ private struct TabItemView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         HStack(spacing: 6) {
-            Image(systemName: tab.language.iconName)
+            Image(systemName: tab.isMarkdownPreview ? "eye" : tab.language.iconName)
                 .font(.system(size: 10.5))
-                .foregroundColor(Color(nsColor: tab.language.iconColor).opacity(isActive ? 1.0 : 0.72))
+                .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor).opacity(isActive ? 1.0 : 0.72))
 
             Text(tab.title)
                 .font(themeManager.uiSwiftUIFont(size: 12, weight: isActive ? .medium : .regular))

@@ -812,7 +812,7 @@ extension WorkspaceState {
         guard openTabs.indices.contains(idx) else { return false }
         var tab = openTabs[idx]
         if tab.virtualKey != nil {
-            statusMessage = L10n("status.diffReadOnly")
+            statusMessage = L10n(tab.isMarkdownPreview ? "editor.markdown.previewReadOnly" : "status.diffReadOnly")
             return false
         }
 

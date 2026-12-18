@@ -718,7 +718,20 @@ final class LocalizationManager: ObservableObject {
         "settings.commitAI.apiURL": "API Base URL",
         "settings.commitAI.model": "Model",
         "settings.commitAI.envVar": "API Key Env Var",
-        "settings.commitAI.reloadZed": "Reload Zed Config"
+        "settings.commitAI.reloadZed": "Reload Zed Config",
+        "menu.view.toggleMarkdownPreview": "Toggle Markdown Preview",
+        "editor.markdown.fullPreview": "Toggle Full Markdown Preview",
+        "editor.markdown.previewHelp": "Toggle Markdown Preview (⌘⇧V)",
+        "editor.markdown.previewTitle": "Preview",
+        "editor.markdown.expandPreviewHelp": "Switch to Full Preview",
+        "editor.markdown.splitPreviewHelp": "Switch to Split Preview",
+        "editor.markdown.closePreviewHelp": "Close Preview",
+        "editor.markdown.copyCode": "Copy",
+        "editor.markdown.copiedCode": "Copied",
+        "editor.markdown.previewTabTitleFormat": "%@ · Preview",
+        "editor.markdown.editSourceHelp": "Open Source Beside Preview",
+        "editor.markdown.previewReadOnly": "Markdown preview is read-only",
+        "tab.context.openPreviewToSide": "Open Preview to Side"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -984,6 +997,19 @@ final class LocalizationManager: ObservableObject {
         "settings.commitAI.apiURL": "接口地址 (Base URL)",
         "settings.commitAI.model": "模型名称",
         "settings.commitAI.envVar": "API Key 环境变量名",
-        "settings.commitAI.reloadZed": "重新读取 Zed 配置"
+        "settings.commitAI.reloadZed": "重新读取 Zed 配置",
+        "menu.view.toggleMarkdownPreview": "切换 Markdown 预览",
+        "editor.markdown.fullPreview": "切换 Markdown 纯预览",
+        "editor.markdown.previewHelp": "切换 Markdown 预览 (⌘⇧V)",
+        "editor.markdown.previewTitle": "预览",
+        "editor.markdown.expandPreviewHelp": "切换为纯预览",
+        "editor.markdown.splitPreviewHelp": "切换为分屏预览",
+        "editor.markdown.closePreviewHelp": "关闭预览",
+        "editor.markdown.copyCode": "复制",
+        "editor.markdown.copiedCode": "已复制",
+        "editor.markdown.previewTabTitleFormat": "%@ · 预览",
+        "editor.markdown.editSourceHelp": "在侧边打开源文件",
+        "editor.markdown.previewReadOnly": "Markdown 预览标签页为只读",
+        "tab.context.openPreviewToSide": "在侧边打开预览"
     ]
 }

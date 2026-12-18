@@ -664,6 +664,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.toggleSplitEditor()
     }
 
+    @objc private func toggleMarkdownPreviewAction(_ sender: Any?) {
+        activeWorkspace?.toggleMarkdownPreview()
+    }
+
     @objc private func toggleTerminalAction(_ sender: Any?) {
         activeController?.rootController.mainSplitController.toggleTerminal()
     }
@@ -892,6 +896,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         viewMenuItem.submenu = viewMenu
         viewMenu.addItem(makeItem(L10n("commandPalette.title"), action: #selector(commandPaletteAction(_:)), key: "P"))
         viewMenu.addItem(makeItem(L10n("menu.view.toggleSplitEditor"), action: #selector(toggleSplitEditorAction(_:)), key: "\\"))
+        viewMenu.addItem(makeItem(L10n("menu.view.toggleMarkdownPreview"), action: #selector(toggleMarkdownPreviewAction(_:)), key: "V"))
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(makeItem(L10n("menu.view.switchWorktree"), action: #selector(switchWorktreeAction(_:)), key: "W"))
         viewMenu.addItem(makeItem(L10n("menu.view.switchBranch"), action: #selector(switchBranchAction(_:)), key: "B"))

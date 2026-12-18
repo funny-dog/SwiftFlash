@@ -159,6 +159,24 @@ struct CommandPaletteModalView: View {
                 action: { workspace.toggleSplitEditor() }
             ),
             PaletteCommand(
+                id: "markdown.preview",
+                title: L10n("menu.view.toggleMarkdownPreview"),
+                category: "View",
+                shortcut: "⌘⇧V",
+                icon: "eye",
+                keywords: "markdown preview render md split",
+                action: { workspace.toggleMarkdownPreview() }
+            ),
+            PaletteCommand(
+                id: "markdown.fullPreview",
+                title: L10n("editor.markdown.fullPreview"),
+                category: "View",
+                shortcut: "",
+                icon: "doc.richtext",
+                keywords: "markdown full preview render md",
+                action: { workspace.toggleFullMarkdownPreview() }
+            ),
+            PaletteCommand(
                 id: "window.new",
                 title: L10n("menu.file.newWindow"),
                 category: "Window",
