@@ -67,6 +67,8 @@ struct GitPorcelainV2Result: Equatable, Sendable {
     let aheadCount: Int
     let behindCount: Int
     let changes: [GitChangedFileItem]
+    let hasUpstream: Bool
+    let isDetached: Bool
 }
 
 enum GitService {
@@ -106,6 +108,7 @@ enum GitService {
         )
         guard res.exitCode == 0 else { return nil }
         let parsed = parsePorcelainV2(res.stdout, repoTopLevel: topLevel)
+        let (ahead, behind) = resolveAheadBehind(for: parsed, in: topLevel)
         return GitMetadataSnapshot(
             repoTopLevel: topLevel,
             branch: parsed.branch,
@@ -116,8 +119,8 @@ enum GitService {
             commitHistory: [],
             lastCommitShortHash: parsed.headOID == "(initial)" ? "" : String(parsed.headOID.prefix(7)),
             lastCommitSubject: "",
-            aheadCount: parsed.aheadCount,
-            behindCount: parsed.behindCount,
+            aheadCount: ahead,
+            behindCount: behind,
             includesDetails: false
         )
     }
@@ -143,7 +146,17 @@ enum GitService {
                 in: repoTopLevel,
                 timeoutSeconds: 12
             )
-            return parsePorcelainV2(res.stdout, repoTopLevel: repoTopLevel)
+            let parsed = parsePorcelainV2(res.stdout, repoTopLevel: repoTopLevel)
+            let (ahead, behind) = resolveAheadBehind(for: parsed, in: repoTopLevel)
+            return GitPorcelainV2Result(
+                branch: parsed.branch,
+                headOID: parsed.headOID,
+                aheadCount: ahead,
+                behindCount: behind,
+                changes: parsed.changes,
+                hasUpstream: parsed.hasUpstream,
+                isDetached: parsed.isDetached
+            )
         }.value
 
         async let worktreeTask = Task.detached(priority: .utility) {
@@ -208,6 +221,8 @@ enum GitService {
         var headOID = "(initial)"
         var ahead = 0
         var behind = 0
+        var hasUpstream = false
+        var isDetached = false
         var items: [GitChangedFileItem] = []
 
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -217,11 +232,15 @@ enum GitService {
             } else if line.hasPrefix("# branch.head ") {
                 let rawHead = String(line.dropFirst("# branch.head ".count)).trimmingCharacters(in: .whitespaces)
                 if rawHead == "(detached)" {
+                    isDetached = true
                     branch = headOID == "(initial)" ? "HEAD" : String(headOID.prefix(7))
                 } else if !rawHead.isEmpty {
                     branch = rawHead
                 }
+            } else if line.hasPrefix("# branch.upstream ") {
+                hasUpstream = true
             } else if line.hasPrefix("# branch.ab ") {
+                hasUpstream = true
                 let parts = line.dropFirst("# branch.ab ".count).split(whereSeparator: { $0.isWhitespace })
                 for token in parts {
                     if token.hasPrefix("+"), let n = Int(token.dropFirst()) {
@@ -286,6 +305,7 @@ enum GitService {
         }
 
         if branch == "(detached)" {
+            isDetached = true
             branch = headOID == "(initial)" ? "HEAD" : String(headOID.prefix(7))
         }
         return GitPorcelainV2Result(
@@ -293,8 +313,111 @@ enum GitService {
             headOID: headOID,
             aheadCount: ahead,
             behindCount: behind,
-            changes: items
+            changes: items,
+            hasUpstream: hasUpstream,
+            isDetached: isDetached
         )
+    }
+
+    static func parseAheadBehindCounts(_ output: String) -> (ahead: Int, behind: Int)? {
+        let parts = output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+        guard parts.count >= 2,
+              let ahead = Int(parts[0]),
+              let behind = Int(parts[1]) else {
+            return nil
+        }
+        return (ahead, behind)
+    }
+
+    /// When a branch has no explicit upstream tracking branch configured (common after
+    /// manual remote setup or newly created local branches), fall back to comparing
+    /// against `origin/<branch>` (or any other remote's matching branch), and finally
+    /// against commits not yet reachable from any remote ref.
+    static func resolveAheadBehind(for parsed: GitPorcelainV2Result, in repoDir: URL) -> (ahead: Int, behind: Int) {
+        if parsed.hasUpstream {
+            return (parsed.aheadCount, parsed.behindCount)
+        }
+        guard !parsed.isDetached,
+              parsed.headOID != "(initial)",
+              !parsed.branch.isEmpty,
+              parsed.branch != "HEAD" else {
+            return (parsed.aheadCount, parsed.behindCount)
+        }
+
+        let originRef = "refs/remotes/origin/\(parsed.branch)"
+        let originRes = runGit(
+            ["--no-optional-locks", "rev-list", "--left-right", "--count", "HEAD...\(originRef)"],
+            in: repoDir,
+            timeoutSeconds: 6
+        )
+        if originRes.exitCode == 0, let counts = parseAheadBehindCounts(originRes.stdout) {
+            return counts
+        }
+
+        let remotesRes = runGit(["--no-optional-locks", "remote"], in: repoDir, timeoutSeconds: 6)
+        guard remotesRes.exitCode == 0 else {
+            return (parsed.aheadCount, parsed.behindCount)
+        }
+        let remotes = remotesRes.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !remotes.isEmpty else {
+            return (0, 0)
+        }
+
+        for remote in remotes where remote != "origin" {
+            let remoteRef = "refs/remotes/\(remote)/\(parsed.branch)"
+            let res = runGit(
+                ["--no-optional-locks", "rev-list", "--left-right", "--count", "HEAD...\(remoteRef)"],
+                in: repoDir,
+                timeoutSeconds: 6
+            )
+            if res.exitCode == 0, let counts = parseAheadBehindCounts(res.stdout) {
+                return counts
+            }
+        }
+
+        // Branch has no remote counterpart yet: count commits not on any remote ref.
+        let unpushedRes = runGit(
+            ["--no-optional-locks", "rev-list", "--count", "HEAD", "--not", "--remotes"],
+            in: repoDir,
+            timeoutSeconds: 6
+        )
+        if unpushedRes.exitCode == 0,
+           let count = Int(unpushedRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return (max(0, count), 0)
+        }
+        return (parsed.aheadCount, parsed.behindCount)
+    }
+
+    static func resolvePushArguments(for branch: String, in repoDir: URL) -> [String] {
+        let upstreamRes = runGit(
+            ["--no-optional-locks", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            in: repoDir,
+            timeoutSeconds: 6
+        )
+        if upstreamRes.exitCode == 0,
+           !upstreamRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ["push"]
+        }
+        guard !branch.isEmpty, branch != "HEAD" else {
+            return ["push"]
+        }
+        let remotesRes = runGit(["--no-optional-locks", "remote"], in: repoDir, timeoutSeconds: 6)
+        guard remotesRes.exitCode == 0 else {
+            return ["push"]
+        }
+        let remotes = remotesRes.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let targetRemote = remotes.contains("origin") ? "origin" : remotes.first else {
+            return ["push"]
+        }
+        return ["push", "-u", targetRemote, branch]
     }
 
     // MARK: - Gutter Unified-Zero Diff Hunks & Virtual Diff Jump
@@ -1144,11 +1267,15 @@ extension WorkspaceState {
             return
         }
 
+        let currentBranch = gitBranch
         beginGitOperation()
         statusMessage = L10n("status.runningGitFormat", normalized)
 
         Task.detached(priority: .userInitiated) {
-            let res = GitService.runGit(args, in: repoDir, timeoutSeconds: 45)
+            let finalArgs = normalized == "push"
+                ? GitService.resolvePushArguments(for: currentBranch, in: repoDir)
+                : args
+            let res = GitService.runGit(finalArgs, in: repoDir, timeoutSeconds: 45)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()

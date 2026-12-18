@@ -394,4 +394,48 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertTrue(tv.string.contains("// let a = 1\r\n"))
         XCTAssertTrue(tv.string.contains("//     let b = 2\r\n") || tv.string.contains("    // let b = 2\r\n"))
     }
+
+    // MARK: - 16. Git Ahead/Behind Fallback Without Upstream Tracking
+
+    func testGitAheadBehindFallbackAndPushArgsWithoutUpstream() throws {
+        let dir = try makeTempDirectory(name: "git-no-upstream-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("a.txt")
+
+        XCTAssertEqual(GitService.runGit(["init", "-b", "main"], in: dir).exitCode, 0)
+        _ = GitService.runGit(["config", "user.email", "test@example.com"], in: dir)
+        _ = GitService.runGit(["config", "user.name", "Test"], in: dir)
+        _ = GitService.runGit(["remote", "add", "origin", "https://example.com/repo.git"], in: dir)
+
+        try "v1\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(GitService.runGit(["add", "a.txt"], in: dir).exitCode, 0)
+        XCTAssertEqual(GitService.runGit(["commit", "-m", "initial"], in: dir).exitCode, 0)
+
+        // Simulate a fetched origin/main ref at commit 1 without setting branch.main.remote/merge
+        XCTAssertEqual(GitService.runGit(["update-ref", "refs/remotes/origin/main", "HEAD"], in: dir).exitCode, 0)
+
+        try "v2\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(GitService.runGit(["add", "a.txt"], in: dir).exitCode, 0)
+        XCTAssertEqual(GitService.runGit(["commit", "-m", "second"], in: dir).exitCode, 0)
+
+        let statusRes = GitService.runGit(["status", "--porcelain=v2", "--branch"], in: dir)
+        XCTAssertEqual(statusRes.exitCode, 0)
+        let parsed = GitService.parsePorcelainV2(statusRes.stdout, repoTopLevel: dir)
+        XCTAssertFalse(parsed.hasUpstream)
+        XCTAssertFalse(parsed.isDetached)
+
+        let counts = GitService.resolveAheadBehind(for: parsed, in: dir)
+        XCTAssertEqual(counts.ahead, 1)
+        XCTAssertEqual(counts.behind, 0)
+
+        let pushArgs = GitService.resolvePushArguments(for: "main", in: dir)
+        XCTAssertEqual(pushArgs, ["push", "-u", "origin", "main"])
+
+        // Test detached HEAD detection
+        let detached = GitService.parsePorcelainV2(
+            "# branch.oid 1234567890abcdef\n# branch.head (detached)\n",
+            repoTopLevel: dir
+        )
+        XCTAssertTrue(detached.isDetached)
+        XCTAssertEqual(GitService.resolveAheadBehind(for: detached, in: dir).ahead, 0)
+    }
 }
