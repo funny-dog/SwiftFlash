@@ -20,7 +20,7 @@ enum TerminalColorSpec: Equatable, Hashable, Sendable {
         case .defaultForeground:
             return ZedTheme.plainText
         case .defaultBackground:
-            return ZedTheme.background
+            return ZedTheme.sidebarBackground
         case .ansi(let idx):
             return Self.ansiColor(idx)
         case .palette256(let idx):
@@ -1628,6 +1628,10 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.needsDisplay = true }
             .store(in: &themeCancellables)
+        tm.$activeThemePluginID
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.needsDisplay = true }
+            .store(in: &themeCancellables)
         tm.$editorFontFamily
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -1666,7 +1670,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     private func updateFontMetrics() {
         let size = max(11, ThemeManager.shared.editorFontSize - 1)
-        let base = ThemeManager.shared.editorFont(size: size)
+        let base = ThemeManager.shared.terminalFont(size: size)
         terminalFont = base
         boldTerminalFont = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
 
@@ -2015,7 +2019,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     // MARK: - CoreText Rendering
 
     override func draw(_ dirtyRect: NSRect) {
-        let bgColor = ZedTheme.background
+        let bgColor = ZedTheme.sidebarBackground
         bgColor.setFill()
         dirtyRect.fill()
 

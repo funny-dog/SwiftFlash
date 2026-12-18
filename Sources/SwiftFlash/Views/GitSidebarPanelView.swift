@@ -29,20 +29,17 @@ struct ZedGitPanelView: View {
     }
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         VStack(spacing: 0) {
             // 1. Top Tabs: Changes | History
             HStack(spacing: 0) {
                 panelTabButton(.changes)
-                Rectangle()
-                    .fill(Color(nsColor: ZedTheme.border))
-                    .frame(width: 1)
+                ChromeHairline(axis: .vertical)
                 panelTabButton(.history)
             }
             .frame(height: 30)
             .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: ZedTheme.border))
-                    .frame(height: 1)
+                ChromeHairline()
             }
 
             if !workspace.isGitRepository {
@@ -140,7 +137,7 @@ struct ZedGitPanelView: View {
             } label: {
                 HStack(spacing: 3) {
                     Text(workspace.gitChangeFilter.localizedTitle)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -154,34 +151,14 @@ struct ZedGitPanelView: View {
             .menuIndicator(.hidden)
             .fixedSize()
 
-            Button {
+            ChromeGhostIconButton(
+                icon: "plusminus",
+                iconSize: 11,
+                isDisabled: workspace.gitChanges.isEmpty,
+                helpText: L10n("git.action.viewDiffHelp")
+            ) {
                 workspace.openGitDiffInEditor()
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "plusminus")
-                        .font(.system(size: 10.5))
-                    Text(L10n("git.action.viewDiff"))
-                        .font(.system(size: 11))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .foregroundColor(
-                    Color(nsColor: workspace.gitChanges.isEmpty ? ZedTheme.mutedText : ZedTheme.primaryText)
-                )
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Color(nsColor: ZedTheme.hoverBackground).opacity(0.75))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color(nsColor: ZedTheme.border).opacity(0.6), lineWidth: 1)
-                )
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help(L10n("git.action.viewDiffHelp"))
 
             Spacer(minLength: 4)
 
@@ -263,18 +240,77 @@ struct ZedGitPanelView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(items) { item in
-                            GitChangedFileRowView(item: item, workspace: workspace)
+                VStack(spacing: 0) {
+                    selectAllBar(items: items)
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(items) { item in
+                                GitChangedFileRowView(item: item, workspace: workspace)
+                            }
                         }
+                        .padding(.vertical, 4)
+                        .background(OverlayScrollConfigurator())
                     }
-                    .padding(.vertical, 4)
-                    .background(OverlayScrollConfigurator())
+                    .scrollIndicators(.hidden)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .scrollIndicators(.hidden)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    private func selectAllBar(items: [GitChangedFileItem]) -> some View {
+        let fullyStagedCount = items.filter { $0.isStaged && !$0.hasUnstagedChanges }.count
+        let allStaged = !items.isEmpty && fullyStagedCount == items.count
+        let someStaged = items.contains { $0.isStaged }
+
+        let checkboxIcon = allStaged
+            ? "checkmark.square.fill"
+            : (someStaged ? "minus.square.fill" : "square")
+        let checkboxColor = allStaged
+            ? ZedTheme.function
+            : (someStaged ? ZedTheme.typeName : ZedTheme.mutedText)
+
+        return HStack(spacing: 6) {
+            Button {
+                if workspace.gitChangeFilter == .all {
+                    if allStaged {
+                        workspace.unstageAllGitChanges()
+                    } else {
+                        workspace.stageAllGitChanges(trackedOnly: false)
+                    }
+                } else {
+                    if allStaged {
+                        workspace.unstageGitFiles(items)
+                    } else {
+                        workspace.stageGitFiles(items)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: checkboxIcon)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(nsColor: checkboxColor))
+                    Text(allStaged ? L10n("git.action.deselectAll") : L10n("git.action.selectAll"))
+                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(allStaged ? L10n("git.action.unstageAll") : L10n("git.action.stageAll"))
+
+            Spacer(minLength: 4)
+
+            Text("\(fullyStagedCount)/\(items.count)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .overlay(alignment: .bottom) {
+            ChromeHairline(opacity: 0.4)
         }
     }
 
@@ -475,15 +511,20 @@ struct ZedGitPanelView: View {
                 .fixedSize()
                 .help(L10n("git.commit.optionsHelp"))
 
-                Button {
-                    workspace.generateDraftCommitMessage()
-                } label: {
-                    Image(systemName: "wand.and.stars")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                if gitDraft.isGeneratingCommitMessage {
+                    ProgressView()
+                        .scaleEffect(0.55)
+                        .frame(width: 24, height: 22)
+                        .help(L10n("git.commit.generateHelp"))
+                } else {
+                    ChromeGhostIconButton(
+                        icon: "wand.and.stars",
+                        iconSize: 11.5,
+                        helpText: L10n("git.commit.generateHelp")
+                    ) {
+                        workspace.generateDraftCommitMessage()
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(L10n("git.commit.generateHelp"))
 
                 Spacer()
 
@@ -660,6 +701,7 @@ struct ZedGitPanelView: View {
 private struct GitChangedFileRowView: View {
     let item: GitChangedFileItem
     @ObservedObject var workspace: WorkspaceState
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     private var statusColor: NSColor {
@@ -695,6 +737,7 @@ private struct GitChangedFileRowView: View {
     }
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         HStack(spacing: 6) {
             Button {
                 workspace.toggleStageGitFile(item)
@@ -708,13 +751,13 @@ private struct GitChangedFileRowView: View {
 
             HStack(spacing: 5) {
                 Text(item.fileName)
-                    .font(.system(size: 12))
+                    .font(themeManager.uiSwiftUIFont(size: 12))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                     .lineLimit(1)
 
                 if let dir = directoryPart {
                     Text(dir)
-                        .font(.system(size: 10.5))
+                        .font(themeManager.uiSwiftUIFont(size: 10.5))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .lineLimit(1)
                         .truncationMode(.head)

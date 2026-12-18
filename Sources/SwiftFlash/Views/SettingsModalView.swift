@@ -8,9 +8,11 @@ struct ThemeAndFontSettingsModalView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
     @ObservedObject private var pluginManager = PluginManager.shared
     @ObservedObject private var localizationManager = LocalizationManager.shared
+    @ObservedObject private var commitSettings = CommitMessageSettingsStore.shared
     @State private var escapeMonitor: Any?
     @State private var pendingInstallEntry: RemotePluginEntry?
     @State private var isCloseHovered = false
+    @State private var isCommitAICustomExpanded = false
 
     private let lineHeights: [CGFloat] = [1.2, 1.38, 1.5, 1.65]
 
@@ -175,6 +177,51 @@ struct ThemeAndFontSettingsModalView: View {
                             }
                         }
 
+                        // Interface Font Family Selector
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(L10n("settings.section.uiFontFamily"))
+                                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                Spacer()
+                                Picker("", selection: $themeManager.uiFontFamily) {
+                                    ForEach(themeManager.availableUIFonts, id: \.self) { family in
+                                        Text(family == ThemeManager.systemUIDisplayName ? L10n("settings.font.systemUI") : family)
+                                            .tag(family)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 210)
+                            }
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(themeManager.availableUIFonts.prefix(6), id: \.self) { family in
+                                        let selected = themeManager.uiFontFamily == family
+                                        let label = family == ThemeManager.systemUIDisplayName ? L10n("settings.font.systemUI") : family
+                                        Button {
+                                            themeManager.uiFontFamily = family
+                                        } label: {
+                                            Text(label)
+                                                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                                .foregroundColor(Color(nsColor: selected ? ZedTheme.pillText : ZedTheme.secondaryText))
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 6)
+                                                        .fill(Color(nsColor: selected ? ZedTheme.pillBackground : ZedTheme.background))
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 6)
+                                                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
                         // Size & Line Height Controls
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L10n("settings.section.sizeSpacing"))
@@ -248,6 +295,22 @@ struct ThemeAndFontSettingsModalView: View {
                             }
                             .toggleStyle(.switch)
                             .controlSize(.small)
+
+                            Toggle(isOn: $themeManager.showBreadcrumbs) {
+                                Text(L10n("settings.showBreadcrumbs"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            Toggle(isOn: $themeManager.showPerformanceStats) {
+                                Text(L10n("settings.showPerformanceStats"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         }
 
                         // Live Editor Preview
@@ -271,6 +334,10 @@ struct ThemeAndFontSettingsModalView: View {
                                     .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
                             )
                         }
+
+                        Divider().overlay(Color(nsColor: ZedTheme.border))
+
+                        commitAISection
                     }
                     .padding(16)
                 }
@@ -286,6 +353,12 @@ struct ThemeAndFontSettingsModalView: View {
         )
         .shadow(color: .black.opacity(ZedTheme.isDark ? 0.55 : 0.22), radius: 26, y: 12)
         .onAppear {
+            commitSettings.reloadZedConfig()
+            let hasCustom = !commitSettings.customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !commitSettings.customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasCustom {
+                isCommitAICustomExpanded = true
+            }
             if pluginManager.remotePlugins.isEmpty && !pluginManager.isFetchingRegistry {
                 Task {
                     await pluginManager.fetchRemoteRegistry()
@@ -310,6 +383,106 @@ struct ThemeAndFontSettingsModalView: View {
                 NSEvent.removeMonitor(escapeMonitor)
                 self.escapeMonitor = nil
             }
+        }
+    }
+
+    // MARK: - Git Commit AI Section
+
+    private var commitAISection: some View {
+        let resolved = commitSettings.resolvedConfig()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(L10n("settings.section.commitAI"))
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                Spacer()
+                Button {
+                    commitSettings.reloadZedConfig()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .medium))
+                        Text(L10n("settings.commitAI.reloadZed"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color(nsColor: ZedTheme.background))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: resolved == nil ? "exclamationmark.circle" : "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(nsColor: resolved == nil ? ZedTheme.mutedText : ZedTheme.string))
+                if let resolved {
+                    Text(L10n("settings.commitAI.detectedFormat", resolved.sourceLabel, resolved.model))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .lineLimit(1)
+                } else {
+                    Text(L10n("settings.commitAI.notConfigured"))
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: ZedTheme.background)))
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+
+            DisclosureGroup(isExpanded: $isCommitAICustomExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    commitAIFieldRow(
+                        label: L10n("settings.commitAI.apiURL"),
+                        placeholder: "https://api.deepseek.com/v1",
+                        text: $commitSettings.customAPIURL
+                    )
+                    commitAIFieldRow(
+                        label: L10n("settings.commitAI.model"),
+                        placeholder: "deepseek-chat",
+                        text: $commitSettings.customModel
+                    )
+                    commitAIFieldRow(
+                        label: L10n("settings.commitAI.envVar"),
+                        placeholder: "DEEPSEEK_API_KEY",
+                        text: $commitSettings.customAPIKeyEnvVar
+                    )
+                }
+                .padding(.top, 8)
+            } label: {
+                Text(L10n("settings.commitAI.customize"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+            }
+        }
+    }
+
+    private func commitAIFieldRow(label: String, placeholder: String, text: Binding<String>) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .frame(width: 150, alignment: .leading)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
         }
     }
 

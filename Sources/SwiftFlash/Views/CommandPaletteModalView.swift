@@ -429,6 +429,34 @@ struct CommandPaletteModalView: View {
                 }
             ),
             PaletteCommand(
+                id: "settings.toggleBreadcrumbs",
+                title: L10n("command.toggleBreadcrumbs"),
+                category: "View",
+                shortcut: "",
+                icon: "chevron.right.square",
+                keywords: "breadcrumb path header bar",
+                action: {
+                    ThemeManager.shared.showBreadcrumbs.toggle()
+                    workspace.statusMessage = ThemeManager.shared.showBreadcrumbs
+                        ? L10n("status.breadcrumbsEnabled")
+                        : L10n("status.breadcrumbsDisabled")
+                }
+            ),
+            PaletteCommand(
+                id: "settings.togglePerformanceStats",
+                title: L10n("command.togglePerformanceStats"),
+                category: "View",
+                shortcut: "",
+                icon: "speedometer",
+                keywords: "performance latency stats ms status bar",
+                action: {
+                    ThemeManager.shared.showPerformanceStats.toggle()
+                    workspace.statusMessage = ThemeManager.shared.showPerformanceStats
+                        ? L10n("status.performanceStatsEnabled")
+                        : L10n("status.performanceStatsDisabled")
+                }
+            ),
+            PaletteCommand(
                 id: "settings.toggleFormatOnSave",
                 title: L10n("command.toggleFormatOnSave"),
                 category: "Settings",

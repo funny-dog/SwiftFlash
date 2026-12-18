@@ -26,6 +26,7 @@ struct ZedTopHeaderBarView: View {
     @ObservedObject private var taskRunner: TaskRunnerState
     @ObservedObject private var navHistory: NavigationHistory
     @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isTaskMenuHovered = false
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -33,146 +34,117 @@ struct ZedTopHeaderBarView: View {
         self.navHistory = workspace.navigationHistory
     }
 
+    private var shouldShowWorktreeSelector: Bool {
+        workspace.gitWorktrees.count > 1 || workspace.activeOverlay == .worktreeSwitcher
+    }
+
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         ZStack {
             Color(nsColor: ZedTheme.tabBarBackground)
                 .ignoresSafeArea()
             TitlebarWindowDragArea()
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 // Reserve space for macOS traffic lights (close/minimize/zoom)
                 Color.clear
                     .frame(width: 72, height: 1)
 
                 // Back / Forward Navigation History
                 HStack(spacing: 2) {
-                    Button {
+                    ChromeGhostIconButton(
+                        icon: "chevron.left",
+                        iconSize: 10.5,
+                        isDisabled: !navHistory.canGoBack,
+                        helpText: L10n("menu.go.back") + " (⌃-)"
+                    ) {
                         workspace.navigateBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color(nsColor: navHistory.canGoBack ? ZedTheme.secondaryText : ZedTheme.mutedText.withAlphaComponent(0.45)))
-                            .frame(width: 20, height: 22)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!navHistory.canGoBack)
-                    .help(L10n("menu.go.back") + " (⌃-)")
 
-                    Button {
+                    ChromeGhostIconButton(
+                        icon: "chevron.right",
+                        iconSize: 10.5,
+                        isDisabled: !navHistory.canGoForward,
+                        helpText: L10n("menu.go.forward") + " (⌃⇧-)"
+                    ) {
                         workspace.navigateForward()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color(nsColor: navHistory.canGoForward ? ZedTheme.secondaryText : ZedTheme.mutedText.withAlphaComponent(0.45)))
-                            .frame(width: 20, height: 22)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!navHistory.canGoForward)
-                    .help(L10n("menu.go.forward") + " (⌃⇧-)")
                 }
 
-                // Project Selector Pill
-                Button {
+                // Project Selector
+                ChromeGhostPillButton(
+                    isActive: workspace.activeOverlay == .projectSwitcher,
+                    subtleFill: true,
+                    helpText: workspace.hasWorkspaceOpen ? L10n("header.project.help") : L10n("menu.file.openFolder")
+                ) {
                     if workspace.hasWorkspaceOpen {
                         workspace.toggleOverlay(.projectSwitcher)
                     } else {
                         workspace.openFolderPanel()
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("menu.file.openFolder"))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(Color(nsColor: ZedTheme.pillText))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color(nsColor: ZedTheme.pillBackground))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5)
-                            .stroke(
-                                workspace.activeOverlay == .projectSwitcher
-                                    ? Color(nsColor: ZedTheme.cursor).opacity(0.65)
-                                    : Color.clear,
-                                lineWidth: 1
-                            )
-                    )
+                    Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("menu.file.openFolder"))
+                        .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
                 }
-                .buttonStyle(.plain)
-                .help(workspace.hasWorkspaceOpen ? L10n("header.project.help") : L10n("menu.file.openFolder"))
 
-                // Worktree Selector
-                Button {
-                    workspace.toggleOverlay(.worktreeSwitcher)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.up.right.and.arrow.down.left")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(workspace.isGitRepository ? workspace.currentWorktreeName : L10n("header.worktree.local"))
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(
-                        workspace.activeOverlay == .worktreeSwitcher
-                            ? Color(nsColor: ZedTheme.primaryText)
-                            : Color(nsColor: ZedTheme.secondaryText)
-                    )
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(
-                                workspace.activeOverlay == .worktreeSwitcher
-                                    ? Color(nsColor: ZedTheme.hoverBackground)
-                                    : Color.clear
+                // Contextual Git Controls (only when workspace is a Git repository)
+                if workspace.hasWorkspaceOpen && workspace.isGitRepository {
+                    if shouldShowWorktreeSelector {
+                        ChromeGhostPillButton(
+                            isActive: workspace.activeOverlay == .worktreeSwitcher,
+                            helpText: L10n("header.worktree.help")
+                        ) {
+                            workspace.toggleOverlay(.worktreeSwitcher)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right.and.arrow.down.left")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(workspace.currentWorktreeName)
+                                    .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(
+                                Color(nsColor: workspace.activeOverlay == .worktreeSwitcher ? ZedTheme.primaryText : ZedTheme.secondaryText)
                             )
-                    )
-                }
-                .buttonStyle(.plain)
-                .help(L10n("header.worktree.help"))
-
-                Text("/")
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-
-                // Branch Selector
-                Button {
-                    workspace.toggleOverlay(.branchSwitcher)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(workspace.gitBranch)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                        }
                     }
-                    .foregroundColor(
-                        workspace.activeOverlay == .branchSwitcher
-                            ? Color(nsColor: ZedTheme.primaryText)
-                            : Color(nsColor: ZedTheme.secondaryText)
-                    )
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(
-                                workspace.activeOverlay == .branchSwitcher
-                                    ? Color(nsColor: ZedTheme.hoverBackground)
-                                    : Color.clear
-                            )
-                    )
+
+                    Text("/")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.75))
+
+                    ChromeGhostPillButton(
+                        isActive: workspace.activeOverlay == .branchSwitcher,
+                        helpText: L10n("header.branch.help")
+                    ) {
+                        workspace.toggleOverlay(.branchSwitcher)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 10, weight: .medium))
+                            Text(workspace.gitBranch)
+                                .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(
+                            Color(nsColor: workspace.activeOverlay == .branchSwitcher ? ZedTheme.primaryText : ZedTheme.secondaryText)
+                        )
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(L10n("header.branch.help"))
 
                 Spacer(minLength: 16)
 
                 // Run / Test Task Controls
                 if workspace.hasWorkspaceOpen, !taskRunner.detectedTasks.isEmpty {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Menu {
                             let targetTasks = taskRunner.detectedTasks.filter { $0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-") }
                             let generalTasks = taskRunner.detectedTasks.filter { !($0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-")) }
@@ -211,7 +183,7 @@ struct ZedTopHeaderBarView: View {
                             HStack(spacing: 4) {
                                 Text(taskRunner.selectedTask?.name ?? L10n("runner.run"))
                                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                    .foregroundColor(Color(nsColor: isTaskMenuHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
                                     .lineLimit(1)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 8, weight: .bold))
@@ -221,31 +193,29 @@ struct ZedTopHeaderBarView: View {
                             .padding(.vertical, 3.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 5)
-                                    .fill(Color(nsColor: ZedTheme.background))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .stroke(Color(nsColor: ZedTheme.border).opacity(0.65), lineWidth: 1)
+                                    .fill(isTaskMenuHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.85) : Color.clear)
                             )
                         }
                         .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .fixedSize()
+                        .onHover { isTaskMenuHovered = $0 }
+                        .animation(.easeOut(duration: 0.12), value: isTaskMenuHovered)
                         .help(L10n("runner.selectTaskHelp"))
 
                         if taskRunner.isRunning {
-                            headerIconButton(
+                            ChromeGhostIconButton(
                                 icon: "stop.fill",
-                                title: nil,
+                                iconSize: 10.5,
                                 isActive: true,
                                 helpText: L10n("runner.stopHelp")
                             ) {
                                 workspace.stopRunningTask()
                             }
                         } else {
-                            headerIconButton(
+                            ChromeGhostIconButton(
                                 icon: "play.fill",
-                                title: nil,
-                                isActive: false,
+                                iconSize: 10.5,
                                 helpText: L10n("runner.runHelp")
                             ) {
                                 workspace.runDefaultRunTask()
@@ -253,112 +223,71 @@ struct ZedTopHeaderBarView: View {
                         }
 
                         if taskRunner.detectedTasks.contains(where: { $0.kind == .test }) {
-                            headerIconButton(
+                            ChromeGhostIconButton(
                                 icon: "checkmark.diamond",
-                                title: nil,
-                                isActive: false,
+                                iconSize: 11,
                                 helpText: L10n("runner.testHelp")
                             ) {
                                 workspace.runDefaultTestTask()
                             }
                         }
                     }
+
+                    ChromeHairline(axis: .vertical)
+                        .frame(height: 12)
+                        .padding(.horizontal, 2)
                 }
 
-                // Right Utility Controls
-                HStack(spacing: 6) {
-                    headerIconButton(
-                        icon: "command",
-                        title: nil,
-                        isActive: workspace.activeOverlay == .commandPalette,
-                        helpText: L10n("commandPalette.help")
-                    ) {
-                        workspace.toggleOverlay(.commandPalette)
-                    }
-
-                    headerIconButton(
+                // Right Utility Controls (Borderless Ghost Icons)
+                HStack(spacing: 3) {
+                    ChromeGhostIconButton(
                         icon: "magnifyingglass",
-                        title: "⌘P",
                         isActive: workspace.activeOverlay == .quickOpen,
                         helpText: L10n("header.quickOpen.help")
                     ) {
                         workspace.toggleOverlay(.quickOpen)
                     }
 
-                    headerIconButton(
-                        icon: "paintbrush",
-                        title: "\(themeManager.currentThemeID.rawValue) • \(Int(themeManager.editorFontSize))pt",
-                        isActive: workspace.activeOverlay == .settings,
-                        helpText: L10n("header.settings.help")
+                    ChromeGhostIconButton(
+                        icon: "command",
+                        isActive: workspace.activeOverlay == .commandPalette,
+                        helpText: L10n("commandPalette.help")
                     ) {
-                        workspace.toggleOverlay(.settings)
+                        workspace.toggleOverlay(.commandPalette)
                     }
 
-                    headerIconButton(
+                    ChromeGhostIconButton(
                         icon: "sidebar.left",
-                        title: nil,
                         isActive: workspace.isSidebarVisible,
                         helpText: L10n("header.sidebar.help")
                     ) {
                         workspace.onToggleSidebarAction?()
                     }
 
-                    headerIconButton(
+                    ChromeGhostIconButton(
                         icon: "terminal",
-                        title: nil,
                         isActive: workspace.isTerminalVisible,
                         helpText: L10n("header.terminal.help")
                     ) {
                         workspace.onToggleTerminalAction?()
                     }
+
+                    ChromeGhostIconButton(
+                        icon: "gearshape",
+                        isActive: workspace.activeOverlay == .settings,
+                        helpText: L10n("header.settings.help")
+                    ) {
+                        workspace.toggleOverlay(.settings)
+                    }
                 }
             }
-            .padding(.trailing, 12)
+            .padding(.trailing, 10)
         }
         .frame(height: 38)
         .ignoresSafeArea()
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
-                .frame(height: 1)
+            ChromeHairline()
         }
-    }
-
-    private func headerIconButton(
-        icon: String,
-        title: String?,
-        isActive: Bool,
-        helpText: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .medium))
-                if let title {
-                    Text(title)
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                }
-            }
-            .foregroundColor(
-                isActive
-                    ? Color(nsColor: ZedTheme.primaryText)
-                    : Color(nsColor: ZedTheme.secondaryText)
-            )
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(isActive ? Color(nsColor: ZedTheme.activeTabBackground) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5)
-                    .stroke(Color(nsColor: ZedTheme.border).opacity(isActive ? 0.9 : 0.45), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .help(helpText)
     }
 }
 
@@ -369,6 +298,7 @@ struct WorkspaceOverlayHostView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         Group {
             switch workspace.activeOverlay {
             case .none:
@@ -398,7 +328,10 @@ struct WorkspaceOverlayHostView: View {
                 }
 
             case .branchSwitcher:
-                dropdownHost(leadingPadding: 245, width: 360) {
+                dropdownHost(
+                    leadingPadding: workspace.gitWorktrees.count > 1 ? 245 : 175,
+                    width: 360
+                ) {
                     ZedBranchSwitcherView(workspace: workspace)
                 }
 
@@ -431,10 +364,10 @@ struct WorkspaceOverlayHostView: View {
             content()
                 .frame(width: width)
                 .background(Color(nsColor: ZedTheme.sidebarBackground))
-                .cornerRadius(9)
+                .cornerRadius(10)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 9)
-                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color(nsColor: ZedTheme.border).opacity(0.8), lineWidth: 1)
                 )
                 .shadow(color: .black.opacity(ZedTheme.isDark ? 0.45 : 0.18), radius: 18, y: 8)
                 .padding(.top, 39)

@@ -19,6 +19,7 @@ struct BottomPanelView: View {
     }
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         VStack(spacing: 0) {
             panelHeader
 
@@ -33,7 +34,7 @@ struct BottomPanelView: View {
                 referencesBody
             }
         }
-        .background(Color(nsColor: ZedTheme.background))
+        .background(Color(nsColor: ZedTheme.sidebarBackground))
     }
 
     private var panelHeader: some View {
@@ -79,26 +80,16 @@ struct BottomPanelView: View {
                     Text(activeTerm.currentDirectory.lastPathComponent)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .padding(.trailing, 4)
                 }
 
-                if let buildTask = taskRunner.detectedTasks.first(where: { $0.kind == .build }) {
-                    quickChip(buildTask.name, color: ZedTheme.function) {
-                        terminalManager.activeTab?.sendCommand(buildTask.command)
-                    }
-                }
-                if workspace.isGitRepository {
-                    quickChip("git status", color: ZedTheme.keyword) {
-                        terminalManager.activeTab?.sendCommand("git status -sb")
-                    }
-                }
-
-                headerIcon(icon: "plus", help: L10n("terminal.newTab")) {
+                ChromeGhostIconButton(icon: "plus", iconSize: 10.5, helpText: L10n("terminal.newTab")) {
                     terminalManager.createTab(in: workspace.rootURL)
                 }
-                headerIcon(icon: "arrow.clockwise", help: L10n("terminal.restartHelp")) {
+                ChromeGhostIconButton(icon: "arrow.clockwise", iconSize: 10.5, helpText: L10n("terminal.restartHelp")) {
                     terminalManager.activeTab?.restart(in: workspace.rootURL)
                 }
-                headerIcon(icon: "trash", help: L10n("terminal.clearHelp")) {
+                ChromeGhostIconButton(icon: "trash", iconSize: 10.5, helpText: L10n("terminal.clearHelp")) {
                     terminalManager.activeTab?.clearScreen()
                 }
             } else if workspace.bottomPanelTab == .run {
@@ -119,7 +110,7 @@ struct BottomPanelView: View {
                         workspace.runTask(task)
                     }
                 }
-                headerIcon(icon: "trash", help: L10n("runner.clearHelp")) {
+                ChromeGhostIconButton(icon: "trash", iconSize: 10.5, helpText: L10n("runner.clearHelp")) {
                     taskRunner.clear()
                 }
             } else if workspace.bottomPanelTab == .problems {
@@ -141,18 +132,18 @@ struct BottomPanelView: View {
                 }
             }
 
-            headerIcon(icon: "xmark", help: L10n("terminal.hideHelp")) {
+            ChromeGhostIconButton(icon: "xmark", iconSize: 10.5, helpText: L10n("terminal.hideHelp")) {
                 workspace.onToggleTerminalAction?()
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 30)
+        .padding(.horizontal, 10)
+        .frame(height: 28)
         .background(Color(nsColor: ZedTheme.tabBarBackground))
         .overlay(alignment: .top) {
-            Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+            ChromeHairline()
         }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+            ChromeHairline(opacity: 0.5)
         }
     }
 
@@ -163,33 +154,15 @@ struct BottomPanelView: View {
         badgeCount: Int,
         badgeColor: NSColor
     ) -> some View {
-        let isActive = workspace.bottomPanelTab == tab
-        return Button {
+        BottomPanelTabPillButton(
+            isActive: workspace.bottomPanelTab == tab,
+            icon: icon,
+            title: title,
+            badgeCount: badgeCount,
+            badgeColor: badgeColor
+        ) {
             workspace.bottomPanelTab = tab
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-                if badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color(nsColor: badgeColor)))
-                }
-            }
-            .foregroundColor(Color(nsColor: isActive ? ZedTheme.primaryText : ZedTheme.secondaryText))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 5)
-                    .fill(isActive ? Color(nsColor: ZedTheme.activeTabBackground) : Color.clear)
-            )
         }
-        .buttonStyle(.plain)
     }
 
     private var runOutputBody: some View {
@@ -371,23 +344,56 @@ struct BottomPanelView: View {
                 .foregroundColor(Color(nsColor: color))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2.5)
-                .background(Color(nsColor: ZedTheme.background))
+                .background(Color(nsColor: ZedTheme.hoverBackground).opacity(0.65))
                 .cornerRadius(4)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-                )
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func headerIcon(icon: String, help: String, action: @escaping () -> Void) -> some View {
+private struct BottomPanelTabPillButton: View {
+    let isActive: Bool
+    let icon: String
+    let title: String
+    let badgeCount: Int
+    let badgeColor: NSColor
+    let action: () -> Void
+
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+            HStack(spacing: 4.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .medium))
+                Text(title)
+                    .font(themeManager.uiSwiftUIFont(size: 11, weight: isActive ? .semibold : .medium))
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 0.5)
+                        .background(Capsule().fill(Color(nsColor: badgeColor)))
+                }
+            }
+            .foregroundColor(Color(nsColor: isActive || isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isActive
+                            ? Color(nsColor: ZedTheme.activeTabBackground)
+                            : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.65) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5))
         }
         .buttonStyle(.plain)
-        .help(help)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }

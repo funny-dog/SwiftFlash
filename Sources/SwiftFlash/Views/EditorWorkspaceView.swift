@@ -11,6 +11,7 @@ struct EditorWorkspaceView: View {
     }
 
     var body: some View {
+        let _ = themeManager.activeThemeCacheKey
         VStack(spacing: 0) {
             tabBar
                 .layoutPriority(1)
@@ -93,31 +94,21 @@ struct EditorWorkspaceView: View {
             }
 
             if !workspace.openTabs.isEmpty {
-                Divider()
-                    .frame(height: 16)
-                    .overlay(Color(nsColor: ZedTheme.border))
-
-                Button {
+                ChromeGhostIconButton(
+                    icon: workspace.isSplitEditorActive ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+                    isActive: workspace.isSplitEditorActive,
+                    accentColor: workspace.isSplitEditorActive ? ZedTheme.function : nil,
+                    helpText: L10n("editor.split.toggleHelp")
+                ) {
                     workspace.toggleSplitEditor()
-                } label: {
-                    Image(systemName: workspace.isSplitEditorActive ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(
-                            Color(nsColor: workspace.isSplitEditorActive ? ZedTheme.function : ZedTheme.secondaryText)
-                        )
-                        .frame(width: 30, height: 34)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help(L10n("editor.split.toggleHelp"))
+                .padding(.horizontal, 6)
             }
         }
-        .frame(height: 34)
+        .frame(height: 32)
         .background(Color(nsColor: ZedTheme.tabBarBackground))
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
-                .frame(height: 1)
+            ChromeHairline()
         }
     }
 
@@ -134,8 +125,10 @@ struct EditorWorkspaceView: View {
             }
 
             if let tab {
-                breadcrumbBar(for: tab, isFocusedPane: isFocusedPane)
-                    .layoutPriority(1)
+                if themeManager.showBreadcrumbs {
+                    breadcrumbBar(for: tab, isFocusedPane: isFocusedPane)
+                        .layoutPriority(1)
+                }
 
                 if tab.hasExternalConflict {
                     externalConflictBanner(for: tab)
@@ -152,7 +145,7 @@ struct EditorWorkspaceView: View {
         .overlay(alignment: .top) {
             if workspace.isSplitEditorActive && isFocusedPane {
                 Rectangle()
-                    .fill(Color(nsColor: ZedTheme.cursor))
+                    .fill(Color(nsColor: ZedTheme.cursor).opacity(0.85))
                     .frame(height: 1.5)
             }
         }
@@ -190,30 +183,26 @@ struct EditorWorkspaceView: View {
                 }
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
 
             Spacer()
 
             if pane == .secondary {
-                Button {
+                ChromeGhostIconButton(
+                    icon: "xmark",
+                    iconSize: 9.5,
+                    helpText: L10n("editor.split.closeHelp")
+                ) {
                     workspace.closeSplitEditor()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                        .frame(width: 20, height: 20)
                 }
-                .buttonStyle(.plain)
-                .help(L10n("editor.split.closeHelp"))
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 26)
-        .background(Color(nsColor: isFocused ? ZedTheme.activeTabBackground : ZedTheme.tabBarBackground))
+        .frame(height: 24)
+        .background(Color(nsColor: isFocused ? ZedTheme.background : ZedTheme.tabBarBackground))
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
-                .frame(height: 1)
+            ChromeHairline(opacity: 0.45)
         }
         .onTapGesture {
             workspace.focusPane(pane)
@@ -269,146 +258,215 @@ struct EditorWorkspaceView: View {
     }
 
     private func breadcrumbBar(for tab: EditorTab, isFocusedPane: Bool) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             let rel = tab.virtualKey != nil ? tab.title : workspace.relativePath(for: tab.url)
             let parts = rel.split(separator: "/").map(String.init)
             ForEach(Array(parts.enumerated()), id: \.offset) { idx, part in
                 if idx > 0 {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
                 }
                 Text(part)
-                    .font(.system(size: 11))
+                    .font(themeManager.uiSwiftUIFont(size: 11))
                     .foregroundColor(
-                        idx == parts.count - 1
-                            ? Color(nsColor: ZedTheme.primaryText)
-                            : Color(nsColor: ZedTheme.secondaryText)
+                        Color(nsColor: idx == parts.count - 1 ? ZedTheme.secondaryText : ZedTheme.mutedText)
                     )
                     .lineLimit(1)
             }
 
             if isFocusedPane, let sym = workspace.currentBreadcrumbSymbol {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
 
-                Button {
+                BreadcrumbSymbolButton(symbol: sym) {
                     workspace.toggleOverlay(.symbolOutline)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: sym.kind.iconName)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(Color(nsColor: NSColor(hex: sym.kind.badgeColorHex)))
-                        Text(sym.name)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color(nsColor: ZedTheme.function))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.hoverBackground).opacity(0.6)))
                 }
-                .buttonStyle(.plain)
-                .help(L10n("symbols.breadcrumbHelp"))
             }
 
             Spacer()
-
-            if tab.isDirty {
-                Text(L10n("editor.modifiedHint"))
-                    .font(.system(size: 10.5))
-                    .foregroundColor(Color(nsColor: ZedTheme.typeName))
-            }
         }
         .padding(.horizontal, 14)
-        .frame(height: 24)
+        .frame(height: 22)
         .background(Color(nsColor: ZedTheme.background))
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color(nsColor: ZedTheme.border).opacity(0.6))
-                .frame(height: 1)
+            ChromeHairline(opacity: 0.35)
         }
     }
 
     private var welcomeEmptyState: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "bolt.fill")
-                .font(.system(size: 40))
-                .foregroundColor(Color(nsColor: ZedTheme.function))
+        let recentProjects = Array(workspace.recentProjects.prefix(5))
+        return VStack(spacing: 0) {
+            Spacer()
 
-            Text("SwiftFlash IDE")
-                .font(.system(size: 24, weight: .semibold, design: .rounded))
-                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+            VStack(spacing: 12) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.function).opacity(0.9))
 
-            Text(L10n("editor.welcome.subtitle"))
-                .font(.system(size: 13))
-                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                Text("SwiftFlash")
+                    .font(themeManager.uiSwiftUIFont(size: 22, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
 
-            Button {
+                Text(L10n("editor.welcome.openWorkspaceHint"))
+                    .font(themeManager.uiSwiftUIFont(size: 12.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+            }
+
+            WelcomeOpenFolderButton {
                 workspace.openFolderPanel()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 12, weight: .medium))
-                    Text(L10n("menu.file.openFolder"))
-                        .font(.system(size: 13, weight: .medium))
-                    Text("⌘ O")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.function))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color(nsColor: ZedTheme.background).opacity(0.8))
-                        .cornerRadius(4)
-                }
-                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color(nsColor: ZedTheme.pillBackground))
-                .cornerRadius(7)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-                )
             }
-            .buttonStyle(.plain)
+            .padding(.top, 20)
 
-            VStack(alignment: .leading, spacing: 8) {
-                shortcutRow(L10n("commandPalette.title"), shortcut: "⌘ ⇧ P")
-                shortcutRow(L10n("editor.welcome.quickOpen"), shortcut: "⌘ P")
-                shortcutRow(L10n("symbols.title"), shortcut: "⌘ ⇧ O")
-                shortcutRow(L10n("editor.welcome.globalSearch"), shortcut: "⌘ ⇧ F")
-                shortcutRow(L10n("editor.welcome.switchWorktree"), shortcut: "⌘ ⇧ W")
-                shortcutRow(L10n("editor.welcome.switchBranch"), shortcut: "⌘ ⇧ B")
-                shortcutRow(L10n("editor.welcome.toggleTerminal"), shortcut: "⌘ J")
-                shortcutRow(L10n("editor.welcome.settings"), shortcut: "⌘ ,")
+            if !recentProjects.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n("editor.welcome.recentProjects"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 4)
+
+                    ForEach(recentProjects, id: \.standardized.path) { url in
+                        WelcomeRecentProjectRow(url: url) {
+                            workspace.switchProject(to: url)
+                        }
+                    }
+                }
+                .frame(width: 360)
+                .padding(.top, 28)
             }
-            .padding(16)
-            .background(Color(nsColor: ZedTheme.sidebarBackground))
-            .cornerRadius(10)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-            )
+
+            HStack(spacing: 18) {
+                inlineShortcutHint(L10n("commandPalette.title").replacingOccurrences(of: "...", with: ""), shortcut: "⌘⇧P")
+                inlineShortcutHint(L10n("editor.welcome.quickOpen"), shortcut: "⌘P")
+                inlineShortcutHint(L10n("editor.welcome.toggleTerminal"), shortcut: "⌘J")
+                inlineShortcutHint(L10n("editor.welcome.settings"), shortcut: "⌘,")
+            }
+            .padding(.top, recentProjects.isEmpty ? 34 : 26)
+
+            Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func shortcutRow(_ label: String, shortcut: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 12))
-                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-            Spacer(minLength: 40)
+    private func inlineShortcutHint(_ label: String, shortcut: String) -> some View {
+        HStack(spacing: 5) {
             Text(shortcut)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundColor(Color(nsColor: ZedTheme.function))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color(nsColor: ZedTheme.background))
-                .cornerRadius(4)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(nsColor: ZedTheme.hoverBackground).opacity(0.65))
+                )
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                .lineLimit(1)
         }
-        .frame(width: 280)
+    }
+}
+
+private struct BreadcrumbSymbolButton: View {
+    let symbol: LSPDocumentSymbol
+    let action: () -> Void
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol.kind.iconName)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Color(nsColor: NSColor(hex: symbol.kind.badgeColorHex)).opacity(0.85))
+                Text(symbol.name)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color(nsColor: isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.75) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help(L10n("symbols.breadcrumbHelp"))
+    }
+}
+
+private struct WelcomeOpenFolderButton: View {
+    let action: () -> Void
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .font(.system(size: 12, weight: .medium))
+                Text(L10n("menu.file.openFolder"))
+                    .font(.system(size: 12.5, weight: .medium))
+                Text("⌘O")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+            }
+            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color(nsColor: isHovered ? ZedTheme.hoverBackground : ZedTheme.hoverBackground.withAlphaComponent(0.65)))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+    }
+}
+
+private struct WelcomeRecentProjectRow: View {
+    let url: URL
+    let action: () -> Void
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(nsColor: isHovered ? ZedTheme.function : ZedTheme.mutedText))
+                Text(url.lastPathComponent)
+                    .font(themeManager.uiSwiftUIFont(size: 12.5, weight: .medium))
+                    .foregroundColor(Color(nsColor: isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(switcherAbbreviatedPath(url.deletingLastPathComponent()))
+                    .font(themeManager.uiSwiftUIFont(size: 11))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.75) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 }
 
@@ -421,47 +479,57 @@ private struct TabItemView: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 7) {
+        let _ = themeManager.activeThemeCacheKey
+        HStack(spacing: 6) {
             Image(systemName: tab.language.iconName)
-                .font(.system(size: 11))
-                .foregroundColor(Color(nsColor: tab.language.iconColor))
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(nsColor: tab.language.iconColor).opacity(isActive ? 1.0 : 0.72))
 
             Text(tab.title)
-                .font(.system(size: 12, weight: isActive ? .medium : .regular))
-                .foregroundColor(isActive ? Color(nsColor: ZedTheme.primaryText) : Color(nsColor: ZedTheme.secondaryText))
+                .font(themeManager.uiSwiftUIFont(size: 12, weight: isActive ? .medium : .regular))
+                .foregroundColor(Color(nsColor: isActive ? ZedTheme.primaryText : (isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText)))
                 .lineLimit(1)
 
             Button(action: onClose) {
                 if tab.isDirty && !isHovered {
                     Circle()
                         .fill(Color(nsColor: ZedTheme.typeName))
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
                 } else {
                     Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(Color(nsColor: isHovered ? ZedTheme.primaryText : ZedTheme.mutedText))
+                        .opacity(isActive || isHovered ? 1 : 0)
                 }
             }
             .buttonStyle(.plain)
             .frame(width: 14, height: 14)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 34)
-        .background(isActive ? Color(nsColor: ZedTheme.activeTabBackground) : Color.clear)
+        .padding(.horizontal, 11)
+        .frame(height: 32)
+        .background(
+            isActive
+                ? Color(nsColor: ZedTheme.background)
+                : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.55) : Color.clear)
+        )
         .overlay(alignment: .top) {
             if isActive {
                 Rectangle()
-                    .fill(Color(nsColor: ZedTheme.cursor))
-                    .frame(height: 2)
+                    .fill(Color(nsColor: ZedTheme.cursor).opacity(0.85))
+                    .frame(height: 1.5)
             }
         }
         .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
-                .frame(width: 1)
+            if !isActive {
+                Rectangle()
+                    .fill(Color(nsColor: ZedTheme.border).opacity(0.28))
+                    .frame(width: 1)
+                    .padding(.vertical, 8)
+            }
         }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
         .onTapGesture(perform: onSelect)
     }
 }

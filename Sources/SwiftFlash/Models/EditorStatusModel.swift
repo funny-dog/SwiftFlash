@@ -8,5 +8,5 @@ final class EditorStatusModel: ObservableObject {
     @Published var cursorLine: Int = 1
     @Published var cursorColumn: Int = 1
     @Published var lastRenderLatencyMs: Double = 0.0
-    @Published var statusMessage: String = L10n("status.ready")
+    @Published var statusMessage: String = ""
 }

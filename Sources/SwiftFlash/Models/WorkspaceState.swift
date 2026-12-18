@@ -27,6 +27,7 @@ final class GlobalSearchState {
 final class GitDraftState {
     var commitActionMode: GitCommitActionMode = .commitTracked
     var commitMessage: String = ""
+    var isGeneratingCommitMessage: Bool = false
 }
 
 // MARK: - Editor Pane Handler Registration (Supports Split Editor)

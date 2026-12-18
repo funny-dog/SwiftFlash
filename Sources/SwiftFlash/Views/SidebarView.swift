@@ -43,66 +43,49 @@ struct SidebarView: View {
         let currentPath = activeFilePath
         let actions = treeActions
         return VStack(spacing: 0) {
-            // Project Toolbar
-            HStack(spacing: 6) {
-                Button {
-                    workspace.toggleOverlay(.projectSwitcher)
-                } label: {
-                    HStack(spacing: 4) {
-                        Text((workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : "SwiftFlash").uppercased())
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(L10n("sidebar.explorer.switchProjectHelp"))
+            // Project Toolbar (minimal header, no duplicate project switcher)
+            HStack(spacing: 4) {
+                Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("sidebar.explorer.title"))
+                    .font(themeManager.uiSwiftUIFont(size: 11, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(1)
 
                 Spacer()
 
                 if workspace.hasWorkspaceOpen {
-                    Button {
+                    ChromeGhostIconButton(
+                        icon: "doc.badge.plus",
+                        iconSize: 11,
+                        helpText: L10n("sidebar.explorer.newFileHelp")
+                    ) {
                         newFileName = ""
                         isCreatingFile.toggle()
-                    } label: {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                     }
-                    .buttonStyle(.plain)
-                    .help(L10n("sidebar.explorer.newFileHelp"))
                 }
 
-                Button {
+                ChromeGhostIconButton(
+                    icon: "folder",
+                    iconSize: 11,
+                    helpText: L10n("sidebar.explorer.openFolderHelp")
+                ) {
                     workspace.openFolderPanel()
-                } label: {
-                    Image(systemName: "folder.badge.gearshape")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                 }
-                .buttonStyle(.plain)
-                .help(L10n("sidebar.explorer.openFolderHelp"))
 
                 if workspace.hasWorkspaceOpen {
-                    Button {
+                    ChromeGhostIconButton(
+                        icon: "arrow.clockwise",
+                        iconSize: 10.5,
+                        helpText: L10n("sidebar.explorer.refreshHelp")
+                    ) {
                         workspace.reloadWorkspace()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                     }
-                    .buttonStyle(.plain)
-                    .help(L10n("sidebar.explorer.refreshHelp"))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .frame(height: 32)
 
-            Divider()
-                .overlay(Color(nsColor: ZedTheme.border))
+            ChromeHairline()
 
             if isCreatingFile {
                 HStack(spacing: 6) {
@@ -174,6 +157,7 @@ struct SidebarView: View {
                                     item: item,
                                     activeFilePath: currentPath,
                                     uiFontSize: themeManager.uiFontSize,
+                                    uiFontFamily: themeManager.uiFontFamily,
                                     themeID: themeManager.currentThemeID,
                                     depth: 0,
                                     actions: actions
@@ -227,6 +211,7 @@ private struct FileTreeNodeView: View {
     @ObservedObject var item: FileItem
     let activeFilePath: String?
     let uiFontSize: CGFloat
+    let uiFontFamily: String
     let themeID: ThemeID
     let depth: Int
     let actions: FileTreeActions
@@ -238,6 +223,7 @@ private struct FileTreeNodeView: View {
 
     var body: some View {
         let _ = themeID
+        let _ = uiFontFamily
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Spacer()
@@ -260,17 +246,17 @@ private struct FileTreeNodeView: View {
                 }
 
                 Text(item.name)
-                    .font(.system(size: uiFontSize))
+                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
                     .foregroundColor(isSelected ? Color(nsColor: ZedTheme.primaryText) : Color(nsColor: ZedTheme.secondaryText))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer()
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 3.5)
             .padding(.trailing, 8)
             .background(
-                RoundedRectangle(cornerRadius: 4)
+                RoundedRectangle(cornerRadius: 5)
                     .fill(
                         isSelected
                             ? Color(nsColor: ZedTheme.selectionBackground).opacity(0.75)
@@ -346,6 +332,7 @@ private struct FileTreeNodeView: View {
                         item: child,
                         activeFilePath: activeFilePath,
                         uiFontSize: uiFontSize,
+                        uiFontFamily: uiFontFamily,
                         themeID: themeID,
                         depth: depth + 1,
                         actions: actions

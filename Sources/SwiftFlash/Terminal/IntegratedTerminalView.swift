@@ -36,12 +36,8 @@ struct IntegratedTerminalView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(Color(nsColor: isActive ? ZedTheme.activeTabBackground : ZedTheme.background))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(isActive ? Color(nsColor: ZedTheme.activeTabBackground) : Color.clear)
                                 )
                                 .onTapGesture {
                                     manager.activeTabID = tab.id
@@ -55,7 +51,7 @@ struct IntegratedTerminalView: View {
                 .padding(.vertical, 4)
                 .background(Color(nsColor: ZedTheme.sidebarBackground))
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+                    ChromeHairline(opacity: 0.5)
                 }
             }
 
@@ -73,7 +69,7 @@ struct IntegratedTerminalView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: ZedTheme.background))
+                .background(Color(nsColor: ZedTheme.sidebarBackground))
             }
         }
         .onChange(of: workspace.rootURL) { _, newRoot in

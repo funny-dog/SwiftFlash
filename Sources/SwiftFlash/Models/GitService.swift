@@ -838,6 +838,28 @@ extension WorkspaceState {
         }
     }
 
+    func stageGitFiles(_ items: [GitChangedFileItem]) {
+        guard isGitRepository, !items.isEmpty else { return }
+        let repoDir = gitRepoTopLevel ?? rootURL
+        var seen = Set<String>()
+        let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
+        guard !paths.isEmpty else { return }
+        runGitMutation(["add", "--"] + paths, in: repoDir, successMessage: L10n("status.stagedAll"))
+    }
+
+    func unstageGitFiles(_ items: [GitChangedFileItem]) {
+        guard isGitRepository, !items.isEmpty else { return }
+        let repoDir = gitRepoTopLevel ?? rootURL
+        var seen = Set<String>()
+        let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
+        guard !paths.isEmpty else { return }
+        let hasHead = !lastCommitShortHash.isEmpty
+        let args = hasHead
+            ? ["reset", "-q", "HEAD", "--"] + paths
+            : ["rm", "--cached", "-q", "--"] + paths
+        runGitMutation(args, in: repoDir, successMessage: L10n("status.unstagedAll"))
+    }
+
     func stageAllGitChanges(trackedOnly: Bool = false) {
         guard isGitRepository else { return }
         let repoDir = gitRepoTopLevel ?? rootURL
@@ -1026,6 +1048,8 @@ extension WorkspaceState {
     }
 
     func generateDraftCommitMessage() {
+        guard isGitRepository, !gitDraft.isGeneratingCommitMessage else { return }
+
         let stagedItems = gitChanges.filter { $0.isStaged }
         let targetItems = stagedItems.isEmpty ? gitChanges : stagedItems
         guard !targetItems.isEmpty else {
@@ -1033,6 +1057,55 @@ extension WorkspaceState {
             return
         }
 
+        let fallbackMessage = buildFallbackDraftCommitMessage(targetItems: targetItems)
+        guard let config = CommitMessageSettingsStore.shared.resolvedConfig() else {
+            gitCommitMessage = fallbackMessage
+            statusMessage = L10n("status.generatedDraft")
+            return
+        }
+
+        let repoDir = gitRepoTopLevel ?? rootURL
+        let expectedRoot = rootURL.standardized.path
+        let stagedOnly = !stagedItems.isEmpty
+        let preferredLocale = LocalizationManager.shared.loadedLanguagePluginID.lowercased().contains("zh")
+            ? "zh-CN"
+            : "en"
+
+        gitDraft.isGeneratingCommitMessage = true
+        statusMessage = L10n("status.generatingCommitFormat", config.model)
+
+        Task.detached(priority: .userInitiated) {
+            let diffContext = CommitMessageGenerator.collectDiffContext(
+                in: repoDir,
+                stagedOnly: stagedOnly
+            )
+            do {
+                let generated = try await CommitMessageGenerator.generate(
+                    config: config,
+                    diffContext: diffContext,
+                    preferredLocale: preferredLocale
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.gitDraft.isGeneratingCommitMessage = false
+                    guard self.rootURL.standardized.path == expectedRoot else { return }
+                    self.gitCommitMessage = generated
+                    self.statusMessage = L10n("status.generatedAICommitFormat", config.model)
+                }
+            } catch {
+                let errorDetail = error.localizedDescription
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.gitDraft.isGeneratingCommitMessage = false
+                    guard self.rootURL.standardized.path == expectedRoot else { return }
+                    self.gitCommitMessage = fallbackMessage
+                    self.statusMessage = L10n("status.aiCommitFallbackFormat", errorDetail)
+                }
+            }
+        }
+    }
+
+    private func buildFallbackDraftCommitMessage(targetItems: [GitChangedFileItem]) -> String {
         if targetItems.count == 1, let only = targetItems.first {
             let verb: String
             let prefix: String
@@ -1046,14 +1119,12 @@ extension WorkspaceState {
                 prefix = "chore"
                 verb = "update"
             }
-            gitCommitMessage = "\(prefix): \(verb) \(only.fileName)"
-        } else {
-            let names = targetItems.prefix(2).map(\.fileName).joined(separator: ", ")
-            let suffix = targetItems.count > 2 ? " and \(targetItems.count - 2) more files" : ""
-            let details = targetItems.prefix(8).map { "- \($0.displayStatus): \($0.relativePath)" }.joined(separator: "\n")
-            gitCommitMessage = "chore: update \(names)\(suffix)\n\n\(details)"
+            return "\(prefix): \(verb) \(only.fileName)"
         }
-        statusMessage = L10n("status.generatedDraft")
+        let names = targetItems.prefix(2).map(\.fileName).joined(separator: ", ")
+        let suffix = targetItems.count > 2 ? " and \(targetItems.count - 2) more files" : ""
+        let details = targetItems.prefix(8).map { "- \($0.displayStatus): \($0.relativePath)" }.joined(separator: "\n")
+        return "chore: update \(names)\(suffix)\n\n\(details)"
     }
 
     func performGitRemoteAction(_ action: String) {

@@ -138,8 +138,8 @@ final class MainSplitViewController: NSSplitViewController {
         sidebarVC.safeAreaRegions = []
         sidebarItem = NSSplitViewItem(viewController: sidebarVC)
         sidebarItem.canCollapse = true
-        sidebarItem.minimumThickness = 280
-        sidebarItem.maximumThickness = 480
+        sidebarItem.minimumThickness = 200
+        sidebarItem.maximumThickness = 440
         sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
         sidebarItem.isCollapsed = !workspace.isSidebarVisible
 
@@ -183,7 +183,7 @@ final class MainSplitViewController: NSSplitViewController {
         guard !hasAppliedInitialLayout else { return }
         hasAppliedInitialLayout = true
         if splitView.arrangedSubviews.count > 1 {
-            splitView.setPosition(310, ofDividerAt: 0)
+            splitView.setPosition(244, ofDividerAt: 0)
         }
         if rightSplitController.splitView.arrangedSubviews.count > 1 {
             let totalH = rightSplitController.view.bounds.height
@@ -314,7 +314,7 @@ final class RootIDEViewController: NSViewController {
             statusBarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             statusBarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             statusBarView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            statusBarView.heightAnchor.constraint(equalToConstant: 28),
+            statusBarView.heightAnchor.constraint(equalToConstant: 26),
 
             overlayContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),

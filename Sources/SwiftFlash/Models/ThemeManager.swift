@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreText
 import Foundation
 import SwiftUI
 
@@ -132,20 +133,20 @@ extension ThemePalette {
             return ThemePalette(
                 id: .zedOneDark,
                 isDark: true,
-                backgroundHex: 0x181A1F,
-                sidebarBackgroundHex: 0x1E2127,
-                tabBarBackgroundHex: 0x1B1E23,
-                activeTabBackgroundHex: 0x23272F,
-                statusBarBackgroundHex: 0x1B1E23,
-                gutterBackgroundHex: 0x181A1F,
-                borderHex: 0x2C313A,
-                activeLineBackgroundHex: 0x232730,
+                backgroundHex: 0x21252B,
+                sidebarBackgroundHex: 0x181A1F,
+                tabBarBackgroundHex: 0x16181D,
+                activeTabBackgroundHex: 0x282C34,
+                statusBarBackgroundHex: 0x16181D,
+                gutterBackgroundHex: 0x21252B,
+                borderHex: 0x2E3440,
+                activeLineBackgroundHex: 0x292E38,
                 selectionBackgroundHex: 0x3A4354,
                 cursorHex: 0x528BFF,
                 primaryTextHex: 0xECEFF4,
                 secondaryTextHex: 0xABB2BF,
                 mutedTextHex: 0x6B7280,
-                hoverBackgroundHex: 0x282C34,
+                hoverBackgroundHex: 0x262B33,
                 pillBackgroundHex: 0x2B3A4E,
                 pillTextHex: 0x79C0FF,
                 plainTextHex: 0xABB2BF,
@@ -165,14 +166,14 @@ extension ThemePalette {
             return ThemePalette(
                 id: .zedGruvboxLight,
                 isDark: false,
-                backgroundHex: 0xF2E5BC,
-                sidebarBackgroundHex: 0xEDE0B8,
-                tabBarBackgroundHex: 0xE7DAB0,
-                activeTabBackgroundHex: 0xF2E5BC,
-                statusBarBackgroundHex: 0xE7DAB0,
-                gutterBackgroundHex: 0xF2E5BC,
+                backgroundHex: 0xFBF1C7,
+                sidebarBackgroundHex: 0xEBDBB2,
+                tabBarBackgroundHex: 0xE4D3A5,
+                activeTabBackgroundHex: 0xFBF1C7,
+                statusBarBackgroundHex: 0xE4D3A5,
+                gutterBackgroundHex: 0xFBF1C7,
                 borderHex: 0xD5C4A1,
-                activeLineBackgroundHex: 0xE7D7A9,
+                activeLineBackgroundHex: 0xF2E5BC,
                 selectionBackgroundHex: 0xC9B996,
                 cursorHex: 0x076678,
                 primaryTextHex: 0x282828,
@@ -198,14 +199,14 @@ extension ThemePalette {
             return ThemePalette(
                 id: .zedOneLight,
                 isDark: false,
-                backgroundHex: 0xFAFAFA,
-                sidebarBackgroundHex: 0xF2F3F5,
-                tabBarBackgroundHex: 0xEAECEF,
-                activeTabBackgroundHex: 0xFAFAFA,
-                statusBarBackgroundHex: 0xEAECEF,
-                gutterBackgroundHex: 0xFAFAFA,
-                borderHex: 0xDCDEE3,
-                activeLineBackgroundHex: 0xF0F1F4,
+                backgroundHex: 0xFFFFFF,
+                sidebarBackgroundHex: 0xF0F2F5,
+                tabBarBackgroundHex: 0xE8EBF0,
+                activeTabBackgroundHex: 0xFFFFFF,
+                statusBarBackgroundHex: 0xE8EBF0,
+                gutterBackgroundHex: 0xFFFFFF,
+                borderHex: 0xD8DCE3,
+                activeLineBackgroundHex: 0xF4F6FA,
                 selectionBackgroundHex: 0xD5E2F6,
                 cursorHex: 0x4078F2,
                 primaryTextHex: 0x24292F,
@@ -231,14 +232,14 @@ extension ThemePalette {
             return ThemePalette(
                 id: .tokyoNight,
                 isDark: true,
-                backgroundHex: 0x1A1B26,
+                backgroundHex: 0x1F2335,
                 sidebarBackgroundHex: 0x16161E,
-                tabBarBackgroundHex: 0x16161E,
-                activeTabBackgroundHex: 0x1F2335,
-                statusBarBackgroundHex: 0x16161E,
-                gutterBackgroundHex: 0x1A1B26,
+                tabBarBackgroundHex: 0x13141B,
+                activeTabBackgroundHex: 0x292E42,
+                statusBarBackgroundHex: 0x13141B,
+                gutterBackgroundHex: 0x1F2335,
                 borderHex: 0x292E42,
-                activeLineBackgroundHex: 0x24283B,
+                activeLineBackgroundHex: 0x292E42,
                 selectionBackgroundHex: 0x33467C,
                 cursorHex: 0x7AA2F7,
                 primaryTextHex: 0xC0CAF5,
@@ -265,9 +266,9 @@ extension ThemePalette {
                 id: .catppuccinMocha,
                 isDark: true,
                 backgroundHex: 0x1E1E2E,
-                sidebarBackgroundHex: 0x181825,
-                tabBarBackgroundHex: 0x181825,
-                activeTabBackgroundHex: 0x252538,
+                sidebarBackgroundHex: 0x151521,
+                tabBarBackgroundHex: 0x11111B,
+                activeTabBackgroundHex: 0x262638,
                 statusBarBackgroundHex: 0x11111B,
                 gutterBackgroundHex: 0x1E1E2E,
                 borderHex: 0x313244,
@@ -298,10 +299,10 @@ extension ThemePalette {
                 id: .githubDarkDimmed,
                 isDark: true,
                 backgroundHex: 0x22272E,
-                sidebarBackgroundHex: 0x1C2128,
-                tabBarBackgroundHex: 0x1C2128,
+                sidebarBackgroundHex: 0x181C22,
+                tabBarBackgroundHex: 0x15191F,
                 activeTabBackgroundHex: 0x2D333B,
-                statusBarBackgroundHex: 0x1C2128,
+                statusBarBackgroundHex: 0x15191F,
                 gutterBackgroundHex: 0x22272E,
                 borderHex: 0x373E47,
                 activeLineBackgroundHex: 0x2A3038,
@@ -422,18 +423,25 @@ struct ResolvedThemeColors {
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
 
+    static let claudeSansDisplayName = "Claude Sans"
+    static let systemUIDisplayName = "System UI"
+
     private enum Keys {
         static let themeID = "swiftflash.themeID"
         static let activeThemePluginID = "swiftflash.activeThemePluginID"
         static let editorFontFamily = "swiftflash.editorFontFamily"
+        static let uiFontFamily = "swiftflash.uiFontFamily"
         static let editorFontSize = "swiftflash.editorFontSize"
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
         static let uiFontSize = "swiftflash.uiFontSize"
         static let formatOnSave = "swiftflash.formatOnSave"
         static let showInvisibleCharacters = "swiftflash.showInvisibleCharacters"
+        static let showBreadcrumbs = "swiftflash.showBreadcrumbs"
+        static let showPerformanceStats = "swiftflash.showPerformanceStats"
     }
 
     private static let preferredFontOrder = [
+        claudeSansDisplayName,
         "JetBrains Mono",
         "SF Mono",
         "Menlo",
@@ -445,6 +453,81 @@ final class ThemeManager: ObservableObject {
         "Courier New",
         "System Monospace"
     ]
+
+    private static let preferredUIFontOrder = [
+        "Helvetica Neue",
+        "PingFang SC",
+        "Avenir Next"
+    ]
+
+    private static var hasRegisteredLocalExtraFonts = false
+
+    private static func registerLocalExtraFonts() {
+        guard !hasRegisteredLocalExtraFonts else { return }
+        hasRegisteredLocalExtraFonts = true
+
+        var candidateDirs: [URL] = []
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidateDirs.append(appSupport.appendingPathComponent("SwiftFlash/Fonts", isDirectory: true))
+        }
+        candidateDirs.append(URL(fileURLWithPath: "/Applications/Claude.app/Contents/Resources/fonts", isDirectory: true))
+
+        let fm = FileManager.default
+        for dir in candidateDirs {
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for fileURL in files {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "ttf" || ext == "otf" else { continue }
+                CTFontManagerRegisterFontsForURL(fileURL as CFURL, .process, nil)
+            }
+        }
+    }
+
+    private static func fontManagerWeight(for weight: NSFont.Weight) -> Int {
+        switch weight {
+        case .ultraLight, .thin: return 2
+        case .light: return 3
+        case .regular: return 5
+        case .medium: return 6
+        case .semibold: return 8
+        case .bold: return 9
+        case .heavy, .black: return 11
+        default: return 5
+        }
+    }
+
+    private static func resolveNSFont(family: String, size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont? {
+        let fmWeight = fontManagerWeight(for: weight)
+        let fontManager = NSFontManager.shared
+
+        if family == claudeSansDisplayName {
+            if let nativeClaude = fontManager.font(withFamily: claudeSansDisplayName, traits: [], weight: fmWeight, size: size) {
+                return nativeClaude
+            }
+            if let anthropic = fontManager.font(withFamily: "Anthropic Sans", traits: [], weight: fmWeight, size: size) {
+                return anthropic
+            }
+            return NSFont(name: "AnthropicSansVariable-TextRegular", size: size)
+        }
+
+        if let byFamily = fontManager.font(withFamily: family, traits: [], weight: fmWeight, size: size) {
+            return byFamily
+        }
+        return NSFont(name: family, size: size)
+    }
+
+    static func isFontAvailable(_ family: String) -> Bool {
+        if family == "System Monospace" || family == systemUIDisplayName {
+            return true
+        }
+        return resolveNSFont(family: family, size: 13) != nil
+    }
 
     @Published var currentThemeID: ThemeID {
         didSet {
@@ -474,6 +557,12 @@ final class ThemeManager: ObservableObject {
     @Published var editorFontFamily: String {
         didSet {
             UserDefaults.standard.set(editorFontFamily, forKey: Keys.editorFontFamily)
+        }
+    }
+
+    @Published var uiFontFamily: String {
+        didSet {
+            UserDefaults.standard.set(uiFontFamily, forKey: Keys.uiFontFamily)
         }
     }
 
@@ -522,33 +611,71 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var showBreadcrumbs: Bool {
+        didSet {
+            UserDefaults.standard.set(showBreadcrumbs, forKey: Keys.showBreadcrumbs)
+        }
+    }
+
+    @Published var showPerformanceStats: Bool {
+        didSet {
+            UserDefaults.standard.set(showPerformanceStats, forKey: Keys.showPerformanceStats)
+        }
+    }
+
     private(set) var resolvedColors: ResolvedThemeColors
 
-    /// Lazily enumerates fixed-pitch system fonts on first access (e.g. when opening Settings)
-    /// instead of instantiating hundreds of NSFonts synchronously during app startup.
+    /// Lazily enumerates preferred fonts (including Claude Sans if available locally),
+    /// fixed-pitch system fonts, and remaining installed font families.
     lazy var availableMonospacedFonts: [String] = {
         let fontManager = NSFontManager.shared
         var fontList: [String] = []
         var seen = Set<String>()
 
         for candidate in Self.preferredFontOrder {
-            if candidate == "System Monospace" || NSFont(name: candidate, size: 13) != nil {
-                if seen.insert(candidate).inserted {
-                    fontList.append(candidate)
-                }
+            if Self.isFontAvailable(candidate), seen.insert(candidate).inserted {
+                fontList.append(candidate)
             }
         }
 
-        // Fast query: only inspect fonts matching fixedPitchFontMask instead of all system families.
+        // Fixed-pitch families next
         let fixedPitchPostScriptNames = fontManager.availableFontNames(with: .fixedPitchFontMask) ?? []
-        var discoveredFamilies = Set<String>()
+        var fixedFamilies = Set<String>()
         for psName in fixedPitchPostScriptNames {
-            if let family = NSFont(name: psName, size: 13)?.familyName {
-                discoveredFamilies.insert(family)
+            if let family = NSFont(name: psName, size: 13)?.familyName, !family.hasPrefix(".") {
+                fixedFamilies.insert(family)
             }
         }
-        for family in discoveredFamilies.sorted() where seen.insert(family).inserted {
+        for family in fixedFamilies.sorted() where seen.insert(family).inserted {
             fontList.append(family)
+        }
+
+        // Remaining visible system/registered font families (including proportional fonts like Anthropic Sans)
+        for family in fontManager.availableFontFamilies.sorted() where !family.hasPrefix(".") {
+            if seen.insert(family).inserted {
+                fontList.append(family)
+            }
+        }
+        return fontList
+    }()
+
+    lazy var availableUIFonts: [String] = {
+        let fontManager = NSFontManager.shared
+        var fontList: [String] = [Self.systemUIDisplayName]
+        var seen = Set<String>([Self.systemUIDisplayName])
+
+        if Self.isFontAvailable(Self.claudeSansDisplayName), seen.insert(Self.claudeSansDisplayName).inserted {
+            fontList.append(Self.claudeSansDisplayName)
+        }
+        for candidate in Self.preferredUIFontOrder {
+            if Self.isFontAvailable(candidate), seen.insert(candidate).inserted {
+                fontList.append(candidate)
+            }
+        }
+        for family in fontManager.availableFontFamilies.sorted() where !family.hasPrefix(".") {
+            if seen.insert(family).inserted {
+                fontList.append(family)
+            }
         }
         return fontList
     }()
@@ -565,8 +692,17 @@ final class ThemeManager: ObservableObject {
         if editorFontFamily == "System Monospace" {
             return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }
-        return NSFont(name: editorFontFamily, size: size)
+        return Self.resolveNSFont(family: editorFontFamily, size: size)
             ?? NSFont(name: "SF Mono", size: size)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    func terminalFont(size: CGFloat) -> NSFont {
+        let candidate = editorFont(size: size)
+        if candidate.isFixedPitch {
+            return candidate
+        }
+        return NSFont(name: "SF Mono", size: size)
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
@@ -574,13 +710,38 @@ final class ThemeManager: ObservableObject {
         if editorFontFamily == "System Monospace" {
             return .system(size: size, design: .monospaced)
         }
-        if let nsFont = NSFont(name: editorFontFamily, size: size) {
+        if let nsFont = Self.resolveNSFont(family: editorFontFamily, size: size) {
             return Font(nsFont)
         }
         return .system(size: size, design: .monospaced)
     }
 
+    func uiSwiftUIFont(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        if uiFontFamily == Self.systemUIDisplayName {
+            return .system(size: size, weight: weight)
+        }
+        let nsWeight: NSFont.Weight = {
+            switch weight {
+            case .ultraLight: return .ultraLight
+            case .thin: return .thin
+            case .light: return .light
+            case .regular: return .regular
+            case .medium: return .medium
+            case .semibold: return .semibold
+            case .bold: return .bold
+            case .heavy: return .heavy
+            case .black: return .black
+            default: return .regular
+            }
+        }()
+        if let nsFont = Self.resolveNSFont(family: uiFontFamily, size: size, weight: nsWeight) {
+            return Font(nsFont)
+        }
+        return .system(size: size, weight: weight)
+    }
+
     private init() {
+        Self.registerLocalExtraFonts()
         let defaults = UserDefaults.standard
         let initialTheme: ThemeID
         if let savedTheme = defaults.string(forKey: Keys.themeID),
@@ -594,7 +755,7 @@ final class ThemeManager: ObservableObject {
         self.resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: initialTheme))
 
         if let savedFamily = defaults.string(forKey: Keys.editorFontFamily),
-           savedFamily == "System Monospace" || NSFont(name: savedFamily, size: 13) != nil {
+           Self.isFontAvailable(savedFamily) {
             self.editorFontFamily = savedFamily
         } else if NSFont(name: "JetBrains Mono", size: 13) != nil {
             self.editorFontFamily = "JetBrains Mono"
@@ -602,8 +763,15 @@ final class ThemeManager: ObservableObject {
             self.editorFontFamily = "SF Mono"
         } else {
             self.editorFontFamily = Self.preferredFontOrder.first(where: {
-                $0 == "System Monospace" || NSFont(name: $0, size: 13) != nil
+                $0 != Self.claudeSansDisplayName && Self.isFontAvailable($0)
             }) ?? "System Monospace"
+        }
+
+        if let savedUIFamily = defaults.string(forKey: Keys.uiFontFamily),
+           Self.isFontAvailable(savedUIFamily) {
+            self.uiFontFamily = savedUIFamily
+        } else {
+            self.uiFontFamily = Self.systemUIDisplayName
         }
 
         let savedSize = defaults.double(forKey: Keys.editorFontSize)
@@ -617,6 +785,8 @@ final class ThemeManager: ObservableObject {
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
+        self.showBreadcrumbs = defaults.object(forKey: Keys.showBreadcrumbs) as? Bool ?? true
+        self.showPerformanceStats = defaults.bool(forKey: Keys.showPerformanceStats)
         reloadInstalledThemePlugins()
     }
 
