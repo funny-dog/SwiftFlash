@@ -570,6 +570,53 @@ final class Phase4LSPAndRefactorTests: XCTestCase {
         XCTAssertFalse(manager2.isPluginEnabled(id: "com.test.demo"))
     }
 
+    @MainActor
+    func testReinstallingDisabledLanguagePackReenablesAndSelectsIt() throws {
+        let root = try makeTempDir(prefix: "sf-lang-plugins")
+        let work = try makeTempDir(prefix: "sf-lang-pkg")
+        let previousSelected = LocalizationManager.shared.selectedLanguagePluginID
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer {
+            LocalizationManager.shared.selectLanguagePlugin(id: previousSelected)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: work)
+        }
+
+        let manager = PluginManager(pluginsDirectory: root, userDefaults: defaults)
+        let pkgDir = work.appendingPathComponent("com.test.lang.zh", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        let manifest = """
+        {"schemaVersion":1,"id":"com.test.lang.zh","name":"Chinese","version":"1.0.0","type":"language","contributes":{"localization":{"languageCode":"zh-CN","nativeName":"简体中文","stringsFile":"strings.json"}}}
+        """
+        try manifest.write(to: pkgDir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "{}".write(to: pkgDir.appendingPathComponent("strings.json"), atomically: true, encoding: .utf8)
+        let zipURL = work.appendingPathComponent("lang.zip")
+        try makeZipArchive(of: pkgDir, to: zipURL)
+        let zipData = try Data(contentsOf: zipURL)
+
+        let firstInstall = manager.installPluginArchiveData(zipData, expectedID: "com.test.lang.zh", activateIfLanguage: true)
+        XCTAssertEqual(try firstInstall.get().id, "com.test.lang.zh")
+        XCTAssertEqual(LocalizationManager.shared.selectedLanguagePluginID, "com.test.lang.zh")
+
+        // Disabling clears selection, keeps plugin in allInstalledLanguagePlugins, and hides it from enabled list.
+        manager.setPluginEnabled(id: "com.test.lang.zh", enabled: false)
+        XCTAssertFalse(manager.isPluginEnabled(id: "com.test.lang.zh"))
+        XCTAssertEqual(LocalizationManager.shared.selectedLanguagePluginID, LocalizationManager.builtInEnglishID)
+        XCTAssertTrue(manager.installedLanguagePlugins.isEmpty)
+        XCTAssertEqual(manager.allInstalledLanguagePlugins.map(\.id), ["com.test.lang.zh"])
+
+        // Reinstalling with activateIfLanguage: true must clear the disabled flag (persisted) and re-select it.
+        let reinstall = manager.installPluginArchiveData(zipData, expectedID: "com.test.lang.zh", activateIfLanguage: true)
+        XCTAssertEqual(try reinstall.get().id, "com.test.lang.zh")
+        XCTAssertTrue(manager.isPluginEnabled(id: "com.test.lang.zh"))
+        XCTAssertEqual(LocalizationManager.shared.selectedLanguagePluginID, "com.test.lang.zh")
+        XCTAssertEqual(manager.installedLanguagePlugins.map(\.id), ["com.test.lang.zh"])
+
+        let reloaded = PluginManager(pluginsDirectory: root, userDefaults: defaults)
+        XCTAssertTrue(reloaded.isPluginEnabled(id: "com.test.lang.zh"))
+    }
+
     // MARK: - Mock Stdio LSP Server End-to-End Protocol Test
 
     func testMockLSPServerNegotiationAndCapabilities() async throws {

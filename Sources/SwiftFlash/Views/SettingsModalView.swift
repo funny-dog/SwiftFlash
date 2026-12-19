@@ -1426,6 +1426,7 @@ struct ThemeAndFontSettingsModalView: View {
         let id: String
         let displayName: String
         let isInstalled: Bool
+        let isEnabled: Bool
         let remoteEntry: RemotePluginEntry?
     }
 
@@ -1433,13 +1434,14 @@ struct ThemeAndFontSettingsModalView: View {
         var options: [LanguageDropdownOption] = []
         var seenIDs = Set<String>()
 
-        for installed in pluginManager.installedLanguagePlugins {
+        for installed in pluginManager.allInstalledLanguagePlugins {
             let name = installed.manifest.contributes?.localization?.nativeName ?? installed.manifest.name
             let remote = pluginManager.remoteLanguagePlugins.first { $0.id == installed.id }
             options.append(LanguageDropdownOption(
                 id: installed.id,
                 displayName: name,
                 isInstalled: true,
+                isEnabled: pluginManager.isPluginEnabled(id: installed.id),
                 remoteEntry: remote
             ))
             seenIDs.insert(installed.id)
@@ -1451,6 +1453,7 @@ struct ThemeAndFontSettingsModalView: View {
                 id: remote.id,
                 displayName: name,
                 isInstalled: false,
+                isEnabled: false,
                 remoteEntry: remote
             ))
             seenIDs.insert(remote.id)
@@ -1471,7 +1474,7 @@ struct ThemeAndFontSettingsModalView: View {
         if id.isEmpty {
             return L10n("settings.language.builtinEnglish")
         }
-        if let installed = pluginManager.installedLanguagePlugins.first(where: { $0.id == id }) {
+        if let installed = pluginManager.allInstalledLanguagePlugins.first(where: { $0.id == id }) {
             return installed.manifest.contributes?.localization?.nativeName ?? installed.manifest.name
         }
         return id
@@ -1505,6 +1508,9 @@ struct ThemeAndFontSettingsModalView: View {
                                 Button {
                                     if option.isInstalled {
                                         pendingInstallEntry = nil
+                                        if !option.isEnabled {
+                                            pluginManager.setPluginEnabled(id: option.id, enabled: true)
+                                        }
                                         localizationManager.selectLanguagePlugin(id: option.id)
                                     } else if let remote = option.remoteEntry {
                                         pluginManager.registryError = nil
@@ -1513,9 +1519,13 @@ struct ThemeAndFontSettingsModalView: View {
                                 } label: {
                                     HStack {
                                         if option.isInstalled {
-                                            Text(option.displayName)
-                                            if localizationManager.selectedLanguagePluginID == option.id && pendingInstallEntry == nil {
-                                                Image(systemName: "checkmark")
+                                            if option.isEnabled {
+                                                Text(option.displayName)
+                                                if localizationManager.selectedLanguagePluginID == option.id && pendingInstallEntry == nil {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            } else {
+                                                Text("\(option.displayName) (\(L10n("settings.lsp.state.disabled")))")
                                             }
                                         } else {
                                             Text(L10n("settings.language.installOptionSuffix", option.displayName))

@@ -403,12 +403,13 @@ final class PluginManager: ObservableObject {
                 expectedID: expectedID,
                 pluginsRoot: pluginsRootDirectory
             )
+            let shouldActivateLanguage = activateIfLanguage && manifest.type == .language
             pluginErrors.removeValue(forKey: expectedID)
-            if wasEnabled {
-                disabledPluginIDs.remove(expectedID)
+            if shouldActivateLanguage && disabledPluginIDs.remove(expectedID) != nil {
+                userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
             }
             reloadInstalledPlugins()
-            if activateIfLanguage && manifest.type == .language && wasEnabled {
+            if shouldActivateLanguage {
                 LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
             } else if manifest.type == .theme && wasEnabled {
                 ThemeManager.shared.reloadInstalledThemePlugins()
@@ -473,10 +474,14 @@ final class PluginManager: ObservableObject {
             let manifest = try await Task.detached(priority: .userInitiated) {
                 try Self.stageAndInstallZip(data: archiveData, expectedID: expectedID, pluginsRoot: targetRoot)
             }.value
+            let shouldActivateLanguage = activateIfLanguage && manifest.type == .language
             pluginErrors.removeValue(forKey: expectedID)
+            if shouldActivateLanguage && disabledPluginIDs.remove(expectedID) != nil {
+                userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
+            }
             reloadInstalledPlugins()
 
-            if activateIfLanguage && manifest.type == .language && wasEnabled {
+            if shouldActivateLanguage {
                 LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
             } else if manifest.type == .theme && wasEnabled {
                 ThemeManager.shared.reloadInstalledThemePlugins()
