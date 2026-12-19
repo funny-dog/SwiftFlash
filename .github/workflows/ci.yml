@@ -1,13 +1,23 @@
 name: CI
 
-# 在推送 main / 发版 Tag (v*)、Pull Request 或手动分发时运行完整 CI。
+# 在推送 main、Pull Request 或手动分发时运行并行 CI（发版 tag 均指向 main，避免重复触发）。
 on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'website/**'
+      - '.gitignore'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'website/**'
+      - '.gitignore'
+      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
@@ -19,11 +29,47 @@ concurrency:
 
 jobs:
   test:
+    name: 单元测试与静态校验
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: 工具链版本
-        run: swift --version
-      - name: 运行完整 CI 检查
-        run: bash scripts/ci.sh
+        id: swift
+        run: |
+          swift --version
+          echo "key=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: 缓存 SwiftPM 依赖与 Debug 编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-debug-${{ steps.swift.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Vendor/**') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-debug-${{ steps.swift.outputs.key }}-
+      - name: 运行单元测试与静态校验
+        run: bash scripts/ci.sh --test-only
+
+  build-release:
+    name: Release 编译校验
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 工具链版本
+        id: swift
+        run: |
+          swift --version
+          echo "key=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: 缓存 SwiftPM 依赖与 Release 编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-release-${{ steps.swift.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Vendor/**') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-release-${{ steps.swift.outputs.key }}-
+      - name: 编译 Release 版本
+        run: bash scripts/ci.sh --release-only

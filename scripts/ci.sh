@@ -4,16 +4,32 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-echo "=== [CI] 1. 运行单元测试 (swift test) ==="
-swift test
+MODE="all"
+case "${1:-all}" in
+  all|--all) MODE="all" ;;
+  --test-only) MODE="test" ;;
+  --release-only) MODE="release" ;;
+  *)
+    echo "用法：bash scripts/ci.sh [--all | --test-only | --release-only]" >&2
+    exit 1
+    ;;
+esac
 
-echo "=== [CI] 2. 编译 Release 版本 (swift build -c release) ==="
-swift build -c release
+run_tests() {
+  echo "=== [CI] 1. 运行单元测试 (swift test) ==="
+  swift test
+}
 
-echo "=== [CI] 3. 校验 Plist 与 Entitlements ==="
-plutil -lint Resources/Info.plist Resources/SwiftFlash.entitlements
+run_release_build() {
+  echo "=== [CI] 2. 编译 Release 版本 (swift build -c release) ==="
+  swift build -c release
+}
 
-python3 - <<'PY'
+run_static_checks() {
+  echo "=== [CI] 3. 校验 Plist 与 Entitlements ==="
+  plutil -lint Resources/Info.plist Resources/SwiftFlash.entitlements
+
+  python3 - <<'PY'
 import plistlib
 import re
 from pathlib import Path
@@ -53,8 +69,24 @@ assert "swiftflash" in url_schemes, "CFBundleURLTypes 缺少 swiftflash scheme"
 print(f"Info.plist 校验通过：v{version} (build {build}), bundle_id={bundle_id}")
 PY
 
-echo "=== [CI] 4. 校验 Shell 脚本语法 ==="
-for script in scripts/*.sh; do
-  bash -n "$script"
-done
-echo "脚本语法校验通过"
+  echo "=== [CI] 4. 校验 Shell 脚本语法 ==="
+  for script in scripts/*.sh; do
+    bash -n "$script"
+  done
+  echo "脚本语法校验通过"
+}
+
+case "$MODE" in
+  all)
+    run_tests
+    run_release_build
+    run_static_checks
+    ;;
+  test)
+    run_tests
+    run_static_checks
+    ;;
+  release)
+    run_release_build
+    ;;
+esac
