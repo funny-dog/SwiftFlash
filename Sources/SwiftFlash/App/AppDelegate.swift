@@ -180,6 +180,11 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         persistWindowGeometry()
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        guard !hasShutDown, window.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+        workspace.handleWindowFocusLost()
+    }
+
     func windowDidMove(_ notification: Notification) {
         persistWindowGeometry()
     }

@@ -11,6 +11,14 @@ enum WindowLayoutStyle: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum AutoSaveMode: String, CaseIterable, Identifiable, Sendable {
+    case off = "off"
+    case afterDelay = "afterDelay"
+    case onFocusChange = "onFocusChange"
+
+    var id: String { rawValue }
+}
+
 // MARK: - Theme Identifiers
 
 enum ThemeID: String, CaseIterable, Identifiable, Sendable {
@@ -20,6 +28,10 @@ enum ThemeID: String, CaseIterable, Identifiable, Sendable {
     case tokyoNight = "Tokyo Night"
     case catppuccinMocha = "Catppuccin Mocha"
     case githubDarkDimmed = "GitHub Dark Dimmed"
+    case parchmentLight = "Parchment Light"
+    case terracottaDark = "Terracotta Dark"
+    case porcelainLight = "Porcelain Light"
+    case graphiteDark = "Graphite Dark"
 
     var id: String { rawValue }
 
@@ -345,6 +357,138 @@ extension ThemePalette {
                 attributeHex: 0xF47067,
                 operatorHex: 0x6CB6FF
             )
+
+        case .parchmentLight:
+            return ThemePalette(
+                id: .parchmentLight,
+                isDark: false,
+                backgroundHex: 0xFAF9F5,
+                sidebarBackgroundHex: 0xF2F0E8,
+                tabBarBackgroundHex: 0xEBE8DE,
+                activeTabBackgroundHex: 0xFFFFFF,
+                statusBarBackgroundHex: 0xEBE8DE,
+                gutterBackgroundHex: 0xFAF9F5,
+                borderHex: 0xE5E4E1,
+                activeLineBackgroundHex: 0xF3F1EA,
+                selectionBackgroundHex: 0xEEDBD2,
+                cursorHex: 0xB65533,
+                primaryTextHex: 0x141413,
+                secondaryTextHex: 0x4A4741,
+                mutedTextHex: 0x6B6860,
+                hoverBackgroundHex: 0xEEEEEA,
+                pillBackgroundHex: 0xF0E2DA,
+                pillTextHex: 0x9E4425,
+                plainTextHex: 0x141413,
+                gutterTextHex: 0x9B978E,
+                gutterActiveTextHex: 0x3E3B35,
+                keywordHex: 0xB65533,
+                typeNameHex: 0x8A5D1F,
+                functionHex: 0x2B5B84,
+                stringHex: 0x466B4D,
+                commentHex: 0x7F7B72,
+                numberHex: 0x9E4425,
+                attributeHex: 0x7A4E82,
+                operatorHex: 0x2D6A68
+            )
+
+        case .terracottaDark:
+            return ThemePalette(
+                id: .terracottaDark,
+                isDark: true,
+                backgroundHex: 0x1C1B19,
+                sidebarBackgroundHex: 0x151412,
+                tabBarBackgroundHex: 0x12110F,
+                activeTabBackgroundHex: 0x262522,
+                statusBarBackgroundHex: 0x12110F,
+                gutterBackgroundHex: 0x1C1B19,
+                borderHex: 0x2E2D2B,
+                activeLineBackgroundHex: 0x242320,
+                selectionBackgroundHex: 0x493128,
+                cursorHex: 0xD97757,
+                primaryTextHex: 0xF2EFE9,
+                secondaryTextHex: 0xCFCAC0,
+                mutedTextHex: 0xA39E93,
+                hoverBackgroundHex: 0x2A2927,
+                pillBackgroundHex: 0x3A2A23,
+                pillTextHex: 0xE58B6D,
+                plainTextHex: 0xF2EFE9,
+                gutterTextHex: 0x6E6A61,
+                gutterActiveTextHex: 0xDFDAD0,
+                keywordHex: 0xD97757,
+                typeNameHex: 0xE5C07B,
+                functionHex: 0x8AB4D0,
+                stringHex: 0x9AB88E,
+                commentHex: 0x858076,
+                numberHex: 0xE58B6D,
+                attributeHex: 0xC89ECA,
+                operatorHex: 0x80B5A9
+            )
+
+        case .porcelainLight:
+            return ThemePalette(
+                id: .porcelainLight,
+                isDark: false,
+                backgroundHex: 0xFFFFFF,
+                sidebarBackgroundHex: 0xF5F5F7,
+                tabBarBackgroundHex: 0xECECEF,
+                activeTabBackgroundHex: 0xFFFFFF,
+                statusBarBackgroundHex: 0xECECEF,
+                gutterBackgroundHex: 0xFFFFFF,
+                borderHex: 0xE2E2E7,
+                activeLineBackgroundHex: 0xF4F7FC,
+                selectionBackgroundHex: 0xCCE2FF,
+                cursorHex: 0x007AFF,
+                primaryTextHex: 0x1D1D1F,
+                secondaryTextHex: 0x515154,
+                mutedTextHex: 0x75757A,
+                hoverBackgroundHex: 0xE8E8ED,
+                pillBackgroundHex: 0xE3EFFF,
+                pillTextHex: 0x005EC4,
+                plainTextHex: 0x1D1D1F,
+                gutterTextHex: 0x98989D,
+                gutterActiveTextHex: 0x1D1D1F,
+                keywordHex: 0xAD3DA4,
+                typeNameHex: 0x3E8087,
+                functionHex: 0x0F68A0,
+                stringHex: 0xC41A16,
+                commentHex: 0x6C7986,
+                numberHex: 0x1C00CF,
+                attributeHex: 0x804FB8,
+                operatorHex: 0x4B5563
+            )
+
+        case .graphiteDark:
+            return ThemePalette(
+                id: .graphiteDark,
+                isDark: true,
+                backgroundHex: 0x1E1E20,
+                sidebarBackgroundHex: 0x161618,
+                tabBarBackgroundHex: 0x121214,
+                activeTabBackgroundHex: 0x28282B,
+                statusBarBackgroundHex: 0x121214,
+                gutterBackgroundHex: 0x1E1E20,
+                borderHex: 0x323236,
+                activeLineBackgroundHex: 0x26262A,
+                selectionBackgroundHex: 0x244369,
+                cursorHex: 0x0A84FF,
+                primaryTextHex: 0xF5F5F7,
+                secondaryTextHex: 0xC4C4CA,
+                mutedTextHex: 0x8A8A93,
+                hoverBackgroundHex: 0x2A2A2E,
+                pillBackgroundHex: 0x1C3554,
+                pillTextHex: 0x6CB4FF,
+                plainTextHex: 0xE5E5EA,
+                gutterTextHex: 0x5E5E66,
+                gutterActiveTextHex: 0xE5E5EA,
+                keywordHex: 0xFC5FA3,
+                typeNameHex: 0xD0A8FF,
+                functionHex: 0x5DD8FF,
+                stringHex: 0xFC6A5D,
+                commentHex: 0x7F8A96,
+                numberHex: 0xD0BF69,
+                attributeHex: 0xFD8F3F,
+                operatorHex: 0x67B7A4
+            )
         }
     }
 }
@@ -422,17 +566,20 @@ struct ResolvedThemeColors {
         self.attribute = NSColor(hex: palette.attributeHex)
         self.operatorColor = NSColor(hex: palette.operatorHex)
 
-        self.tokenColorLookup = [
-            palette.plainTextHex: plainText,
-            palette.keywordHex: keyword,
-            palette.typeNameHex: typeName,
-            palette.functionHex: function,
-            palette.stringHex: string,
-            palette.commentHex: comment,
-            palette.numberHex: number,
-            palette.attributeHex: attribute,
-            palette.operatorHex: operatorColor
-        ]
+        self.tokenColorLookup = Dictionary(
+            [
+                (palette.plainTextHex, plainText),
+                (palette.keywordHex, keyword),
+                (palette.typeNameHex, typeName),
+                (palette.functionHex, function),
+                (palette.stringHex, string),
+                (palette.commentHex, comment),
+                (palette.numberHex, number),
+                (palette.attributeHex, attribute),
+                (palette.operatorHex, operatorColor)
+            ],
+            uniquingKeysWith: { first, _ in first }
+        )
     }
 }
 
@@ -456,6 +603,8 @@ final class ThemeManager: ObservableObject {
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
         static let uiFontSize = "swiftflash.uiFontSize"
         static let formatOnSave = "swiftflash.formatOnSave"
+        static let autoSaveMode = "swiftflash.autoSaveMode"
+        static let autoSaveDelay = "swiftflash.autoSaveDelay"
         static let showInvisibleCharacters = "swiftflash.showInvisibleCharacters"
         static let showBreadcrumbs = "swiftflash.showBreadcrumbs"
         static let showPerformanceStats = "swiftflash.showPerformanceStats"
@@ -632,6 +781,23 @@ final class ThemeManager: ObservableObject {
     @Published var formatOnSave: Bool {
         didSet {
             UserDefaults.standard.set(formatOnSave, forKey: Keys.formatOnSave)
+        }
+    }
+
+    @Published var autoSaveMode: AutoSaveMode {
+        didSet {
+            UserDefaults.standard.set(autoSaveMode.rawValue, forKey: Keys.autoSaveMode)
+        }
+    }
+
+    @Published var autoSaveDelay: Double {
+        didSet {
+            let clamped = min(max(autoSaveDelay, 0.5), 30.0)
+            if clamped != autoSaveDelay {
+                autoSaveDelay = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Keys.autoSaveDelay)
         }
     }
 
@@ -829,6 +995,17 @@ final class ThemeManager: ObservableObject {
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 14.0
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
+        if let savedAutoSave = defaults.string(forKey: Keys.autoSaveMode),
+           let parsedAutoSave = AutoSaveMode(rawValue: savedAutoSave) {
+            self.autoSaveMode = parsedAutoSave
+        } else {
+            self.autoSaveMode = .afterDelay
+        }
+        if let savedDelay = defaults.object(forKey: Keys.autoSaveDelay) as? Double {
+            self.autoSaveDelay = min(max(savedDelay, 0.5), 30.0)
+        } else {
+            self.autoSaveDelay = 1.0
+        }
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
         self.showBreadcrumbs = defaults.object(forKey: Keys.showBreadcrumbs) as? Bool ?? true
         self.showPerformanceStats = defaults.bool(forKey: Keys.showPerformanceStats)

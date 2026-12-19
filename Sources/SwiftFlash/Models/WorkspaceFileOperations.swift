@@ -857,13 +857,84 @@ extension WorkspaceState {
         }
     }
 
+    private func isEligibleForAutoSave(_ tab: EditorTab) -> Bool {
+        guard tab.virtualKey == nil,
+              tab.url != nil,
+              tab.isDirty,
+              !tab.hasExternalConflict else {
+            return false
+        }
+        return true
+    }
+
+    func cancelAutoSave(for tabID: UUID) {
+        autoSaveTasks[tabID]?.cancel()
+        autoSaveTasks.removeValue(forKey: tabID)
+    }
+
+    func cancelAllAutoSaves() {
+        for task in autoSaveTasks.values {
+            task.cancel()
+        }
+        autoSaveTasks.removeAll()
+    }
+
+    func scheduleAutoSave(for tabID: UUID, overrideDelay: Double? = nil) {
+        cancelAutoSave(for: tabID)
+        guard ThemeManager.shared.autoSaveMode == .afterDelay,
+              let tab = openTabs.first(where: { $0.id == tabID }),
+              isEligibleForAutoSave(tab) else {
+            return
+        }
+        let delay = max(0.05, overrideDelay ?? ThemeManager.shared.autoSaveDelay)
+        let nanoseconds = UInt64(delay * 1_000_000_000)
+        autoSaveTasks[tabID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            self.autoSaveTasks.removeValue(forKey: tabID)
+            guard ThemeManager.shared.autoSaveMode == .afterDelay else { return }
+            self.autoSaveTabIfNeeded(id: tabID)
+        }
+    }
+
     @discardableResult
-    private func saveTab(at idx: Int) -> Bool {
+    func autoSaveTabIfNeeded(id: UUID) -> Bool {
+        guard let idx = openTabs.firstIndex(where: { $0.id == id }),
+              isEligibleForAutoSave(openTabs[idx]) else {
+            return false
+        }
+        return saveTab(at: idx, silent: true)
+    }
+
+    func autoSaveAllDirtyTabs() {
+        let eligibleIDs = openTabs.filter(isEligibleForAutoSave).map(\.id)
+        for tabID in eligibleIDs {
+            autoSaveTabIfNeeded(id: tabID)
+        }
+    }
+
+    func handleWindowFocusLost() {
+        guard ThemeManager.shared.autoSaveMode == .onFocusChange else { return }
+        autoSaveAllDirtyTabs()
+    }
+
+    @discardableResult
+    private func saveTab(at idx: Int, silent: Bool = false) -> Bool {
         guard openTabs.indices.contains(idx) else { return false }
         var tab = openTabs[idx]
+        cancelAutoSave(for: tab.id)
         if tab.virtualKey != nil {
-            statusMessage = L10n(tab.isMarkdownPreview ? "editor.markdown.previewReadOnly" : "status.diffReadOnly")
+            if !silent {
+                statusMessage = L10n(tab.isMarkdownPreview ? "editor.markdown.previewReadOnly" : "status.diffReadOnly")
+            }
             return false
+        }
+        if silent {
+            guard isEligibleForAutoSave(tab),
+                  let existingURL = tab.url,
+                  FileManager.default.fileExists(atPath: existingURL.standardized.path) else {
+                return false
+            }
         }
 
         let wasNewFile = (tab.url == nil)
@@ -880,6 +951,7 @@ extension WorkspaceState {
 
         guard let targetURL = tab.url else { return false }
         if !wasNewFile && tab.hasExternalConflict {
+            guard !silent else { return false }
             let alert = NSAlert()
             alert.messageText = L10n("alert.saveChanges.titleFormat", tab.title)
             alert.informativeText = L10n("alert.saveChanges.message")
@@ -889,7 +961,9 @@ extension WorkspaceState {
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
         guard let encoded = Self.encodeText(tab.content, encoding: tab.encoding) else {
-            statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+            if !silent {
+                statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+            }
             return false
         }
         do {
@@ -898,7 +972,9 @@ extension WorkspaceState {
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
             tab.replaceBufferAndMarkSaved(tab.content)
             openTabs[idx] = tab
-            statusMessage = L10n("status.savedFileFormat", tab.title, elapsedMs)
+            statusMessage = silent
+                ? L10n("status.autoSavedFileFormat", tab.title)
+                : L10n("status.savedFileFormat", tab.title, elapsedMs)
             if isProductionDefaults {
                 if wasNewFile {
                     connectTabToLSP(tab)

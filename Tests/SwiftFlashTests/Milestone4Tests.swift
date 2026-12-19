@@ -62,6 +62,70 @@ final class Milestone4Tests: XCTestCase {
     }
 
     @MainActor
+    func testAllBuiltInThemesAndDuplicateTokenHexesResolveWithoutCrash() throws {
+        for themeID in ThemeID.allCases {
+            let palette = ThemePalette.palette(for: themeID)
+            let resolved = ResolvedThemeColors(palette: palette)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.plainTextHex], resolved.plainText)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.keywordHex], resolved.keyword)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.typeNameHex], resolved.typeName)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.functionHex], resolved.function)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.stringHex], resolved.string)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.commentHex], resolved.comment)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.numberHex], resolved.number)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.attributeHex], resolved.attribute)
+            XCTAssertEqual(resolved.tokenColorLookup[palette.operatorHex], resolved.operatorColor)
+        }
+
+        let duplicateThemeJSON = """
+        {
+          "name": "Duplicate Slots",
+          "isDark": true,
+          "colors": {
+            "keyword": "#F47067",
+            "attribute": "#F47067",
+            "number": "#6CB6FF",
+            "operator": "#6CB6FF"
+          }
+        }
+        """
+        let schema = try JSONDecoder().decode(CustomThemeJSONSchema.self, from: Data(duplicateThemeJSON.utf8))
+        let resolvedCustom = ResolvedThemeColors(palette: schema.makePalette())
+        XCTAssertNotNil(resolvedCustom.tokenColorLookup[0xF47067])
+        XCTAssertNotNil(resolvedCustom.tokenColorLookup[0x6CB6FF])
+
+        let manager = ThemeManager.shared
+        let originalTheme = manager.currentThemeID
+        let originalPlugin = manager.activeThemePluginID
+        defer {
+            manager.currentThemeID = originalTheme
+            manager.activeThemePluginID = originalPlugin
+        }
+        manager.selectBuiltInTheme(.githubDarkDimmed)
+        XCTAssertEqual(manager.currentThemeID, .githubDarkDimmed)
+        XCTAssertNil(manager.activeThemePluginID)
+        XCTAssertEqual(manager.resolvedColors.palette.id, .githubDarkDimmed)
+
+        // Verify newly added warm editorial & minimalist neutral themes and brand-free naming.
+        let forbiddenTokens = ["claude", "anthropic", "apple", "xcode", "cupertino", "macos"]
+        for themeID in ThemeID.allCases {
+            let lowered = themeID.rawValue.lowercased()
+            for token in forbiddenTokens {
+                XCTAssertFalse(lowered.contains(token), "Theme name '\(themeID.rawValue)' should avoid branded token '\(token)'")
+            }
+        }
+        XCTAssertFalse(ThemePalette.palette(for: .parchmentLight).isDark)
+        XCTAssertTrue(ThemePalette.palette(for: .terracottaDark).isDark)
+        XCTAssertFalse(ThemePalette.palette(for: .porcelainLight).isDark)
+        XCTAssertTrue(ThemePalette.palette(for: .graphiteDark).isDark)
+        for themeID in [ThemeID.parchmentLight, .terracottaDark, .porcelainLight, .graphiteDark] {
+            manager.selectBuiltInTheme(themeID)
+            XCTAssertEqual(manager.currentThemeID, themeID)
+            XCTAssertEqual(manager.resolvedColors.palette.id, themeID)
+        }
+    }
+
+    @MainActor
     func testCustomLanguagesJSONDrivesSyntaxHighlightingAndStdioLSP() throws {
         let dir = try makeTempDir("m4-t41-langs")
         defer {

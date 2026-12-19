@@ -13,16 +13,11 @@ struct LSPSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n("settings.lsp.subtitle"))
-                        .font(.system(size: 11.5))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                    Text(L10n("settings.lsp.storageHintFormat", LSPStorage.rootDirectory.path))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                Text(L10n("settings.lsp.storageHintFormat", LSPStorage.rootDirectory.path))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
                 Spacer()
 
@@ -31,19 +26,15 @@ struct LSPSettingsView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text(L10n("settings.lsp.rescan"))
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color(nsColor: ZedTheme.background))
-                    .cornerRadius(6)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-                    )
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(Capsule().fill(Color(nsColor: SettingsPalette.dropdownFill)))
+                    .overlay(Capsule().strokeBorder(Color(nsColor: SettingsPalette.fieldBorder), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -152,18 +143,20 @@ struct LSPSettingsView: View {
                 .padding(.top, 2)
             }
         }
-        .padding(10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(nsColor: ZedTheme.background))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: SettingsPalette.card))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                    Color(nsColor: isMatched ? ZedTheme.function : ZedTheme.border),
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    Color(nsColor: isMatched ? SettingsPalette.accent.withAlphaComponent(0.65) : SettingsPalette.border),
                     lineWidth: isMatched ? 1.5 : 1
                 )
         )
+        .shadow(color: Color(nsColor: SettingsPalette.cardShadow), radius: 3, y: 1)
     }
 
     @ViewBuilder
@@ -270,12 +263,12 @@ struct LSPSettingsView: View {
                 Task { await lspManager.installServer(id: def.id) }
             } label: {
                 Text(installButtonLabel(for: def))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Color(nsColor: ZedTheme.pillText))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4.5)
-                    .background(Color(nsColor: ZedTheme.pillBackground))
-                    .cornerRadius(5)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(Color(nsColor: SettingsPalette.accentText))
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(Capsule().fill(Color(nsColor: SettingsPalette.selectionFill)))
+                    .overlay(Capsule().strokeBorder(Color(nsColor: SettingsPalette.accent.withAlphaComponent(0.32)), lineWidth: 1))
             }
             .buttonStyle(.plain)
         }

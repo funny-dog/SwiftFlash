@@ -337,14 +337,21 @@ struct WorkspaceOverlayHostView: View {
                 }
 
             case .settings:
-                ZStack {
-                    Color.black.opacity(ZedTheme.isDark ? 0.42 : 0.22)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            workspace.dismissOverlay()
-                        }
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black.opacity(ZedTheme.isDark ? 0.42 : 0.22)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                workspace.dismissOverlay()
+                            }
 
-                    ThemeAndFontSettingsModalView(workspace: workspace)
+                        ThemeAndFontSettingsModalView(workspace: workspace)
+                            .frame(
+                                width: min(840, max(620, geo.size.width - 48)),
+                                height: min(620, max(440, geo.size.height - 48))
+                            )
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
         }

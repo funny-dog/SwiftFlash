@@ -202,6 +202,9 @@ final class WorkspaceState: ObservableObject {
     // Find & Replace, Diagnostics, References, Symbols, Navigation, Bottom Panel & Task Runner
     enum SettingsSection: String, CaseIterable, Sendable {
         case appearance
+        case editor
+        case typography
+        case commitAI
         case languageServers
     }
 
@@ -345,6 +348,7 @@ final class WorkspaceState: ObservableObject {
     var searchTask: Task<Void, Never>?
     var gitMetadataTask: Task<Void, Never>?
     var symbolsTask: Task<Void, Never>?
+    var autoSaveTasks: [UUID: Task<Void, Never>] = [:]
     private var hasLoadedWorkspaceTree = false
     private var isNavigatingHistory = false
     private var fileWatcher: WorkspaceFileWatcher?
@@ -525,6 +529,7 @@ final class WorkspaceState: ObservableObject {
         searchTask?.cancel()
         gitMetadataTask?.cancel()
         symbolsTask?.cancel()
+        cancelAllAutoSaves()
         taskRunner.stop()
         lspCancellables.removeAll()
     }
@@ -605,6 +610,7 @@ final class WorkspaceState: ObservableObject {
                 } else if diskText != openTabs[idx].savedContent && diskText != openTabs[idx].content {
                     if !openTabs[idx].hasExternalConflict {
                         openTabs[idx].hasExternalConflict = true
+                        cancelAutoSave(for: openTabs[idx].id)
                         statusMessage = L10n("status.externalFileChangedFormat", openTabs[idx].title)
                     }
                 }
@@ -642,6 +648,7 @@ final class WorkspaceState: ObservableObject {
             return
         }
         let diskText = decoded.text
+        cancelAutoSave(for: id)
         openTabs[idx].encoding = decoded.encoding
         openTabs[idx].replaceBufferAndMarkSaved(diskText)
         openTabs[idx].externalReloadRevision += 1
@@ -1099,6 +1106,9 @@ final class WorkspaceState: ObservableObject {
         let previousRoot = rootURL
         let currentKey = previousRoot.standardized.path
         if !wasOpen || currentKey != target.path {
+            if ThemeManager.shared.autoSaveMode == .onFocusChange {
+                autoSaveAllDirtyTabs()
+            }
             // V-P0-03: Guard dirty buffers opened in empty/single-file mode before switching to a folder.
             if !wasOpen && openTabs.contains(where: \.isDirty) {
                 let dirtyTabs = openTabs.filter(\.isDirty)
@@ -1538,6 +1548,7 @@ final class WorkspaceState: ObservableObject {
         }
         tabViewStates.removeValue(forKey: id)
         markdownPreviewSources.removeValue(forKey: id)
+        cancelAutoSave(for: id)
         openTabs.remove(at: index)
 
         if activeTabID == id {
@@ -1590,6 +1601,10 @@ final class WorkspaceState: ObservableObject {
 
     func selectTab(id: UUID, in pane: EditorPane? = nil) {
         let targetPane = pane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
+        let leavingTabID: UUID? = (targetPane == .secondary && isSplitEditorActive) ? secondaryTabID : activeTabID
+        if let leavingTabID, leavingTabID != id, ThemeManager.shared.autoSaveMode == .onFocusChange {
+            autoSaveTabIfNeeded(id: leavingTabID)
+        }
         if targetPane == .secondary && isSplitEditorActive {
             if secondaryTabID != id {
                 recordCurrentNavigationLocation()
@@ -1713,6 +1728,7 @@ final class WorkspaceState: ObservableObject {
         if findState.isFindBarVisible && tabID == focusedTabID {
             recomputeFindMatches()
         }
+        scheduleAutoSave(for: tabID)
     }
 
     func updateTabCursor(tabID: UUID, line: Int, column: Int, range: NSRange, pane: EditorPane) {

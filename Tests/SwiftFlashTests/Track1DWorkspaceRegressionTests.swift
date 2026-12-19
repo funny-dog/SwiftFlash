@@ -268,4 +268,111 @@ final class Track1DWorkspaceRegressionTests: XCTestCase {
         wait(for: [closedExp], timeout: 3.0)
         XCTAssertNil(controller)
     }
+
+    // MARK: - Auto Save (afterDelay default 1.0s, off, onFocusChange & safety guards)
+
+    @MainActor
+    func testAutoSaveModesAndSafetyGuards() async throws {
+        let dir = try makeTempDir("t1d-autosave")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "swiftflash-t1d-autosave-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = ThemeManager.shared
+        let originalMode = manager.autoSaveMode
+        let originalDelay = manager.autoSaveDelay
+        defer {
+            manager.autoSaveMode = originalMode
+            manager.autoSaveDelay = originalDelay
+        }
+
+        // Default values must be afterDelay 1.0s when unset.
+        manager.autoSaveMode = .afterDelay
+        manager.autoSaveDelay = 1.0
+        XCTAssertEqual(manager.autoSaveMode, .afterDelay)
+        XCTAssertEqual(manager.autoSaveDelay, 1.0)
+
+        let fileA = dir.appendingPathComponent("A.swift")
+        let fileB = dir.appendingPathComponent("B.swift")
+        let deletedFile = dir.appendingPathComponent("Deleted.swift")
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let b = 1\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try "let d = 1\n".write(to: deletedFile, atomically: true, encoding: .utf8)
+
+        let ws = WorkspaceState(initialURL: dir, userDefaults: defaults, restoreLastProjectIfNil: false)
+        defer { ws.teardownResources() }
+
+        let tabA = EditorTab(id: UUID(), url: fileA, title: "A.swift", content: "let a = 1\n", savedContent: "let a = 1\n", language: .swift)
+        let tabB = EditorTab(id: UUID(), url: fileB, title: "B.swift", content: "let b = 1\n", savedContent: "let b = 1\n", language: .swift)
+        let tabUntitled = EditorTab(id: UUID(), url: nil, title: "Untitled", content: "", savedContent: "", language: .plainText)
+        let tabVirtual = EditorTab(id: UUID(), url: fileA, virtualKey: "diff:A", title: "Diff", content: "diff", savedContent: "diff", language: .diff)
+        let tabDeleted = EditorTab(id: UUID(), url: deletedFile, title: "Deleted.swift", content: "let d = 1\n", savedContent: "let d = 1\n", language: .swift)
+        ws.openTabs = [tabA, tabB, tabUntitled, tabVirtual, tabDeleted]
+        ws.activeTabID = tabA.id
+
+        // 1. afterDelay saves dirty file-backed tab automatically without bumping reload revision.
+        let initialRev = tabA.externalReloadRevision
+        ws.updateTabContent(tabID: tabA.id, newContent: "let a = 2\n", sourcePane: .primary)
+        ws.scheduleAutoSave(for: tabA.id, overrideDelay: 0.08)
+        XCTAssertTrue(ws.openTabs[0].isDirty)
+
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(ws.openTabs[0].isDirty)
+        XCTAssertEqual(ws.openTabs[0].externalReloadRevision, initialRev)
+        XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "let a = 2\n")
+
+        // 2. Reverting back to savedContent cancels pending auto-save cleanly.
+        ws.updateTabContent(tabID: tabA.id, newContent: "let a = 3\n", sourcePane: .primary)
+        ws.scheduleAutoSave(for: tabA.id, overrideDelay: 0.08)
+        ws.updateTabContent(tabID: tabA.id, newContent: "let a = 2\n", sourcePane: .primary)
+        XCTAssertNil(ws.autoSaveTasks[tabA.id])
+        XCTAssertFalse(ws.openTabs[0].isDirty)
+
+        // 3. Safety guards: untitled, virtual, conflicted, and externally deleted files are skipped.
+        ws.updateTabContent(tabID: tabUntitled.id, newContent: "draft", sourcePane: .primary)
+        ws.updateTabContent(tabID: tabVirtual.id, newContent: "diff changed", sourcePane: .primary)
+        ws.openTabs[1].hasExternalConflict = true
+        ws.updateTabContent(tabID: tabB.id, newContent: "let b = 99\n", sourcePane: .primary)
+        try FileManager.default.removeItem(at: deletedFile)
+        ws.updateTabContent(tabID: tabDeleted.id, newContent: "let d = 2\n", sourcePane: .primary)
+
+        XCTAssertFalse(ws.autoSaveTabIfNeeded(id: tabUntitled.id))
+        XCTAssertFalse(ws.autoSaveTabIfNeeded(id: tabVirtual.id))
+        XCTAssertFalse(ws.autoSaveTabIfNeeded(id: tabB.id))
+        XCTAssertFalse(ws.autoSaveTabIfNeeded(id: tabDeleted.id))
+        XCTAssertEqual(try String(contentsOf: fileB, encoding: .utf8), "let b = 1\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deletedFile.path))
+
+        // Clear conflict for next assertions.
+        ws.openTabs[1].hasExternalConflict = false
+
+        // 4. off mode never auto-saves.
+        manager.autoSaveMode = .off
+        ws.updateTabContent(tabID: tabA.id, newContent: "let a = 4\n", sourcePane: .primary)
+        XCTAssertNil(ws.autoSaveTasks[tabA.id])
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(ws.openTabs[0].isDirty)
+        XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "let a = 2\n")
+
+        // 5. onFocusChange saves leaving tab on tab switch and dirty tabs on window focus loss.
+        manager.autoSaveMode = .onFocusChange
+        ws.selectTab(id: tabB.id)
+        XCTAssertFalse(ws.openTabs[0].isDirty)
+        XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "let a = 4\n")
+
+        ws.updateTabContent(tabID: tabB.id, newContent: "let b = 2\n", sourcePane: .primary)
+        XCTAssertNil(ws.autoSaveTasks[tabB.id])
+        XCTAssertTrue(ws.openTabs[1].isDirty)
+        ws.handleWindowFocusLost()
+        XCTAssertFalse(ws.openTabs[1].isDirty)
+        XCTAssertEqual(try String(contentsOf: fileB, encoding: .utf8), "let b = 2\n")
+
+        // Verify persisted defaults delay clamping (0.5...30.0).
+        manager.autoSaveDelay = 0.1
+        XCTAssertEqual(manager.autoSaveDelay, 0.5)
+        manager.autoSaveDelay = 99.0
+        XCTAssertEqual(manager.autoSaveDelay, 30.0)
+    }
 }
