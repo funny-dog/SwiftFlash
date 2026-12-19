@@ -161,9 +161,9 @@ final class EditorGutterView: NSView {
     }
 
     func updateFontSize(_ editorSize: CGFloat) {
-        let size = max(10, editorSize - 1.5)
+        let size = max(10, editorSize - 1.0)
         gutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
-        activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+        activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium)
         invalidateLineNumberCache()
         needsDisplay = true
     }
@@ -175,8 +175,8 @@ final class EditorGutterView: NSView {
         let sample = String(repeating: "8", count: digits)
         let attrs: [NSAttributedString.Key: Any] = [.font: activeGutterFont]
         let textWidth = ceil((sample as NSString).size(withAttributes: attrs).width)
-        // Left dot area (14pt) + digits + fold chevron area (20pt)
-        return max(60, textWidth + 34)
+        // Compact Zed-style spacing: left indicator slot + digits + right fold/git slot
+        return max(48, textWidth + 26)
     }
 
     override var isFlipped: Bool { true }
@@ -189,10 +189,6 @@ final class EditorGutterView: NSView {
             ZedTheme.gutterBackground.setFill()
             dirtyRect.fill()
         }
-
-        // Right 1px divider
-        (isFloating ? ZedTheme.border.withAlphaComponent(0.32) : ZedTheme.border).setFill()
-        NSRect(x: bounds.width - 1, y: dirtyRect.minY, width: 1, height: dirtyRect.height).fill()
 
         guard let textView, let layoutManager = textView.layoutManager else { return }
         context?.saveGState()
@@ -208,8 +204,12 @@ final class EditorGutterView: NSView {
             let firstHeight = min(linePos.height, layoutManager.estimateLineHeight())
             let isCurrent = (linePos.index == activeLineIndex)
             if isCurrent {
+                let rowRect = NSRect(x: 0, y: yInGutter, width: bounds.width, height: linePos.height)
                 ZedTheme.activeLineBackground.setFill()
-                NSRect(x: 0, y: yInGutter, width: bounds.width - 1, height: linePos.height).fill()
+                rowRect.fill()
+                ZedTheme.border.withAlphaComponent(0.75).setFill()
+                NSRect(x: 0, y: rowRect.minY, width: bounds.width, height: 1).fill()
+                NSRect(x: 0, y: max(rowRect.minY, rowRect.maxY - 1), width: bounds.width, height: 1).fill()
             }
 
             if let sev = lineSeverities[linePos.index] {
@@ -225,7 +225,7 @@ final class EditorGutterView: NSView {
                 context.saveGState()
                 let baselineY = yInGutter + (firstHeight + glyph.ascent - glyph.descent) / 2.0
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-                context.textPosition = CGPoint(x: bounds.width - 18 - glyph.width, y: baselineY)
+                context.textPosition = CGPoint(x: bounds.width - 14 - glyph.width, y: baselineY)
                 CTLineDraw(glyph.ctLine, context)
                 context.restoreGState()
             }

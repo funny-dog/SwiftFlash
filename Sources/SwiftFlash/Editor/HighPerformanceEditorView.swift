@@ -638,11 +638,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         layer?.isOpaque = !isFloating
         layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
 
-        textView.edgeInsets = HorizontalEdgeInsets(left: 12, right: 24)
+        textView.edgeInsets = HorizontalEdgeInsets(left: 10, right: 24)
         textView.overscrollAmount = 0.35
         textView.selectionManager.insertionPointColor = ZedTheme.cursor
         textView.selectionManager.selectionBackgroundColor = ZedTheme.selectionBackground
         textView.selectionManager.selectedLineBackgroundColor = ZedTheme.activeLineBackground
+        textView.selectionManager.selectedLineBorderColor = ZedTheme.border.withAlphaComponent(0.75)
         textView.selectionManager.highlightSelectedLine = true
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -1039,6 +1040,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         textView.selectionManager.insertionPointColor = ZedTheme.cursor
         textView.selectionManager.selectionBackgroundColor = ZedTheme.selectionBackground
         textView.selectionManager.selectedLineBackgroundColor = ZedTheme.activeLineBackground
+        textView.selectionManager.selectedLineBorderColor = ZedTheme.border.withAlphaComponent(0.75)
 
         if let storage = textView.textStorage, storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
@@ -1817,7 +1819,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         if let linePos = textView.layoutManager.textLineForOffset(offset) {
             let lineNum = linePos.index + 1
             let colNum = max(1, offset - linePos.range.location + 1)
-            gutterView.activeLineIndex = linePos.index
+            if gutterView.activeLineIndex != linePos.index {
+                gutterView.activeLineIndex = linePos.index
+                guides.needsDisplay = true
+            }
             if let tabID = currentTabID {
                 let last = sel.length > 0 ? textView.layoutManager.textLineForOffset(
                     min(NSMaxRange(sel) - 1, textView.textStorage.length))?.index : nil

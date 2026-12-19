@@ -13,11 +13,13 @@ struct EditorWorkspaceView: View {
     @ObservedObject private var shortcuts = ShortcutStore.shared
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var findState: EditorFindState
+    @ObservedObject private var navHistory: NavigationHistory
     @ObservedObject private var themeManager = ThemeManager.shared
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
         self.findState = workspace.findState
+        self.navHistory = workspace.navigationHistory
     }
 
     var body: some View {
@@ -144,6 +146,35 @@ struct EditorWorkspaceView: View {
     private var tabBar: some View {
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         return HStack(spacing: isFloating ? 6 : 0) {
+            if !isFloating {
+                let navIcon = ThemeManager.iconSize(forFontSize: themeManager.uiHeaderFontSize, ratio: 0.92, minimum: 11)
+                HStack(spacing: 1) {
+                    ChromeGhostIconButton(
+                        icon: "arrow.left",
+                        iconSize: navIcon,
+                        isDisabled: !navHistory.canGoBack,
+                        helpText: L10n("menu.go.back") + " (⌃-)"
+                    ) {
+                        workspace.navigateBack()
+                    }
+                    ChromeGhostIconButton(
+                        icon: "arrow.right",
+                        iconSize: navIcon,
+                        isDisabled: !navHistory.canGoForward,
+                        helpText: L10n("menu.go.forward") + " (⌃⇧-)"
+                    ) {
+                        workspace.navigateForward()
+                    }
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 32)
+                .overlay(alignment: .trailing) {
+                    Rectangle()
+                        .fill(Color(nsColor: ZedTheme.border).opacity(0.65))
+                        .frame(width: 1)
+                }
+            }
+
             ScrollViewReader { reader in
                 tabList(isFloating: isFloating)
                     .onChange(of: workspace.focusedTabID, initial: true) { _, id in
@@ -186,13 +217,16 @@ struct EditorWorkspaceView: View {
         }
         .frame(height: isFloating ? 38 : 32)
         .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.tabBarBackground))
+        .background(alignment: .bottom) {
+            if !isFloating {
+                ChromeHairline()
+            }
+        }
         .overlay(alignment: .bottom) {
             if isFloating {
                 Rectangle()
                     .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
                     .frame(height: 1)
-            } else {
-                ChromeHairline()
             }
         }
     }
@@ -612,7 +646,7 @@ private struct TabItemView: View {
         HStack(spacing: 6) {
             Image(systemName: tab.isMarkdownPreview ? "eye" : tab.language.iconName)
                 .font(.system(size: tabIcon))
-                .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor).opacity(isActive ? 1.0 : 0.72))
+                .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor).opacity(isActive ? 0.95 : 0.55))
 
             if tab.isPinned { Image(systemName: "pin.fill").font(.system(size: 10)).accessibilityLabel(L10n("tab.pin")) }
             Text(title)
@@ -657,19 +691,18 @@ private struct TabItemView: View {
                     .stroke(Color(nsColor: IslandGlassPalette.rimStroke), lineWidth: 1)
             }
         }
-        .overlay(alignment: .top) {
-            if !isFloating && isActive {
+        .overlay(alignment: .bottom) {
+            if !isFloating {
                 Rectangle()
-                    .fill(Color(nsColor: ZedTheme.cursor).opacity(0.85))
-                    .frame(height: 1.5)
+                    .fill(Color(nsColor: isActive ? ZedTheme.background : ZedTheme.border))
+                    .frame(height: 1)
             }
         }
         .overlay(alignment: .trailing) {
-            if !isFloating && !isActive {
+            if !isFloating {
                 Rectangle()
-                    .fill(Color(nsColor: ZedTheme.border).opacity(0.28))
+                    .fill(Color(nsColor: ZedTheme.border).opacity(isActive ? 0.85 : 0.55))
                     .frame(width: 1)
-                    .padding(.vertical, 8)
             }
         }
         .contentShape(isFloating ? AnyShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous)) : AnyShape(Rectangle()))

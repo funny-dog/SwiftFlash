@@ -17,6 +17,7 @@ struct GitMetadataSnapshot: Sendable {
     let aheadCount: Int
     let behindCount: Int
     let includesDetails: Bool
+    let ignoredPaths: Set<String>
 }
 
 enum GitGutterLineKind: Equatable, Sendable {
@@ -70,6 +71,7 @@ struct GitPorcelainV2Result: Equatable, Sendable {
     let changes: [GitChangedFileItem]
     let hasUpstream: Bool
     let isDetached: Bool
+    let ignoredPaths: Set<String>
 }
 
 enum GitService {
@@ -118,7 +120,7 @@ enum GitService {
             topLevel = URL(fileURLWithPath: topStr).resolvingSymlinksInPath().standardized
         }
         let res = runGit(
-            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-uall"],
+            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching", "-uall"],
             in: root,
             timeoutSeconds: 12
         )
@@ -137,7 +139,8 @@ enum GitService {
             lastCommitSubject: "",
             aheadCount: parsed.aheadCount,
             behindCount: parsed.behindCount,
-            includesDetails: false
+            includesDetails: false,
+            ignoredPaths: parsed.ignoredPaths
         )
     }
 
@@ -160,7 +163,7 @@ enum GitService {
 
         async let statusTask = Task.detached(priority: .utility) {
             let res = runGit(
-                ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-uall"],
+                ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching", "-uall"],
                 in: repoTopLevel,
                 timeoutSeconds: 12
             )
@@ -173,7 +176,8 @@ enum GitService {
                 behindCount: behind,
                 changes: parsed.changes,
                 hasUpstream: parsed.hasUpstream,
-                isDetached: parsed.isDetached
+                isDetached: parsed.isDetached,
+                ignoredPaths: parsed.ignoredPaths
             )
         }.value
 
@@ -230,7 +234,8 @@ enum GitService {
             lastCommitSubject: history.first?.subject ?? "",
             aheadCount: statusV2.aheadCount,
             behindCount: statusV2.behindCount,
-            includesDetails: true
+            includesDetails: true,
+            ignoredPaths: statusV2.ignoredPaths
         )
     }
 
@@ -242,6 +247,7 @@ enum GitService {
         var hasUpstream = false
         var isDetached = false
         var items: [GitChangedFileItem] = []
+        var ignoredPaths = Set<String>()
 
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = String(rawLine)
@@ -322,6 +328,13 @@ enum GitService {
                     isUntracked: true,
                     displayStatus: "?"
                 ))
+            } else if line.hasPrefix("! ") {
+                var relPath = unquoteGitPath(String(line.dropFirst(2)))
+                while relPath.hasSuffix("/") {
+                    relPath.removeLast()
+                }
+                guard !relPath.isEmpty else { continue }
+                ignoredPaths.insert(repoTopLevel.appendingPathComponent(relPath).standardized.path)
             }
         }
 
@@ -336,8 +349,24 @@ enum GitService {
             behindCount: behind,
             changes: items,
             hasUpstream: hasUpstream,
-            isDetached: isDetached
+            isDetached: isDetached,
+            ignoredPaths: ignoredPaths
         )
+    }
+
+    static func normalizedIgnoredPaths(_ paths: Set<String>, rootURL: URL) -> Set<String> {
+        guard !paths.isEmpty else { return [] }
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardized.path
+        let rawRoot = rootURL.standardized.path
+        guard resolvedRoot != rawRoot else { return paths }
+        let prefix = resolvedRoot == "/" ? "/" : resolvedRoot + "/"
+        return Set(paths.map { path in
+            if path == resolvedRoot { return rawRoot }
+            if path.hasPrefix(prefix) {
+                return rawRoot + "/" + path.dropFirst(prefix.count)
+            }
+            return path
+        })
     }
 
     static func parseAheadBehindCounts(_ output: String) -> (ahead: Int, behind: Int)? {
@@ -863,6 +892,7 @@ extension WorkspaceState {
         gitWorktrees = []
         gitBranches = []
         gitChanges = []
+        gitIgnoredPaths = []
         gitCommitHistory = []
         lastCommitSubject = ""
         lastCommitShortHash = ""
@@ -914,6 +944,9 @@ extension WorkspaceState {
                     self.gitWorktrees = []
                     self.gitBranches = []
                     self.gitChanges = []
+                    if !self.gitIgnoredPaths.isEmpty {
+                        self.gitIgnoredPaths = []
+                    }
                     self.gitCommitHistory = []
                     self.lastCommitSubject = ""
                     self.lastCommitShortHash = ""
@@ -928,6 +961,10 @@ extension WorkspaceState {
                 self.gitRepoTopLevelOwnerRootPath = root.path
                 self.gitBranch = snapshot.branch
                 self.gitChanges = snapshot.changes
+                let normalizedIgnored = GitService.normalizedIgnoredPaths(snapshot.ignoredPaths, rootURL: root)
+                if self.gitIgnoredPaths != normalizedIgnored {
+                    self.gitIgnoredPaths = normalizedIgnored
+                }
                 self.gitAheadCount = snapshot.aheadCount
                 self.gitBehindCount = snapshot.behindCount
                 if snapshot.includesDetails {

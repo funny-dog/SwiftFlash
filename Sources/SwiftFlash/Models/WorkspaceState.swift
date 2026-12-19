@@ -182,6 +182,7 @@ final class WorkspaceState: ObservableObject {
         set { gitDraft.commitMessage = newValue }
     }
     @Published var gitChanges: [GitChangedFileItem] = []
+    @Published var gitIgnoredPaths: Set<String> = []
     @Published var gitCommitHistory: [GitCommitLogItem] = []
     @Published var lastCommitSubject: String = ""
     @Published var lastCommitShortHash: String = ""

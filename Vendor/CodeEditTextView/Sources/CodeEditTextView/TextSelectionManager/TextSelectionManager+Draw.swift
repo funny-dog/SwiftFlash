@@ -50,19 +50,26 @@ extension TextSelectionManager {
         highlightedLines.insert(linePosition.data.id)
         context.saveGState()
 
-        let insetXPos = max(rect.minX, edgeInsets.left)
-        let maxWidth = (textView?.frame.width ?? 0) - insetXPos - edgeInsets.right
+        let startX: CGFloat = selectedLineBorderColor != nil ? max(rect.minX, 0) : max(rect.minX, edgeInsets.left)
+        let endX: CGFloat = selectedLineBorderColor != nil
+            ? min(rect.maxX, textView?.frame.width ?? rect.maxX)
+            : min(rect.maxX, (textView?.frame.width ?? rect.maxX) - edgeInsets.right)
 
         let selectionRect = CGRect(
-            x: insetXPos,
+            x: startX,
             y: linePosition.yPos,
-            width: min(rect.width, maxWidth),
+            width: max(0, endX - startX),
             height: linePosition.height
         ).pixelAligned
 
         if selectionRect.intersects(rect) {
             context.setFillColor(selectedLineBackgroundColor.cgColor)
             context.fill(selectionRect)
+            if let borderColor = selectedLineBorderColor {
+                context.setFillColor(borderColor.cgColor)
+                context.fill(CGRect(x: selectionRect.minX, y: selectionRect.minY, width: selectionRect.width, height: 1))
+                context.fill(CGRect(x: selectionRect.minX, y: max(selectionRect.minY, selectionRect.maxY - 1), width: selectionRect.width, height: 1))
+            }
         }
         context.restoreGState()
     }

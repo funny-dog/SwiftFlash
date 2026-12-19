@@ -31,6 +31,7 @@ public class TextSelectionManager: NSObject {
     }
     public var highlightSelectedLine: Bool = true
     public var selectedLineBackgroundColor: NSColor = NSColor.selectedTextBackgroundColor.withSystemEffect(.disabled)
+    public var selectedLineBorderColor: NSColor?
     public var selectionBackgroundColor: NSColor = NSColor.selectedTextBackgroundColor
     public var useSystemCursor: Bool = false {
         didSet {

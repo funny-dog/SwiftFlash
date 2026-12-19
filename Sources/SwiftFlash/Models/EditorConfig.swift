@@ -3,7 +3,7 @@ import Foundation
 
 struct EditingPreferences: Codable, Equatable {
     var wrap = false
-    var guides = false
+    var guides = true
     var autoPairs = true
     var smartIndent = true
     var useTabs = false

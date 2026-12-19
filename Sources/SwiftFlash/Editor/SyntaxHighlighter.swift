@@ -247,6 +247,8 @@ final class SyntaxHighlighter: @unchecked Sendable {
 
     private let identifierRegex = try! NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]*\b"#)
     private let functionCallRegex = try! NSRegularExpression(pattern: #"\b([a-z_][A-Za-z0-9_]*)\s*\("#)
+    private let memberAccessRegex = try! NSRegularExpression(pattern: #"(?:^|[\s(\[,=])\.([A-Za-z_][A-Za-z0-9_]*)\b"#)
+    private let parameterLabelRegex = try! NSRegularExpression(pattern: #"(?:^|[\s(,])([a-z_][A-Za-z0-9_]*)\s*:(?!:)"#)
     private let numberRegex = try! NSRegularExpression(pattern: #"\b(?:0x[0-9A-Fa-f_]+|0b[01_]+|\d[\d_]*(?:\.[\d_]+)?)\b"#)
     private let attributeRegex = try! NSRegularExpression(pattern: #"(?:@[A-Za-z_][A-Za-z0-9_]*|#[A-Za-z_][A-Za-z0-9_]*)"#)
     private let stringDoubleRegex = try! NSRegularExpression(pattern: #""(?:\\.|[^"\\\n])*""#)
@@ -372,6 +374,26 @@ final class SyntaxHighlighter: @unchecked Sendable {
                 tokens.append(HighlightToken(range: shifted(m.range, by: baseOffset), colorHex: palette.keywordHex))
             } else if let first = word.first, first.isUppercase, word.count > 1 {
                 tokens.append(HighlightToken(range: shifted(m.range, by: baseOffset), colorHex: palette.typeNameHex))
+            }
+        }
+
+        // 3b. Dot-member access / enum cases (e.g. `.macOS`, `.v14`) and named parameter labels (`name:`)
+        if language == .swift {
+            for m in memberAccessRegex.matches(in: slice, range: fullRange) where m.numberOfRanges > 1 {
+                let memberRange = m.range(at: 1)
+                guard !overlapsProtected(memberRange, in: protectedSpans) else { continue }
+                let word = nsSlice.substring(with: memberRange)
+                if !keywords.contains(word) {
+                    tokens.append(HighlightToken(range: shifted(memberRange, by: baseOffset), colorHex: palette.operatorHex))
+                }
+            }
+            for m in parameterLabelRegex.matches(in: slice, range: fullRange) where m.numberOfRanges > 1 {
+                let labelRange = m.range(at: 1)
+                guard !overlapsProtected(labelRange, in: protectedSpans) else { continue }
+                let word = nsSlice.substring(with: labelRange)
+                if !keywords.contains(word) {
+                    tokens.append(HighlightToken(range: shifted(labelRange, by: baseOffset), colorHex: palette.operatorHex))
+                }
             }
         }
 

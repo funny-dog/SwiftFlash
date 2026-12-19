@@ -31,6 +31,7 @@ enum AutoSaveMode: String, CaseIterable, Identifiable, Sendable {
 // MARK: - Theme Identifiers
 
 enum ThemeID: String, CaseIterable, Identifiable, Sendable {
+    case zedGruvboxDark = "Gruvbox Dark"
     case zedOneDark = "One Dark"
     case zedGruvboxLight = "Gruvbox Light"
     case zedOneLight = "One Light"
@@ -49,6 +50,7 @@ enum ThemeID: String, CaseIterable, Identifiable, Sendable {
             return exact
         }
         switch raw {
+        case "Zed Gruvbox Dark": return .zedGruvboxDark
         case "Zed One Dark": return .zedOneDark
         case "Zed Gruvbox Light": return .zedGruvboxLight
         case "Zed One Light": return .zedOneLight
@@ -169,6 +171,39 @@ extension ThemePalette {
 
     static func palette(for id: ThemeID) -> ThemePalette {
         switch id {
+        case .zedGruvboxDark:
+            return ThemePalette(
+                id: .zedGruvboxDark,
+                isDark: true,
+                backgroundHex: 0x282828,
+                sidebarBackgroundHex: 0x242424,
+                tabBarBackgroundHex: 0x32302F,
+                activeTabBackgroundHex: 0x282828,
+                statusBarBackgroundHex: 0x242424,
+                gutterBackgroundHex: 0x282828,
+                borderHex: 0x3C3836,
+                activeLineBackgroundHex: 0x32302F,
+                selectionBackgroundHex: 0x504945,
+                cursorHex: 0xEBDBB2,
+                primaryTextHex: 0xEBDBB2,
+                secondaryTextHex: 0xD5C4A1,
+                mutedTextHex: 0x928374,
+                hoverBackgroundHex: 0x3A3735,
+                pillBackgroundHex: 0x3C3836,
+                pillTextHex: 0xEBDBB2,
+                plainTextHex: 0xEBDBB2,
+                gutterTextHex: 0x7C6F64,
+                gutterActiveTextHex: 0xEBDBB2,
+                keywordHex: 0xFB4934,
+                typeNameHex: 0xFABD2F,
+                functionHex: 0x8EC07C,
+                stringHex: 0xB8BB26,
+                commentHex: 0x928374,
+                numberHex: 0xD3869B,
+                attributeHex: 0xFE8019,
+                operatorHex: 0x83A598
+            )
+
         case .zedOneDark:
             return ThemePalette(
                 id: .zedOneDark,
@@ -621,17 +656,17 @@ final class ThemeManager: ObservableObject {
     }
 
     private static let preferredFontOrder = [
-        editorialSansDisplayName,
         "JetBrains Mono",
         "SF Mono",
-        "Menlo",
-        "Monaco",
+        "System Monospace",
         "Fira Code",
-        "Hack",
         "Cascadia Code",
         "Iosevka",
+        "Hack",
+        "Menlo",
+        "Monaco",
         "Courier New",
-        "System Monospace"
+        editorialSansDisplayName
     ]
 
     private static let preferredUIFontOrder = [
@@ -686,6 +721,10 @@ final class ThemeManager: ObservableObject {
         let fmWeight = fontManagerWeight(for: weight)
         let fontManager = NSFontManager.shared
 
+        if family == "SF Mono" || family == "System Monospace" {
+            return NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+        }
+
         if family == editorialSansDisplayName || family == legacyEditorialSansDisplayName {
             if let anthropic = fontManager.font(withFamily: "Anthropic Sans", traits: [], weight: fmWeight, size: size) {
                 return anthropic
@@ -700,7 +739,7 @@ final class ThemeManager: ObservableObject {
     }
 
     static func isFontAvailable(_ family: String) -> Bool {
-        if family == "System Monospace" || family == systemUIDisplayName {
+        if family == "System Monospace" || family == "SF Mono" || family == systemUIDisplayName {
             return true
         }
         return resolveNSFont(family: family, size: 13) != nil
@@ -908,11 +947,10 @@ final class ThemeManager: ObservableObject {
     }
 
     func editorFont(size: CGFloat) -> NSFont {
-        if editorFontFamily == "System Monospace" {
+        if editorFontFamily == "System Monospace" || editorFontFamily == "SF Mono" {
             return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }
         return Self.resolveNSFont(family: editorFontFamily, size: size)
-            ?? NSFont(name: "SF Mono", size: size)
             ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
@@ -921,13 +959,12 @@ final class ThemeManager: ObservableObject {
         if candidate.isFixedPitch {
             return candidate
         }
-        return NSFont(name: "SF Mono", size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
     func editorSwiftUIFont(size: CGFloat) -> Font {
-        if editorFontFamily == "System Monospace" {
-            return .system(size: size, design: .monospaced)
+        if editorFontFamily == "System Monospace" || editorFontFamily == "SF Mono" {
+            return Font(NSFont.monospacedSystemFont(ofSize: size, weight: .regular))
         }
         if let nsFont = Self.resolveNSFont(family: editorFontFamily, size: size) {
             return Font(nsFont)
@@ -990,16 +1027,10 @@ final class ThemeManager: ObservableObject {
         let savedFamily = rawSavedFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedFamily
         if let savedFamily, Self.isFontAvailable(savedFamily) {
             self.editorFontFamily = savedFamily
-        } else if Self.isFontAvailable(Self.editorialSansDisplayName) {
-            self.editorFontFamily = Self.editorialSansDisplayName
         } else if NSFont(name: "JetBrains Mono", size: 13) != nil {
             self.editorFontFamily = "JetBrains Mono"
-        } else if NSFont(name: "SF Mono", size: 13) != nil {
-            self.editorFontFamily = "SF Mono"
         } else {
-            self.editorFontFamily = Self.preferredFontOrder.first(where: {
-                $0 != Self.editorialSansDisplayName && Self.isFontAvailable($0)
-            }) ?? "System Monospace"
+            self.editorFontFamily = "SF Mono"
         }
 
         let rawSavedUIFamily = defaults.string(forKey: Keys.uiFontFamily)
@@ -1019,7 +1050,7 @@ final class ThemeManager: ObservableObject {
         self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 15.0
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
-        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.38
+        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.48
 
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 14.0

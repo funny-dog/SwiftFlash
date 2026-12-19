@@ -54,24 +54,26 @@ struct ZedTopHeaderBarView: View {
                 let headerIcon = ThemeManager.iconSize(forFontSize: headerFont, ratio: 1.08, minimum: 13)
                 let headerChevron = ThemeManager.iconSize(forFontSize: headerFont, ratio: 0.85, minimum: 10)
 
-                // Back / Forward Navigation History
-                HStack(spacing: 2) {
-                    ChromeGhostIconButton(
-                        icon: "chevron.left",
-                        iconSize: headerIcon,
-                        isDisabled: !navHistory.canGoBack,
-                        helpText: L10n("menu.go.back") + " (⌃-)"
-                    ) {
-                        workspace.navigateBack()
-                    }
+                // Back / Forward Navigation History (classic layout places these at the leading edge of the tab bar)
+                if themeManager.windowLayoutStyle != .classic {
+                    HStack(spacing: 2) {
+                        ChromeGhostIconButton(
+                            icon: "chevron.left",
+                            iconSize: headerIcon,
+                            isDisabled: !navHistory.canGoBack,
+                            helpText: L10n("menu.go.back") + " (⌃-)"
+                        ) {
+                            workspace.navigateBack()
+                        }
 
-                    ChromeGhostIconButton(
-                        icon: "chevron.right",
-                        iconSize: headerIcon,
-                        isDisabled: !navHistory.canGoForward,
-                        helpText: L10n("menu.go.forward") + " (⌃⇧-)"
-                    ) {
-                        workspace.navigateForward()
+                        ChromeGhostIconButton(
+                            icon: "chevron.right",
+                            iconSize: headerIcon,
+                            isDisabled: !navHistory.canGoForward,
+                            helpText: L10n("menu.go.forward") + " (⌃⇧-)"
+                        ) {
+                            workspace.navigateForward()
+                        }
                     }
                 }
 

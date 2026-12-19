@@ -77,22 +77,86 @@ final class IndentGuideView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    private static func leadingIndentColumns(in text: NSString, range: NSRange, tabWidth: Int) -> (columns: Int, isBlank: Bool) {
+        let end = min(NSMaxRange(range), range.location + 256, text.length)
+        var col = 0
+        for i in range.location..<end {
+            let ch = text.character(at: i)
+            if ch == 32 {
+                col += 1
+            } else if ch == 9 {
+                col += tabWidth - (col % tabWidth)
+            } else if ch == 10 || ch == 13 {
+                return (0, true)
+            } else {
+                return (col, false)
+            }
+        }
+        return (0, true)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let editor, let layout = editor.layoutManager else { return }
         let text = editor.textStorage.string as NSString
-        let width = editor.indentStyle.tabWidth
-        ZedTheme.mutedText.withAlphaComponent(0.23).setFill()
-        for line in layout.visibleLines() where line.height > 0 {
-            var column = 0
-            let start = line.range.location
-            for i in start..<min(NSMaxRange(line.range), start + 256, text.length) {
-                let ch = text.character(at: i)
-                guard ch == 9 || ch == 32 else { break }
-                if column % width == 0, let rect = layout.rectForOffset(i) {
-                    let local = convert(rect, from: editor)
-                    NSRect(x: local.minX, y: local.minY, width: 0.75, height: local.height).fill()
+        let tabWidth = max(1, editor.indentStyle.tabWidth)
+        let visible = Array(layout.visibleLines()).filter { $0.height > 0 }
+        guard !visible.isEmpty else { return }
+
+        // Measure single space advance using the active editor font so blank-line guides align cleanly.
+        let spaceWidth = (" " as NSString).size(withAttributes: [.font: editor.font]).width
+        guard spaceWidth > 0 else { return }
+
+        var indents = visible.map { Self.leadingIndentColumns(in: text, range: $0.range, tabWidth: tabWidth) }
+        // Fill blank-line indent levels from the nearest surrounding non-blank visible lines.
+        var prevCols = 0
+        var nextCols = Array(repeating: 0, count: indents.count)
+        var runningNext = 0
+        for idx in indents.indices.reversed() {
+            if indents[idx].isBlank {
+                nextCols[idx] = runningNext
+            } else {
+                runningNext = indents[idx].columns
+                nextCols[idx] = runningNext
+            }
+        }
+        for idx in indents.indices {
+            if indents[idx].isBlank {
+                indents[idx].columns = min(prevCols, nextCols[idx])
+            } else {
+                prevCols = indents[idx].columns
+            }
+        }
+
+        // Compute origin X aligned with `edgeInsets.left` in this view's coordinates.
+        let originX = convert(NSPoint(x: editor.edgeInsets.left, y: 0), from: editor).x
+        let cursorOffset = editor.selectionManager.textSelections.first?.range.location ?? -1
+        let activeLineID = cursorOffset >= 0 ? layout.textLineForOffset(cursorOffset)?.data.id : nil
+        var activeGuideColumn: Int?
+        if let activeLineID, let activeIdx = visible.firstIndex(where: { $0.data.id == activeLineID }) {
+            let cols = indents[activeIdx].columns
+            if cols >= tabWidth {
+                activeGuideColumn = ((cols - 1) / tabWidth) * tabWidth
+            }
+        }
+
+        let normalColor = ZedTheme.mutedText.withAlphaComponent(0.22)
+        let activeColor = ZedTheme.mutedText.withAlphaComponent(0.50)
+
+        for (idx, line) in visible.enumerated() {
+            let cols = indents[idx].columns
+            guard cols >= tabWidth else { continue }
+            let y = convert(NSPoint(x: 0, y: line.yPos), from: editor).y
+            let h = line.height
+            var levelCol = tabWidth
+            while levelCol <= cols {
+                let x = (originX + CGFloat(levelCol - tabWidth) * spaceWidth).rounded(.toNearestOrAwayFromZero)
+                if activeGuideColumn == levelCol - tabWidth {
+                    activeColor.setFill()
+                } else {
+                    normalColor.setFill()
                 }
-                column += ch == 9 ? width - column % width : 1
+                NSRect(x: x, y: y, width: 1, height: h).fill()
+                levelCol += tabWidth
             }
         }
     }

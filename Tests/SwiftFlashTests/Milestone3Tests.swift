@@ -121,6 +121,9 @@ final class Milestone3Tests: XCTestCase {
         1 M. N... 100644 100644 100644 aaa bbb Sources/Staged.swift
         2 R. N... 100644 100644 100644 aaa bbb R100 Sources/NewName.swift\tSources/OldName.swift
         ? Notes/todo.md
+        ! build/
+        ! SwiftFlash.dmg
+        ! .build/
         """
         let parsed = GitService.parsePorcelainV2(output, repoTopLevel: dir)
         XCTAssertEqual(parsed.branch, "feature/fast-git")
@@ -135,6 +138,37 @@ final class Milestone3Tests: XCTestCase {
         XCTAssertEqual(parsed.changes[2].relativePath, "Sources/NewName.swift")
         XCTAssertEqual(parsed.changes[3].relativePath, "Notes/todo.md")
         XCTAssertTrue(parsed.changes[3].isUntracked)
+        XCTAssertEqual(
+            parsed.ignoredPaths,
+            Set([
+                dir.appendingPathComponent("build").standardized.path,
+                dir.appendingPathComponent("SwiftFlash.dmg").standardized.path,
+                dir.appendingPathComponent(".build").standardized.path
+            ])
+        )
+    }
+
+    func testGitLightStatusIncludesIgnoredEntriesFromGitignore() throws {
+        let dir = try makeTempDir("m3-t32-gitignore")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertEqual(GitService.runGit(["init"], in: dir).exitCode, 0)
+        try "build/\n*.dmg\n".write(to: dir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        let buildDir = dir.appendingPathComponent("build", isDirectory: true)
+        try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        try "artifact".write(to: buildDir.appendingPathComponent("app.bin"), atomically: true, encoding: .utf8)
+        try "disk".write(to: dir.appendingPathComponent("SwiftFlash.dmg"), atomically: true, encoding: .utf8)
+        try "tracked".write(to: dir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+
+        let resolvedDir = dir.resolvingSymlinksInPath().standardized
+        let light = try XCTUnwrap(GitService.fetchLightStatusSnapshot(in: dir, knownTopLevel: dir))
+        let normalized = GitService.normalizedIgnoredPaths(light.ignoredPaths, rootURL: dir)
+        XCTAssertTrue(light.ignoredPaths.contains(resolvedDir.appendingPathComponent("build").standardized.path))
+        XCTAssertTrue(light.ignoredPaths.contains(resolvedDir.appendingPathComponent("SwiftFlash.dmg").standardized.path))
+        XCTAssertFalse(light.ignoredPaths.contains(resolvedDir.appendingPathComponent("README.md").standardized.path))
+        XCTAssertTrue(normalized.contains(dir.appendingPathComponent("build").standardized.path))
+        XCTAssertTrue(normalized.contains(dir.appendingPathComponent("SwiftFlash.dmg").standardized.path))
+        XCTAssertFalse(light.ignoredPaths.contains(resolvedDir.appendingPathComponent("build/app.bin").standardized.path))
     }
 
     func testGitUnifiedZeroDiffHunksStageAndRevertInRealTempRepo() throws {
@@ -304,6 +338,36 @@ final class Milestone3Tests: XCTestCase {
         XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "type", palette: palette), palette.typeNameHex)
         XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "function", palette: palette), palette.functionHex)
         XCTAssertEqual(SyntaxHighlighter.semanticTokenColorHex(for: "property", palette: palette), palette.attributeHex)
+    }
+
+    @MainActor
+    func testSwiftSyntaxHighlighterColorsMembersAndParameterLabels() {
+        let palette = ThemePalette.palette(for: .zedGruvboxDark)
+        let code = """
+        let package = Package(
+            name: "SwiftFlash",
+            platforms: [.macOS(.v14)]
+        )
+        """
+        let tokens = SyntaxHighlighter.shared.tokenize(slice: code, baseOffset: 0, language: .swift, palette: palette)
+        let ns = code as NSString
+        func color(of tokenText: String) -> UInt32? {
+            let r = ns.range(of: tokenText)
+            return tokens.last(where: { $0.range == r })?.colorHex
+        }
+        XCTAssertEqual(color(of: "let"), palette.keywordHex)
+        XCTAssertEqual(color(of: "Package"), palette.typeNameHex)
+        XCTAssertEqual(color(of: "name"), palette.operatorHex)
+        XCTAssertEqual(color(of: "platforms"), palette.operatorHex)
+        XCTAssertEqual(color(of: "macOS"), palette.functionHex)
+        XCTAssertEqual(color(of: "v14"), palette.operatorHex)
+        XCTAssertEqual(color(of: "\"SwiftFlash\""), palette.stringHex)
+        let manager = ThemeManager.shared
+        let prevFamily = manager.editorFontFamily
+        defer { manager.editorFontFamily = prevFamily }
+        manager.editorFontFamily = "SF Mono"
+        XCTAssertTrue(manager.editorFont(size: 16).isFixedPitch)
+        XCTAssertEqual(ThemeID.fromPersistedValue("Gruvbox Dark"), .zedGruvboxDark)
     }
 
     @MainActor

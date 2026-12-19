@@ -273,6 +273,8 @@ struct SidebarView: View {
                                 FileTreeNodeView(
                                     item: item,
                                     activeFilePath: currentPath,
+                                    gitIgnoredPaths: workspace.gitIgnoredPaths,
+                                    parentIgnored: false,
                                     uiFontSize: themeManager.uiFontSize,
                                     uiFontFamily: themeManager.uiFontFamily,
                                     themeCacheKey: themeManager.activeThemeCacheKey,
@@ -384,6 +386,8 @@ private struct FileTreeActions {
 private struct FileTreeNodeView: View {
     @ObservedObject var item: FileItem
     let activeFilePath: String?
+    let gitIgnoredPaths: Set<String>
+    let parentIgnored: Bool
     let uiFontSize: CGFloat
     let uiFontFamily: String
     let themeCacheKey: String
@@ -401,9 +405,14 @@ private struct FileTreeNodeView: View {
         targeted || actions.workspace.explorerSelection.contains(item.url)
     }
 
+    private var isIgnored: Bool {
+        parentIgnored || gitIgnoredPaths.contains(item.url.standardized.path)
+    }
+
     var body: some View {
         let _ = themeCacheKey
         let _ = uiFontFamily
+        let ignored = isIgnored
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Spacer()
@@ -419,23 +428,28 @@ private struct FileTreeNodeView: View {
 
                     Image(systemName: item.isExpanded ? "folder.fill" : "folder")
                         .font(.system(size: rowIconSize))
-                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                        .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : ZedTheme.function))
                 } else {
                     Spacer().frame(width: max(12, chevronSize + 2))
                     Image(systemName: item.language.iconName)
                         .font(.system(size: rowIconSize))
-                        .foregroundColor(Color(nsColor: item.language.iconColor))
+                        .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : item.language.iconColor))
                 }
 
                 Text(item.name)
                     .fontWeight(activeFilePath == item.id ? .semibold : .regular)
                     .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
-                    .foregroundColor(isSelected ? Color(nsColor: ZedTheme.primaryText) : Color(nsColor: ZedTheme.secondaryText))
+                    .foregroundColor(
+                        isSelected
+                            ? Color(nsColor: ZedTheme.primaryText)
+                            : Color(nsColor: ignored ? ZedTheme.mutedText : ZedTheme.secondaryText)
+                    )
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer()
             }
+            .opacity(ignored && !isSelected ? 0.65 : 1.0)
             .padding(.vertical, 3.5)
             .padding(.trailing, 8)
             .background(
@@ -518,6 +532,8 @@ private struct FileTreeNodeView: View {
                     FileTreeNodeView(
                         item: child,
                         activeFilePath: activeFilePath,
+                        gitIgnoredPaths: gitIgnoredPaths,
+                        parentIgnored: ignored,
                         uiFontSize: uiFontSize,
                         uiFontFamily: uiFontFamily,
                         themeCacheKey: themeCacheKey,
