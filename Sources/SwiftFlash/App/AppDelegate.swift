@@ -200,6 +200,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var pendingOpenURLs: [URL] = []
     private var hasFinishedLaunching = false
     private var scriptsMenu: NSMenu?
+    private var recentMenu: NSMenu?
+    private var tabMonitor: Any?
+
+    var workspaces: [WorkspaceState] { windowControllers.map(\.workspace) }
 
     private var activeController: IDEWindowController? {
         if let keyWin = NSApp.keyWindow,
@@ -217,6 +221,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         _ = LocalizationManager.shared
         _ = PluginManager.shared
         NSApp.setActivationPolicy(.regular)
+        tabMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let ws = self?.activeWorkspace else { return event }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if !flags.contains(.control), !ws.cyclingTabs.isEmpty {
+                ws.cyclingTabs.removeAll()
+                ws.trackFocusedFile()
+            }
+            guard event.type == .keyDown, NSApp.modalWindow == nil, event.window === ws.hostWindow, ws.activeOverlay == .none,
+                  let editor = event.window?.firstResponder as? FlashTextView, !editor.hasMarkedText() else { return event }
+            if flags == [.command, .shift], event.characters == "+",
+               !ShortcutStore.shared.isCustomized("zoomInAction:") {
+                self?.zoomInAction(nil)
+                return nil
+            }
+            guard event.keyCode == 48, flags == [.control] || flags == [.control, .shift] else { return event }
+            ws.cycleTabs(reverse: flags.contains(.shift))
+            return nil
+        }
         applyAppThemeAppearance()
         applySystemAppIcon()
 
@@ -397,6 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let tabMonitor { NSEvent.removeMonitor(tabMonitor) }
         themeCancellable?.cancel()
         themeCancellable = nil
         if let systemAppearanceObserver {
@@ -587,6 +610,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.openFolderPanel()
     }
 
+    @objc private func openFilesAction(_ sender: Any?) { activeWorkspace?.openFilesPanel() }
+    @objc private func saveAsAction(_ sender: Any?) { activeWorkspace?.saveAs() }
+    @objc private func saveAllAction(_ sender: Any?) {
+        guard let ws = activeWorkspace else { return }
+        Task { await ws.saveAll() }
+    }
+    @objc private func revertAction(_ sender: Any?) {
+        if let tab = activeWorkspace?.focusedTab { activeWorkspace?.revertFile(tab) }
+    }
+    @objc private func reopenAction(_ sender: Any?) { activeWorkspace?.reopenClosedFile() }
+    @objc private func openRecent(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { activeWorkspace?.openFile(url: url) }
+    }
+    @objc private func clearRecent(_ item: NSMenuItem) { activeWorkspace?.recentFiles = [] }
+
     @objc private func newFileAction(_ sender: Any?) {
         activeWorkspace?.createNewUntitledFile()
     }
@@ -611,12 +649,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard let action = menuItem.action else { return true }
+        if action == #selector(toggleWrapAction(_:)) {
+            menuItem.state = ThemeManager.shared.editing.wrap ? .on : .off
+        }
         let responder = NSApp.keyWindow?.firstResponder
+        if let id = menuItem.identifier?.rawValue, ShortcutStore.shared.isCustomized(id),
+           (responder is PTYTerminalNSView || responder is NSTextView || NSApp.modalWindow != nil || SwitcherKeyboardSupport.hasActiveMarkedText()) {
+            return false
+        }
         let isEditorFocused = responder is FlashTextView
         let isTerminalFocused = responder is PTYTerminalNSView
 
         switch action {
-        case #selector(toggleCommentAction(_:)),
+        case #selector(saveAsAction(_:)), #selector(saveFileAction(_:)):
+            return activeWorkspace?.focusedTab.map { $0.virtualKey == nil } ?? false
+        case #selector(revertAction(_:)):
+            return activeWorkspace?.focusedTab?.url != nil
+        case #selector(editorCommandAction(_:)), #selector(toggleCommentAction(_:)),
              #selector(selectNextOccurrenceAction(_:)),
              #selector(deleteLineAction(_:)),
              #selector(formatDocumentAction(_:)),
@@ -692,6 +741,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func viewGitDiffAction(_ sender: Any?) {
         activeWorkspace?.openGitDiffInEditor()
+    }
+
+    @objc private func toggleWrapAction(_ sender: Any?) { ThemeManager.shared.editing.wrap.toggle() }
+
+    @objc private func editorCommandAction(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? EditorCommand, let ws = activeWorkspace else { return }
+        ws.handlers(for: ws.focusedEditorPane)?.performEdit?(command)
     }
 
     @objc private func toggleSidebarAction(_ sender: Any?) {
@@ -846,13 +902,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         fileMenuItem.submenu = fileMenu
         fileMenu.addItem(makeItem(L10n("menu.file.new"), action: #selector(newFileAction(_:)), key: "n"))
         fileMenu.addItem(makeItem(L10n("menu.file.newWindow"), action: #selector(newWindowAction(_:)), key: "N"))
-        fileMenu.addItem(makeItem(L10n("menu.file.openFolder"), action: #selector(openFolderAction(_:)), key: "o"))
+        fileMenu.addItem(makeItem(L10n("file.open"), action: #selector(openFilesAction(_:)), key: "o"))
+        fileMenu.addItem(makeItem(L10n("menu.file.openFolder"), action: #selector(openFolderAction(_:)), key: ""))
+        let recent = NSMenu(title: L10n("file.recent"))
+        recent.delegate = self
+        recentMenu = recent
+        fileMenu.addItem(withTitle: recent.title, action: nil, keyEquivalent: "").submenu = recent
         fileMenu.addItem(NSMenuItem(title: L10n("menu.file.openFolderNewWindow"), action: #selector(openFolderInNewWindowAction(_:)), keyEquivalent: ""))
         let switchProjItem = NSMenuItem(title: L10n("menu.file.switchProject"), action: #selector(switchProjectAction(_:)), keyEquivalent: "o")
         switchProjItem.keyEquivalentModifierMask = [.control, .command]
         fileMenu.addItem(switchProjItem)
         fileMenu.addItem(NSMenuItem.separator())
         fileMenu.addItem(makeItem(L10n("menu.file.save"), action: #selector(saveFileAction(_:)), key: "s"))
+        fileMenu.addItem(makeItem(L10n("file.saveAs"), action: #selector(saveAsAction(_:)), key: "S"))
+        let saveAll = makeItem(L10n("file.saveAll"), action: #selector(saveAllAction(_:)), key: "s")
+        saveAll.keyEquivalentModifierMask = [.option, .command]
+        fileMenu.addItem(saveAll)
+        fileMenu.addItem(makeItem(L10n("file.revert"), action: #selector(revertAction(_:)), key: ""))
+        fileMenu.addItem(makeItem(L10n("tab.reopen"), action: #selector(reopenAction(_:)), key: "T"))
         fileMenu.addItem(makeItem(L10n("menu.file.closeTab"), action: #selector(closeTabAction(_:)), key: "w"))
 
         // Edit Menu
@@ -895,6 +962,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.renameSymbol"), action: #selector(renameSymbolAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.go.nextProblem"), action: #selector(nextDiagnosticAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.go.previousProblem"), action: #selector(previousDiagnosticAction(_:)), keyEquivalent: ""))
+
+        editMenu.addItem(.separator())
+        for command in EditorCommand.allCases {
+            let item = makeItem(L10n(command.key), action: #selector(editorCommandAction(_:)), key: command == .selectMatches ? "L" : "")
+            item.representedObject = command
+            editMenu.addItem(item)
+        }
 
         // Go Menu
         let goMenuItem = NSMenuItem()
@@ -939,6 +1013,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         viewMenu.addItem(makeItem(L10n("menu.view.switchWorktree"), action: #selector(switchWorktreeAction(_:)), key: "W"))
         viewMenu.addItem(makeItem(L10n("menu.view.switchBranch"), action: #selector(switchBranchAction(_:)), key: "B"))
         viewMenu.addItem(NSMenuItem.separator())
+        let wrap = makeItem(L10n("editing.wrap"), action: #selector(toggleWrapAction(_:)), key: "z")
+        wrap.keyEquivalentModifierMask = [.option]
+        viewMenu.addItem(wrap)
         viewMenu.addItem(makeItem(L10n("menu.view.zoomIn"), action: #selector(zoomInAction(_:)), key: "="))
         viewMenu.addItem(makeItem(L10n("menu.view.zoomOut"), action: #selector(zoomOutAction(_:)), key: "-"))
         viewMenu.addItem(makeItem(L10n("menu.view.resetZoom"), action: #selector(resetZoomAction(_:)), key: "0"))
@@ -983,6 +1060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = windowMenu
+        ShortcutStore.shared.install(in: mainMenu)
     }
 
     private func makeItem(_ title: String, action: Selector, key: String) -> NSMenuItem {
@@ -998,6 +1076,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: - Dynamic User Scripts Menu (NSMenuDelegate)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === recentMenu {
+            menu.removeAllItems()
+            for url in activeWorkspace?.recentFiles ?? [] {
+                let item = menu.addItem(withTitle: (url.path as NSString).abbreviatingWithTildeInPath,
+                                        action: #selector(openRecent(_:)), keyEquivalent: "")
+                item.representedObject = url
+            }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: L10n("file.clearRecent"), action: #selector(clearRecent(_:)), keyEquivalent: "")
+        }
         if menu === scriptsMenu {
             rebuildScriptsMenu(menu)
         }

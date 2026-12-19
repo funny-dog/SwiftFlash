@@ -82,6 +82,14 @@ final class NavigationHistory: ObservableObject {
         return nil
     }
 
+    func relocate(from old: URL, to new: URL) {
+        let update: (NavigationLocation) -> NavigationLocation = {
+            NavigationLocation(url: $0.url.relocated(from: old, to: new), line: $0.line, column: $0.column)
+        }
+        backStack = backStack.map(update)
+        forwardStack = forwardStack.map(update)
+    }
+
     func clear() {
         backStack.removeAll()
         forwardStack.removeAll()

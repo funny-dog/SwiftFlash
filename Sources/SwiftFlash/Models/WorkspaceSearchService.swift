@@ -14,13 +14,41 @@ struct WorkspaceSearchOptions: Equatable, Sendable {
 struct WorkspaceReplaceSummary: Equatable, Sendable {
     let filesModified: Int
     let replacementsCount: Int
+    let filesSkippedConflict: Int
+    let filesSkippedEncoding: Int
+    let filesFailed: Int
+
+    init(
+        filesModified: Int,
+        replacementsCount: Int,
+        filesSkippedConflict: Int = 0,
+        filesSkippedEncoding: Int = 0,
+        filesFailed: Int = 0
+    ) {
+        self.filesModified = filesModified
+        self.replacementsCount = replacementsCount
+        self.filesSkippedConflict = filesSkippedConflict
+        self.filesSkippedEncoding = filesSkippedEncoding
+        self.filesFailed = filesFailed
+    }
+
+    var totalIssues: Int {
+        filesSkippedConflict + filesSkippedEncoding + filesFailed
+    }
+}
+
+struct WorkspaceSearchResultBatch: Sendable {
+    let matches: [SearchMatch]
+    let isTruncated: Bool
 }
 
 enum WorkspaceSearchEngine {
     static func buildRegex(query: String, options: WorkspaceSearchOptions) throws -> NSRegularExpression {
         let basePattern = options.useRegex ? query : NSRegularExpression.escapedPattern(for: query)
         let pattern = options.wholeWord ? "\\b(?:\(basePattern))\\b" : basePattern
-        let regexOptions: NSRegularExpression.Options = options.caseSensitive ? [] : [.caseInsensitive]
+        let regexOptions: NSRegularExpression.Options = options.caseSensitive
+            ? [.anchorsMatchLines]
+            : [.caseInsensitive, .anchorsMatchLines]
         return try NSRegularExpression(pattern: pattern, options: regexOptions)
     }
 
@@ -84,11 +112,12 @@ enum WorkspaceSearchEngine {
             if ch == "*" {
                 let next = pattern.index(after: i)
                 if next < pattern.endIndex && pattern[next] == "*" {
-                    regex += ".*"
                     i = pattern.index(after: next)
                     if i < pattern.endIndex && pattern[i] == "/" {
                         regex += "(?:.*/)?"
                         i = pattern.index(after: i)
+                    } else {
+                        regex += ".*"
                     }
                     continue
                 } else {
@@ -105,19 +134,34 @@ enum WorkspaceSearchEngine {
         return regex
     }
 
-    /// Streams ripgrep output incrementally and terminates the `rg` child process immediately
+    /// Streams ripgrep JSON output incrementally and terminates the `rg` child process immediately
     /// once `maxMatches` is reached or the parent `Task` is cancelled.
+    /// Using `--json` preserves paths containing colons and returns exact per-line submatch counts.
     static func searchWithRipgrepIfAvailable(
         query: String,
         options: WorkspaceSearchOptions,
         rootURL: URL,
         maxMatches: Int = 1500
     ) -> [SearchMatch]? {
+        searchBatchWithRipgrepIfAvailable(
+            query: query,
+            options: options,
+            rootURL: rootURL,
+            maxMatches: maxMatches
+        )?.matches
+    }
+
+    static func searchBatchWithRipgrepIfAvailable(
+        query: String,
+        options: WorkspaceSearchOptions,
+        rootURL: URL,
+        maxMatches: Int = 1500
+    ) -> WorkspaceSearchResultBatch? {
         guard let rgPath = LSPManager.findExecutableInCommonPaths("rg") else {
             return nil
         }
 
-        var args = ["--line-number", "--no-heading", "--color=never", "--max-filesize", "2M"]
+        var args = ["--json", "--max-filesize", "2M"]
         args.append(options.caseSensitive ? "--case-sensitive" : "--ignore-case")
         if options.wholeWord { args.append("--word-regexp") }
         if !options.useRegex { args.append("--fixed-strings") }
@@ -162,19 +206,37 @@ enum WorkspaceSearchEngine {
         var matches: [SearchMatch] = []
         matches.reserveCapacity(min(256, maxMatches))
         var stoppedEarly = false
+        var truncated = false
 
-        func parseRGLine(_ line: String) {
-            guard matches.count < maxMatches else { return }
-            guard let firstColon = line.firstIndex(of: ":") else { return }
-            let afterFirst = line.index(after: firstColon)
-            guard afterFirst < line.endIndex, let secondColon = line[afterFirst...].firstIndex(of: ":") else { return }
-
-            var relPath = String(line[..<firstColon])
+        func parseRGJSONLine(_ line: String) {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["type"] as? String) == "match",
+                  let matchData = obj["data"] as? [String: Any],
+                  let pathObj = matchData["path"] as? [String: Any],
+                  let rawPath = pathObj["text"] as? String,
+                  let lineNum = matchData["line_number"] as? Int,
+                  lineNum > 0 else {
+                return
+            }
+            if matches.count >= maxMatches {
+                truncated = true
+                return
+            }
+            var relPath = rawPath
             if relPath.hasPrefix("./") {
                 relPath = String(relPath.dropFirst(2))
             }
-            guard let lineNum = Int(line[afterFirst..<secondColon]), lineNum > 0 else { return }
-            let preview = String(line[line.index(after: secondColon)...]).trimmingCharacters(in: .whitespaces)
+            let rawLineText: String
+            if let linesObj = matchData["lines"] as? [String: Any],
+               let text = linesObj["text"] as? String {
+                rawLineText = text.trimmingCharacters(in: CharacterSet.newlines)
+            } else {
+                rawLineText = ""
+            }
+            let submatches = matchData["submatches"] as? [[String: Any]] ?? []
+            let occurrences = max(1, submatches.count)
+            let preview = rawLineText.trimmingCharacters(in: .whitespaces)
             let fileURL = rootURL.appendingPathComponent(relPath).standardized
 
             matches.append(
@@ -182,7 +244,8 @@ enum WorkspaceSearchEngine {
                     url: fileURL,
                     relativePath: relPath,
                     lineNumber: lineNum,
-                    linePreview: preview
+                    linePreview: preview,
+                    matchCount: occurrences
                 )
             )
         }
@@ -200,14 +263,15 @@ enum WorkspaceSearchEngine {
         while true {
             if Task.isCancelled || Date() > deadline {
                 stoppedEarly = true
+                truncated = Date() > deadline
                 ProcessRunner.terminateProcessTree(rootPID: pid)
                 break
             }
             let chunk = (try? outHandle.read(upToCount: 32_768)) ?? Data()
             if chunk.isEmpty { break }
             for line in decoder.append(chunk) {
-                parseRGLine(line)
-                if matches.count >= maxMatches {
+                parseRGJSONLine(line)
+                if truncated {
                     stoppedEarly = true
                     ProcessRunner.terminateProcessTree(rootPID: pid)
                     break
@@ -218,20 +282,20 @@ enum WorkspaceSearchEngine {
 
         if !stoppedEarly {
             for line in decoder.flush() {
-                parseRGLine(line)
+                parseRGJSONLine(line)
             }
         }
         try? outHandle.close()
         process.waitUntilExit()
 
         if stoppedEarly {
-            return matches
+            return WorkspaceSearchResultBatch(matches: matches, isTruncated: truncated)
         }
         // rg exit code: 0 = matches found, 1 = no matches, 2 = error
         guard process.terminationStatus == 0 || process.terminationStatus == 1 else {
             return nil
         }
-        return matches
+        return WorkspaceSearchResultBatch(matches: matches, isTruncated: truncated)
     }
 
     static func searchFallback(
@@ -241,13 +305,30 @@ enum WorkspaceSearchEngine {
         rootPath: String,
         maxMatches: Int = 1500
     ) throws -> [SearchMatch] {
+        try searchFallbackBatch(
+            query: query,
+            options: options,
+            files: files,
+            rootPath: rootPath,
+            maxMatches: maxMatches
+        ).matches
+    }
+
+    static func searchFallbackBatch(
+        query: String,
+        options: WorkspaceSearchOptions,
+        files: [URL],
+        rootPath: String,
+        maxMatches: Int = 1500
+    ) throws -> WorkspaceSearchResultBatch {
         let regex = try buildRegex(query: query, options: options)
         let includeMatcher = CompiledGlobMatcher(rawGlobs: options.includeGlob)
         let excludeMatcher = CompiledGlobMatcher(rawGlobs: options.excludeGlob)
 
         var matches: [SearchMatch] = []
+        var truncated = false
         for url in files {
-            if Task.isCancelled { return matches }
+            if Task.isCancelled { return WorkspaceSearchResultBatch(matches: matches, isTruncated: truncated) }
             let relPath = url.path.hasPrefix(rootPath + "/")
                 ? String(url.path.dropFirst(rootPath.count + 1))
                 : url.lastPathComponent
@@ -262,10 +343,10 @@ enum WorkspaceSearchEngine {
                 continue
             }
             guard let data = try? Data(contentsOf: url),
-                  !WorkspaceState.isLikelyBinaryData(data),
-                  let content = String(data: data, encoding: .utf8) else {
+                  let decoded = WorkspaceState.decodeTextFileStrict(data) else {
                 continue
             }
+            let content = decoded.text
 
             let fullNS = content as NSString
             guard regex.firstMatch(in: content, range: NSRange(location: 0, length: fullNS.length)) != nil else {
@@ -280,23 +361,27 @@ enum WorkspaceSearchEngine {
                 }
                 lineNumber += 1
                 let nsLine = lineText as NSString
-                if regex.firstMatch(in: lineText, range: NSRange(location: 0, length: nsLine.length)) != nil {
+                let count = regex.numberOfMatches(in: lineText, range: NSRange(location: 0, length: nsLine.length))
+                if count > 0 {
+                    if matches.count >= maxMatches {
+                        truncated = true
+                        stop = true
+                        return
+                    }
                     matches.append(
                         SearchMatch(
                             url: url,
                             relativePath: relPath,
                             lineNumber: lineNumber,
-                            linePreview: lineText.trimmingCharacters(in: .whitespaces)
+                            linePreview: lineText.trimmingCharacters(in: .whitespaces),
+                            matchCount: count
                         )
                     )
-                    if matches.count >= maxMatches {
-                        stop = true
-                    }
                 }
             }
-            if matches.count >= maxMatches { break }
+            if truncated { break }
         }
-        return matches
+        return WorkspaceSearchResultBatch(matches: matches, isTruncated: truncated)
     }
 
     static func replaceInContent(
@@ -333,10 +418,14 @@ extension WorkspaceState {
 
     func performGlobalSearch(query: String? = nil, debounceMs: UInt64 = 120) {
         searchTask?.cancel()
-        let activeQuery = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration &+= 1
+        let expectedGen = searchGeneration
+        let activeQuery = query ?? searchQuery
         guard !activeQuery.isEmpty else {
             searchResults = []
             searchRegexError = nil
+            searchState.isResultTruncated = false
+            searchState.lastCompletedSearch = nil
             isSearching = false
             return
         }
@@ -348,13 +437,17 @@ extension WorkspaceState {
         } catch {
             searchRegexError = error.localizedDescription
             searchResults = []
+            searchState.isResultTruncated = false
+            searchState.lastCompletedSearch = nil
             isSearching = false
             return
         }
 
         isSearching = true
+        searchState.isResultTruncated = false
+        searchState.lastCompletedSearch = nil
         let files = allWorkspaceFiles
-        let root = rootURL
+        let root = rootURL.standardized
         let rootPath = root.path
 
         searchTask = Task.detached(priority: .userInitiated) {
@@ -363,26 +456,42 @@ extension WorkspaceState {
             }
             guard !Task.isCancelled else { return }
 
-            let finalMatches: [SearchMatch]
-            if let rgMatches = WorkspaceSearchEngine.searchWithRipgrepIfAvailable(
+            let resultBatch: WorkspaceSearchResultBatch
+            if let rgBatch = WorkspaceSearchEngine.searchBatchWithRipgrepIfAvailable(
                 query: activeQuery,
                 options: options,
                 rootURL: root
             ) {
-                finalMatches = rgMatches
+                resultBatch = rgBatch
             } else {
-                finalMatches = (try? WorkspaceSearchEngine.searchFallback(
+                resultBatch = (try? WorkspaceSearchEngine.searchFallbackBatch(
                     query: activeQuery,
                     options: options,
                     files: files,
                     rootPath: rootPath
-                )) ?? []
+                )) ?? WorkspaceSearchResultBatch(matches: [], isTruncated: false)
             }
 
             guard !Task.isCancelled else { return }
+            let uniqueFileCount = Set(resultBatch.matches.map { $0.url.standardized.path }).count
+            let totalOccurrences = resultBatch.matches.reduce(0) { $0 + max(1, $1.matchCount) }
+            let signature = CompletedGlobalSearchSignature(
+                rootPath: rootPath,
+                query: activeQuery,
+                options: options,
+                isTruncated: resultBatch.isTruncated,
+                totalOccurrences: totalOccurrences,
+                matchingLineCount: resultBatch.matches.count,
+                matchingFileCount: uniqueFileCount
+            )
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled else { return }
-                self.searchResults = finalMatches
+                guard let self,
+                      !Task.isCancelled,
+                      self.rootURL.standardized.path == rootPath,
+                      self.searchGeneration == expectedGen else { return }
+                self.searchResults = resultBatch.matches
+                self.searchState.isResultTruncated = resultBatch.isTruncated
+                self.searchState.lastCompletedSearch = signature
                 self.isSearching = false
             }
         }
@@ -394,33 +503,63 @@ extension WorkspaceState {
         query: String? = nil,
         replacement: String? = nil
     ) -> WorkspaceReplaceSummary {
-        let q = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = query ?? searchQuery
         guard !q.isEmpty, !targetURLs.isEmpty else {
             return WorkspaceReplaceSummary(filesModified: 0, replacementsCount: 0)
         }
         let rep = replacement ?? globalReplaceQuery
         let options = currentSearchOptions
+        let resolvedRootPath = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = resolvedRootPath == "/" ? "/" : resolvedRootPath + "/"
 
         var filesModified = 0
         var totalReplacements = 0
+        var skippedConflict = 0
+        var skippedEncoding = 0
+        var failedCount = 0
         var seenPaths = Set<String>()
 
         for rawURL in targetURLs {
             let url = rawURL.standardized
+            let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedURL.path.hasPrefix(rootPrefix) else {
+                failedCount += 1
+                continue
+            }
             guard seenPaths.insert(url.path).inserted else { continue }
 
             let openIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == url.path })
+            if let openIdx, (openTabs[openIdx].hasExternalConflict || openTabs[openIdx].isDeletedOnDisk) {
+                skippedConflict += 1
+                continue
+            }
+
             let sourceText: String
             let fileEncoding: String.Encoding
+            let diskSnapshot: FileDiskSnapshot?
+            let diskHash: Data?
             if let openIdx {
                 sourceText = openTabs[openIdx].content
                 fileEncoding = openTabs[openIdx].encoding
-            } else if let data = try? Data(contentsOf: url),
-                      let decoded = Self.decodeTextFileStrict(data) {
+                diskSnapshot = openTabs[openIdx].savedDiskSnapshot
+                diskHash = openTabs[openIdx].savedDiskContentHash
+            } else {
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    skippedConflict += 1
+                    continue
+                }
+                guard let data = try? Data(contentsOf: url) else {
+                    failedCount += 1
+                    continue
+                }
+                guard let decoded = Self.decodeTextFileStrict(data) else {
+                    skippedEncoding += 1
+                    continue
+                }
                 sourceText = decoded.text
                 fileEncoding = decoded.encoding
-            } else {
-                continue
+                diskSnapshot = FileDiskSnapshot.capture(at: url)
+                diskHash = Self.sha256Digest(of: data)
             }
 
             guard let result = try? WorkspaceSearchEngine.replaceInContent(
@@ -436,35 +575,85 @@ extension WorkspaceState {
             // update the open dirty buffer in memory so isDirty and Undo remain intact.
             if let openIdx, openTabs[openIdx].isDirty {
                 let targetID = openTabs[openIdx].id
-                _ = openTabs[openIdx].updateBufferContent(result.updated)
+                if targetID == focusedTabID, let replaceAll = onReplaceAllTextInActiveEditor {
+                    replaceAll(result.updated)
+                } else {
+                    _ = openTabs[openIdx].updateBufferContent(result.updated)
+                    openTabs[openIdx].externalReloadRevision += 1
+                    for pane in [EditorPane.primary, .secondary] {
+                        handlers(for: pane)?.syncBufferExternally?(targetID, result.updated)
+                    }
+                    if isProductionDefaults {
+                        LSPManager.shared.notifyDocumentChanged(
+                            url: url,
+                            language: openTabs[openIdx].language,
+                            content: result.updated,
+                            workspaceRoot: rootURL
+                        )
+                    }
+                }
+                syncMarkdownPreviewIfOpen(forSourceURL: url, content: result.updated)
                 filesModified += 1
                 totalReplacements += result.count
-                for pane in [EditorPane.primary, .secondary] {
-                    handlers(for: pane)?.syncBufferExternally?(targetID, result.updated)
+                continue
+            }
+
+            // Verify disk baseline before modifying clean files on disk.
+            let diskCheck = checkDiskStateBeforeWrite(
+                at: url,
+                baselineSnapshot: diskSnapshot,
+                baselineHash: diskHash,
+                baselineText: sourceText,
+                encoding: fileEncoding,
+                hasExternalConflict: false,
+                isDeletedOnDisk: false
+            )
+            switch diskCheck {
+            case .ok:
+                break
+            case .conflict:
+                if let openIdx {
+                    openTabs[openIdx].hasExternalConflict = true
+                    cancelAutoSave(for: openTabs[openIdx].id)
                 }
-                if isProductionDefaults {
-                    LSPManager.shared.notifyDocumentChanged(
-                        url: url,
-                        language: openTabs[openIdx].language,
-                        content: result.updated,
-                        workspaceRoot: rootURL
-                    )
+                skippedConflict += 1
+                continue
+            case .deleted:
+                if let openIdx {
+                    openTabs[openIdx].isDeletedOnDisk = true
+                    cancelAutoSave(for: openTabs[openIdx].id)
                 }
+                skippedConflict += 1
+                continue
+            case .unreadable:
+                failedCount += 1
+                continue
+            }
+
+            // Strictly preserve the original file encoding; never fall back to UTF-8 and corrupt the file.
+            guard let encoded = Self.encodeText(result.updated, encoding: fileEncoding) else {
+                skippedEncoding += 1
                 continue
             }
 
             do {
-                if let encoded = Self.encodeText(result.updated, encoding: fileEncoding) {
-                    try encoded.write(to: url, options: .atomic)
-                } else {
-                    try result.updated.write(to: url, atomically: true, encoding: .utf8)
-                }
+                try encoded.write(to: url, options: .atomic)
+                let savedMeta = FileDiskSnapshot.capture(at: url)
+                let savedHash = Self.sha256Digest(of: encoded)
                 filesModified += 1
                 totalReplacements += result.count
 
                 if let openIdx {
-                    openTabs[openIdx].replaceBufferAndMarkSaved(result.updated)
+                    openTabs[openIdx].replaceBufferAndMarkSaved(
+                        result.updated,
+                        diskSnapshot: savedMeta,
+                        diskContentHash: savedHash
+                    )
                     openTabs[openIdx].externalReloadRevision += 1
+                    for pane in [EditorPane.primary, .secondary] {
+                        handlers(for: pane)?.syncBufferExternally?(openTabs[openIdx].id, result.updated)
+                    }
+                    syncMarkdownPreviewIfOpen(forSourceURL: url, content: result.updated)
                     if isProductionDefaults {
                         LSPManager.shared.notifyDocumentSaved(
                             url: url,
@@ -475,25 +664,49 @@ extension WorkspaceState {
                     }
                 }
             } catch {
+                failedCount += 1
                 continue
             }
         }
 
+        let summary = WorkspaceReplaceSummary(
+            filesModified: filesModified,
+            replacementsCount: totalReplacements,
+            filesSkippedConflict: skippedConflict,
+            filesSkippedEncoding: skippedEncoding,
+            filesFailed: failedCount
+        )
         if filesModified > 0 {
             refreshGitMetadata()
             performGlobalSearch(debounceMs: 0)
+            syncFindStateAfterTabOrFocusChange()
+        }
+        if summary.totalIssues > 0 {
+            statusMessage = L10n("search.replacedSummaryWithIssuesFormat", totalReplacements, filesModified, summary.totalIssues)
+        } else if filesModified > 0 {
             statusMessage = L10n("search.replacedSummaryFormat", totalReplacements, filesModified)
         }
-        return WorkspaceReplaceSummary(filesModified: filesModified, replacementsCount: totalReplacements)
+        return summary
     }
 
     func confirmAndReplaceAllInWorkspace() {
+        guard !searchState.isSearching,
+              let completed = searchState.lastCompletedSearch,
+              completed.rootPath == rootURL.standardized.path,
+              completed.query == searchQuery,
+              completed.options == currentSearchOptions else {
+            statusMessage = L10n("search.replaceAll.staleResults")
+            return
+        }
         let uniqueFiles = Array(Set(searchResults.map { $0.url.standardized }))
         guard !uniqueFiles.isEmpty else { return }
 
         let alert = NSAlert()
-        alert.messageText = L10n("search.replaceAll.confirmTitleFormat", searchResults.count, uniqueFiles.count)
-        alert.informativeText = L10n("search.replaceAll.confirmMessageFormat", searchQuery, globalReplaceQuery)
+        alert.messageText = L10n("search.replaceAll.confirmTitleFormat", completed.totalOccurrences, uniqueFiles.count)
+        let baseMessage = L10n("search.replaceAll.confirmMessageFormat", searchQuery, globalReplaceQuery)
+        alert.informativeText = completed.isTruncated
+            ? baseMessage + "\n\n" + L10n("search.replaceAll.confirmTruncatedNote")
+            : baseMessage
         alert.alertStyle = .warning
         alert.addButton(withTitle: L10n("find.replaceAllButton"))
         alert.addButton(withTitle: L10n("common.cancel"))

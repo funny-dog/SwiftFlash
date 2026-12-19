@@ -286,7 +286,12 @@ final class FileItem: Identifiable, ObservableObject {
         "DerivedData", "__pycache__", ".pytest_cache", "target", ".vscode", ".idea"
     ]
 
-    init(url: URL, isDirectory: Bool) {
+    private let filter: ExplorerFilter
+    private let prefix: String
+
+    init(url: URL, isDirectory: Bool, filter: ExplorerFilter = .init(), prefix: String = "") {
+        self.filter = filter
+        self.prefix = prefix
         self.id = url.path
         self.url = url
         self.name = url.lastPathComponent
@@ -309,9 +314,9 @@ final class FileItem: Identifiable, ObservableObject {
         var items: [FileItem] = []
         for childURL in urls {
             let name = childURL.lastPathComponent
-            if Self.ignoredNames.contains(name) { continue }
+            if !filter.allows(prefix + name) { continue }
             let isDir = (try? childURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            items.append(FileItem(url: childURL, isDirectory: isDir))
+            items.append(FileItem(url: childURL, isDirectory: isDir, filter: filter, prefix: prefix + name + "/"))
         }
 
         items.sort { lhs, rhs in
@@ -324,13 +329,32 @@ final class FileItem: Identifiable, ObservableObject {
     }
 }
 
+/// Lightweight filesystem metadata snapshot used to detect external changes without reading file bytes on every keystroke.
+struct FileDiskSnapshot: Equatable, Hashable, Sendable {
+    let modificationDate: Date?
+    let fileSize: Int64?
+    let inode: UInt64?
+
+    static func capture(at url: URL) -> FileDiskSnapshot? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.standardized.path) else {
+            return nil
+        }
+        let modDate = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.int64Value
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        return FileDiskSnapshot(modificationDate: modDate, fileSize: size, inode: inode)
+    }
+}
+
 /// Reference-backed text buffer allowing in-place keystroke updates without triggering
 /// `@Published var openTabs` full-window SwiftUI redraw storms on every typed character.
 @MainActor
 final class TextBufferBox {
     var text: String
-    init(_ text: String) {
+    var contentVersion: UInt64
+    init(_ text: String, contentVersion: UInt64 = 0) {
         self.text = text
+        self.contentVersion = contentVersion
     }
 }
 
@@ -350,6 +374,10 @@ struct EditorTab: Identifiable, Equatable {
     var title: String
     private var contentBox: TextBufferBox
     var savedContent: String
+    var manualIndent = false
+    var manualEnding = false
+    var manualEncoding = false
+    var isPinned = false
     var isDirty: Bool
     var language: CodeLanguage
     var encoding: String.Encoding = .utf8
@@ -359,6 +387,9 @@ struct EditorTab: Identifiable, Equatable {
     var pendingJumpColumn: Int?
     var externalReloadRevision: Int = 0
     var hasExternalConflict: Bool = false
+    var isDeletedOnDisk: Bool = false
+    var savedDiskSnapshot: FileDiskSnapshot? = nil
+    var savedDiskContentHash: Data? = nil
     var isLargeFileMode: Bool = false
 
     var isMarkdownPreview: Bool {
@@ -366,9 +397,19 @@ struct EditorTab: Identifiable, Equatable {
     }
 
     @MainActor
+    var contentVersion: UInt64 {
+        contentBox.contentVersion
+    }
+
+    @MainActor
     var content: String {
         get { contentBox.text }
-        nonmutating set { contentBox.text = newValue }
+        nonmutating set {
+            if contentBox.text != newValue {
+                contentBox.text = newValue
+                contentBox.contentVersion &+= 1
+            }
+        }
     }
 
     @MainActor
@@ -387,6 +428,9 @@ struct EditorTab: Identifiable, Equatable {
         pendingJumpColumn: Int? = nil,
         externalReloadRevision: Int = 0,
         hasExternalConflict: Bool = false,
+        isDeletedOnDisk: Bool = false,
+        savedDiskSnapshot: FileDiskSnapshot? = nil,
+        savedDiskContentHash: Data? = nil,
         isLargeFileMode: Bool? = nil
     ) {
         self.id = id
@@ -404,13 +448,19 @@ struct EditorTab: Identifiable, Equatable {
         self.pendingJumpColumn = pendingJumpColumn
         self.externalReloadRevision = externalReloadRevision
         self.hasExternalConflict = hasExternalConflict
+        self.isDeletedOnDisk = isDeletedOnDisk
+        self.savedDiskSnapshot = savedDiskSnapshot
+        self.savedDiskContentHash = savedDiskContentHash
         self.isLargeFileMode = isLargeFileMode ?? (content.utf8.count > WorkspaceState.largeFileModeThresholdBytes)
     }
 
     /// Updates buffer text in place and returns whether `isDirty` changed.
     @MainActor
     mutating func updateBufferContent(_ newText: String) -> Bool {
-        contentBox.text = newText
+        if contentBox.text != newText {
+            contentBox.text = newText
+            contentBox.contentVersion &+= 1
+        }
         let nowDirty = (virtualKey == nil && newText != savedContent)
         if nowDirty != isDirty {
             isDirty = nowDirty
@@ -420,11 +470,20 @@ struct EditorTab: Identifiable, Equatable {
     }
 
     @MainActor
-    mutating func replaceBufferAndMarkSaved(_ newText: String) {
+    mutating func replaceBufferAndMarkSaved(
+        _ newText: String,
+        diskSnapshot: FileDiskSnapshot? = nil,
+        diskContentHash: Data? = nil,
+        isDeletedOnDisk: Bool = false
+    ) {
         contentBox.text = newText
+        contentBox.contentVersion &+= 1
         savedContent = newText
         isDirty = false
         hasExternalConflict = false
+        self.isDeletedOnDisk = isDeletedOnDisk
+        self.savedDiskSnapshot = diskSnapshot
+        self.savedDiskContentHash = diskContentHash
     }
 
     static func == (lhs: EditorTab, rhs: EditorTab) -> Bool {
@@ -432,13 +491,24 @@ struct EditorTab: Identifiable, Equatable {
             && lhs.url == rhs.url
             && lhs.virtualKey == rhs.virtualKey
             && lhs.title == rhs.title
+            && lhs.isPinned == rhs.isPinned
+            && lhs.indentStyle == rhs.indentStyle
+            && lhs.lineEnding == rhs.lineEnding
             && lhs.isDirty == rhs.isDirty
             && lhs.language == rhs.language
             && lhs.externalReloadRevision == rhs.externalReloadRevision
             && lhs.pendingJumpLine == rhs.pendingJumpLine
             && lhs.pendingJumpColumn == rhs.pendingJumpColumn
             && lhs.hasExternalConflict == rhs.hasExternalConflict
+            && lhs.isDeletedOnDisk == rhs.isDeletedOnDisk
     }
+}
+
+enum TabCloseResult: Equatable, Sendable {
+    case closed
+    case cancelled
+    case saveFailed
+    case notFound
 }
 
 enum EditorPane: String, Equatable, Hashable, Sendable {
@@ -452,6 +522,21 @@ struct SearchMatch: Identifiable, Hashable, Sendable {
     let relativePath: String
     let lineNumber: Int
     let linePreview: String
+    let matchCount: Int
+
+    init(
+        url: URL,
+        relativePath: String,
+        lineNumber: Int,
+        linePreview: String,
+        matchCount: Int = 1
+    ) {
+        self.url = url
+        self.relativePath = relativePath
+        self.lineNumber = lineNumber
+        self.linePreview = linePreview
+        self.matchCount = max(1, matchCount)
+    }
 }
 
 enum SidebarMode: String, CaseIterable, Sendable {

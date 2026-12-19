@@ -6,7 +6,7 @@ import SwiftUI
 struct ChromeGhostIconButton: View {
     let icon: String
     var title: String? = nil
-    var iconSize: CGFloat = 11.5
+    var iconSize: CGFloat? = nil
     var isActive: Bool = false
     var isDisabled: Bool = false
     var accentColor: NSColor? = nil
@@ -44,22 +44,26 @@ struct ChromeGhostIconButton: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let resolvedFontSize = themeManager.uiCompactFontSize
+        let resolvedIconSize = iconSize ?? ThemeManager.iconSize(forFontSize: themeManager.uiHeaderFontSize, ratio: 1.15, minimum: 13)
+        let hitWidth = max(26, resolvedIconSize + 11)
+        let hitHeight = max(24, resolvedIconSize + 9)
         Button(action: action) {
             Group {
                 if let title {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 4.5) {
                         Image(systemName: icon)
-                            .font(.system(size: iconSize, weight: .medium))
+                            .font(.system(size: resolvedIconSize, weight: .medium))
                         Text(title)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(themeManager.uiSwiftUIFont(size: resolvedFontSize, weight: .medium))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 7.5)
                     .padding(.vertical, 3.5)
                 } else {
                     Image(systemName: icon)
-                        .font(.system(size: iconSize, weight: .medium))
-                        .frame(width: 24, height: 22)
+                        .font(.system(size: resolvedIconSize, weight: .medium))
+                        .frame(width: hitWidth, height: hitHeight)
                 }
             }
             .foregroundColor(Color(nsColor: foregroundNSColor))

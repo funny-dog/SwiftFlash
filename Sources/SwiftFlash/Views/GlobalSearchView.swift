@@ -42,7 +42,7 @@ struct GlobalSearchView: View {
                         searchState.isGlobalReplaceExpanded.toggle()
                     } label: {
                         Image(systemName: searchState.isGlobalReplaceExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                             .frame(width: 14, height: 18)
                     }
@@ -51,7 +51,7 @@ struct GlobalSearchView: View {
 
                     HStack(spacing: 5) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12)))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
 
                         TextField(L10n("search.placeholder"), text: $searchState.searchQuery)
@@ -71,7 +71,7 @@ struct GlobalSearchView: View {
                                 searchState.searchQuery = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10.5))
+                                    .font(.system(size: 12.5))
                                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                             }
                             .buttonStyle(.plain)
@@ -121,14 +121,14 @@ struct GlobalSearchView: View {
                             workspace.confirmAndReplaceAllInWorkspace()
                         } label: {
                             Image(systemName: "arrow.2.squarepath")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(Color(nsColor: ZedTheme.pillText))
-                                .frame(width: 24, height: 24)
+                                .frame(width: 26, height: 26)
                                 .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
                         }
                         .buttonStyle(.plain)
-                        .disabled(searchState.searchResults.isEmpty)
-                        .opacity(searchState.searchResults.isEmpty ? 0.45 : 1)
+                        .disabled(searchState.isSearching || searchState.searchResults.isEmpty)
+                        .opacity((searchState.isSearching || searchState.searchResults.isEmpty) ? 0.45 : 1)
                         .help(L10n("search.replaceAll.help"))
                     }
                 }
@@ -155,7 +155,7 @@ struct GlobalSearchView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "line.3.horizontal.decrease")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                             Text(L10n("search.filesFilter"))
                                 .font(.system(size: 10, weight: .medium))
                         }
@@ -202,9 +202,21 @@ struct GlobalSearchView: View {
                             .font(.system(size: 10.5))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     } else if !searchState.searchQuery.isEmpty {
-                        Text(L10n("search.matchesInFilesFormat", searchState.searchResults.count, groupedResults.count))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n(
+                                "search.matchesLinesFilesFormat",
+                                searchState.totalOccurrenceCount,
+                                searchState.searchResults.count,
+                                groupedResults.count
+                            ))
                             .font(.system(size: 10.5))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            if searchState.isResultTruncated {
+                                Text(L10n("search.resultsTruncated"))
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                            }
+                        }
                     } else {
                         Text(L10n("search.hint"))
                             .font(.system(size: 10.5))
@@ -256,12 +268,12 @@ struct GlobalSearchView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 0.85, minimum: 10), weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .frame(width: 10)
+                        .frame(width: 12)
 
                     Image(systemName: lang.iconName)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12)))
                         .foregroundColor(Color(nsColor: lang.iconColor))
 
                     Text(group.relativePath)
@@ -284,15 +296,20 @@ struct GlobalSearchView: View {
             .buttonStyle(.plain)
 
             if workspace.isGlobalReplaceExpanded {
+                let isStale = workspace.searchState.isSearching
+                    || workspace.searchState.lastCompletedSearch?.query != workspace.searchQuery
+                    || workspace.searchState.lastCompletedSearch?.options != workspace.currentSearchOptions
                 Button {
                     _ = workspace.replaceInWorkspaceFiles(urls: [group.url])
                 } label: {
                     Image(systemName: "arrow.2.squarepath")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 11.5))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
+                .disabled(isStale)
+                .opacity(isStale ? 0.45 : 1)
                 .help(L10n("search.replaceFileHelp"))
             }
         }

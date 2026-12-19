@@ -25,6 +25,14 @@ final class FloatingIslandsTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "swiftflash.windowLayoutStyle"), WindowLayoutStyle.classic.rawValue)
     }
 
+    func testWindowLayoutStyleDefaultsToFloatingIslands() {
+        XCTAssertEqual(WindowLayoutStyle.defaultStyle, .floatingIslands)
+        XCTAssertEqual(WindowLayoutStyle.resolve(rawValue: nil), .floatingIslands)
+        XCTAssertEqual(WindowLayoutStyle.resolve(rawValue: "unknown"), .floatingIslands)
+        XCTAssertEqual(WindowLayoutStyle.resolve(rawValue: "classic"), .classic)
+        XCTAssertEqual(WindowLayoutStyle.resolve(rawValue: "floatingIslands"), .floatingIslands)
+    }
+
     func testFloatingLayoutMetricsBoundaries() {
         let normal = FloatingLayoutMetrics.resolve(for: CGSize(width: 1040, height: 640), isFullScreen: false)
         XCTAssertFalse(normal.isCompact)
@@ -33,7 +41,7 @@ final class FloatingIslandsTests: XCTestCase {
         XCTAssertEqual(normal.islandSpacing, 10)
         XCTAssertEqual(normal.headerHeight, 40)
         XCTAssertEqual(normal.cornerRadius, 14)
-        XCTAssertEqual(normal.headerControlsOffsetY, -4)
+        XCTAssertEqual(normal.headerControlsOffsetY, 0)
 
         let narrowWidth = FloatingLayoutMetrics.resolve(for: CGSize(width: 1039, height: 700), isFullScreen: false)
         XCTAssertTrue(narrowWidth.isCompact)
@@ -42,7 +50,7 @@ final class FloatingIslandsTests: XCTestCase {
         XCTAssertEqual(narrowWidth.islandSpacing, 6)
         XCTAssertEqual(narrowWidth.headerHeight, 36)
         XCTAssertEqual(narrowWidth.cornerRadius, 11)
-        XCTAssertEqual(narrowWidth.headerControlsOffsetY, -2)
+        XCTAssertEqual(narrowWidth.headerControlsOffsetY, 0)
 
         let shortHeight = FloatingLayoutMetrics.resolve(for: CGSize(width: 1360, height: 639), isFullScreen: false)
         XCTAssertTrue(shortHeight.isCompact)

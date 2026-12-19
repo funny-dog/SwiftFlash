@@ -1373,6 +1373,7 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     let emulator: VT100TerminalEmulator
     private let pty = PTYProcessController()
     private var hasStarted = false
+    var hasStartedProcess: Bool { hasStarted }
     private var generation: UInt64 = 0
     private var pendingOutputBuffer = Data()
     private var outputFlushTask: Task<Void, Never>?
@@ -1554,11 +1555,13 @@ final class TerminalTabManager: ObservableObject {
 
     func syncWorkspaceDirectory(_ url: URL) {
         guard let tab = activeTab else { return }
+        // Only update unstarted sessions whose shell has not spawned yet.
+        // Live/started sessions must display their real working directory (updated via OSC 7).
+        guard !tab.hasStartedProcess && !tab.isAlive else { return }
         let std = url.standardized
         if tab.currentDirectory.standardized.path != std.path {
             tab.currentDirectory = std
             tab.title = std.lastPathComponent
-            // Never inject `cd` keystrokes into a live session that may be running vim/ssh/REPL.
         }
     }
 

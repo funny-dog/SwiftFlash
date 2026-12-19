@@ -264,13 +264,15 @@ struct MarkdownPreviewView: View {
     // MARK: - Header
 
     private var previewHeader: some View {
-        HStack(spacing: 6) {
+        let headerFont = themeManager.uiCompactFontSize
+        let headerIcon = ThemeManager.iconSize(forFontSize: headerFont, ratio: 1.08, minimum: 12)
+        return HStack(spacing: 6) {
             Image(systemName: "eye")
-                .font(.system(size: 10.5))
+                .font(.system(size: headerIcon))
                 .foregroundColor(Color(nsColor: ZedTheme.function))
 
             Text(headerTitle)
-                .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                .font(themeManager.uiSwiftUIFont(size: headerFont, weight: .medium))
                 .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -280,7 +282,7 @@ struct MarkdownPreviewView: View {
             if workspace.isSplitEditorActive {
                 ChromeGhostIconButton(
                     icon: "arrow.up.left.and.arrow.down.right",
-                    iconSize: 9.5,
+                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.0, minimum: 12),
                     helpText: L10n("editor.markdown.expandPreviewHelp")
                 ) {
                     workspace.focusPreviewOnly(tabID: tab.id)
@@ -288,7 +290,7 @@ struct MarkdownPreviewView: View {
             } else if workspace.canOpenMarkdownSource(forPreviewTabID: tab.id) {
                 ChromeGhostIconButton(
                     icon: "square.and.pencil",
-                    iconSize: 10.5,
+                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12),
                     helpText: L10n("editor.markdown.editSourceHelp")
                 ) {
                     workspace.openMarkdownSourceBeside(previewTabID: tab.id)
@@ -297,7 +299,7 @@ struct MarkdownPreviewView: View {
 
             ChromeGhostIconButton(
                 icon: "xmark",
-                iconSize: 9.5,
+                iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 0.95, minimum: 11),
                 helpText: L10n("editor.markdown.closePreviewHelp")
             ) {
                 workspace.closeTab(id: tab.id)
@@ -760,7 +762,7 @@ private struct MarkdownCodeBlockView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10))
+                            .font(.system(size: 12))
                         Text(L10n(didCopy ? "editor.markdown.copiedCode" : "editor.markdown.copyCode"))
                             .font(.system(size: 10.5))
                     }
@@ -883,7 +885,7 @@ private struct MarkdownImageView: View {
     private func placeholderView(label: String, showExternalIcon: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "photo")
-                .font(.system(size: 11))
+                .font(.system(size: 13))
                 .foregroundColor(Color(nsColor: showExternalIcon ? ZedTheme.function : ZedTheme.mutedText))
             Text(label)
                 .font(.system(size: max(11, baseFontSize - 1)))
@@ -891,7 +893,7 @@ private struct MarkdownImageView: View {
                 .lineLimit(1)
             if showExternalIcon {
                 Image(systemName: "arrow.up.right.square")
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 11.5))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
             }
         }

@@ -70,6 +70,10 @@ final class FlashTextView: TextView {
             return false
         }
 
+        if !ThemeManager.shared.editing.smartIndent {
+            replaceCharacters(in: sel, with: preferredLineEnding())
+            return true
+        }
         let nsString = textStorage.string as NSString
         let lineRange = nsString.lineRange(for: NSRange(location: sel.location, length: 0))
         let linePrefixRange = NSRange(location: lineRange.location, length: max(0, sel.location - lineRange.location))
@@ -775,7 +779,7 @@ final class FlashTextView: TextView {
         scrollSelectionToVisible()
     }
 
-    private func wordRangeAt(offset: Int, in nsString: NSString) -> NSRange {
+    func wordRangeAt(offset: Int, in nsString: NSString) -> NSRange {
         let len = nsString.length
         guard len > 0 else { return NSRange(location: 0, length: 0) }
         var pos = min(max(0, offset), len)

@@ -50,11 +50,15 @@ struct ZedTopHeaderBarView: View {
                 Color.clear
                     .frame(width: 72, height: 1)
 
+                let headerFont = themeManager.uiHeaderFontSize
+                let headerIcon = ThemeManager.iconSize(forFontSize: headerFont, ratio: 1.08, minimum: 13)
+                let headerChevron = ThemeManager.iconSize(forFontSize: headerFont, ratio: 0.85, minimum: 10)
+
                 // Back / Forward Navigation History
                 HStack(spacing: 2) {
                     ChromeGhostIconButton(
                         icon: "chevron.left",
-                        iconSize: 10.5,
+                        iconSize: headerIcon,
                         isDisabled: !navHistory.canGoBack,
                         helpText: L10n("menu.go.back") + " (⌃-)"
                     ) {
@@ -63,7 +67,7 @@ struct ZedTopHeaderBarView: View {
 
                     ChromeGhostIconButton(
                         icon: "chevron.right",
-                        iconSize: 10.5,
+                        iconSize: headerIcon,
                         isDisabled: !navHistory.canGoForward,
                         helpText: L10n("menu.go.forward") + " (⌃⇧-)"
                     ) {
@@ -84,7 +88,7 @@ struct ZedTopHeaderBarView: View {
                     }
                 } label: {
                     Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("menu.file.openFolder"))
-                        .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: headerFont, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                         .padding(.horizontal, 9)
@@ -100,11 +104,11 @@ struct ZedTopHeaderBarView: View {
                         ) {
                             workspace.toggleOverlay(.worktreeSwitcher)
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 4.5) {
                                 Image(systemName: "arrow.up.right.and.arrow.down.left")
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(.system(size: max(12, headerIcon - 1), weight: .medium))
                                 Text(workspace.currentWorktreeName)
-                                    .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                                    .font(themeManager.uiSwiftUIFont(size: headerFont, weight: .medium))
                                     .lineLimit(1)
                             }
                             .foregroundColor(
@@ -116,7 +120,7 @@ struct ZedTopHeaderBarView: View {
                     }
 
                     Text("/")
-                        .font(.system(size: 12))
+                        .font(.system(size: headerFont))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.75))
 
                     ChromeGhostPillButton(
@@ -125,11 +129,11 @@ struct ZedTopHeaderBarView: View {
                     ) {
                         workspace.toggleOverlay(.branchSwitcher)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(.system(size: headerIcon, weight: .medium))
                             Text(workspace.gitBranch)
-                                .font(themeManager.uiSwiftUIFont(size: 12, weight: .medium))
+                                .font(themeManager.uiSwiftUIFont(size: headerFont, weight: .medium))
                                 .lineLimit(1)
                         }
                         .foregroundColor(
@@ -186,7 +190,7 @@ struct ZedTopHeaderBarView: View {
                                     .foregroundColor(Color(nsColor: isTaskMenuHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
                                     .lineLimit(1)
                                 Image(systemName: "chevron.down")
-                                    .font(.system(size: 8, weight: .bold))
+                                    .font(.system(size: headerChevron, weight: .bold))
                                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                             }
                             .padding(.horizontal, 7)
@@ -206,7 +210,7 @@ struct ZedTopHeaderBarView: View {
                         if taskRunner.isRunning {
                             ChromeGhostIconButton(
                                 icon: "stop.fill",
-                                iconSize: 10.5,
+                                iconSize: headerIcon - 1,
                                 isActive: true,
                                 helpText: L10n("runner.stopHelp")
                             ) {
@@ -215,7 +219,7 @@ struct ZedTopHeaderBarView: View {
                         } else {
                             ChromeGhostIconButton(
                                 icon: "play.fill",
-                                iconSize: 10.5,
+                                iconSize: headerIcon - 1,
                                 helpText: L10n("runner.runHelp")
                             ) {
                                 workspace.runDefaultRunTask()
@@ -225,7 +229,7 @@ struct ZedTopHeaderBarView: View {
                         if taskRunner.detectedTasks.contains(where: { $0.kind == .test }) {
                             ChromeGhostIconButton(
                                 icon: "checkmark.diamond",
-                                iconSize: 11,
+                                iconSize: headerIcon,
                                 helpText: L10n("runner.testHelp")
                             ) {
                                 workspace.runDefaultTestTask()

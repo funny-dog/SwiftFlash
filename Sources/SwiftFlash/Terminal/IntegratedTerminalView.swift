@@ -28,7 +28,7 @@ struct IntegratedTerminalView: View {
                                         manager.closeTab(id: tab.id, fallbackDirectory: workspace.rootURL)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .font(.system(size: 10.5, weight: .semibold))
                                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                                     }
                                     .buttonStyle(.plain)

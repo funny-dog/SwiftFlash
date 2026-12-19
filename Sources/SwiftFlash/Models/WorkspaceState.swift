@@ -1,9 +1,20 @@
 import AppKit
+@preconcurrency import CodeEditTextView
 import Combine
 import Foundation
 import Observation
 
 // MARK: - Isolated @Observable High-Frequency UI Sub-Models (Zero Whole-Window Redraws)
+
+struct CompletedGlobalSearchSignature: Equatable, Sendable {
+    let rootPath: String
+    let query: String
+    let options: WorkspaceSearchOptions
+    let isTruncated: Bool
+    let totalOccurrences: Int
+    let matchingLineCount: Int
+    let matchingFileCount: Int
+}
 
 @MainActor
 @Observable
@@ -20,6 +31,12 @@ final class GlobalSearchState {
     var globalReplaceQuery: String = ""
     var isGlobalReplaceExpanded: Bool = false
     var searchRegexError: String? = nil
+    var isResultTruncated: Bool = false
+    var lastCompletedSearch: CompletedGlobalSearchSignature? = nil
+
+    var totalOccurrenceCount: Int {
+        searchResults.reduce(0) { $0 + max(1, $1.matchCount) }
+    }
 }
 
 @MainActor
@@ -60,6 +77,8 @@ struct EditorPaneHandlers {
     var runTestAtCursor: (() -> Void)?
     var gitDiffUpdated: (() -> Void)?
     var selectedRange: (() -> NSRange)?
+    var applySaveCleanup: ((UUID, String) -> Bool)?
+    var performEdit: ((EditorCommand) -> Void)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -76,9 +95,15 @@ final class WorkspaceState: ObservableObject {
     weak var hostWindow: NSWindow?
     /// Injectable prompt hook for unit tests; defaults to modal `NSAlert`.
     var unsavedChangesPromptHandler: ((_ title: String, _ message: String) -> UnsavedPromptDecision)?
+    /// Injectable external-conflict overwrite prompt hook for unit tests; returns `true` to overwrite/recreate.
+    var externalConflictPromptHandler: ((_ title: String, _ message: String, _ isDeleted: Bool) -> Bool)?
 
     @Published var rootURL: URL
     @Published var hasWorkspaceOpen: Bool
+    @Published var explorerSelection: Set<URL> = []
+    @Published var revealRequest = UUID()
+    var cutChangeCount: Int?
+    var onOpenTerminalAt: ((URL) -> Void)?
     @Published var rootItems: [FileItem] = []
     @Published var allWorkspaceFiles: [URL] = []
     @Published var openTabs: [EditorTab] = []
@@ -130,6 +155,11 @@ final class WorkspaceState: ObservableObject {
     @Published var gitAheadCount: Int = 0
     @Published var gitBehindCount: Int = 0
     var gitRepoTopLevel: URL?
+    var gitRepoTopLevelOwnerRootPath: String?
+    var gitContextID: UInt64 = 0
+    var gitMetadataGeneration: UInt64 = 0
+    var gitDraftGeneration: UInt64 = 0
+    var gitCommitDraftsByProject: [String: (mode: GitCommitActionMode, message: String)] = [:]
     private var activeGitOperationCount: Int = 0
 
     // Advanced Global Search & Replace State (isolated in @Observable sub-model)
@@ -197,12 +227,18 @@ final class WorkspaceState: ObservableObject {
     }
 
     // Non-published per-tab scroll/selection cache (0 redraws while scrolling or moving caret)
+    var configCache = EditorConfigCache()
+    var closedFiles: [String: [ClosedFile]] = [:]
+    var tabHistory: [UUID] = []
+    var cyclingTabs: [UUID] = []
+    var isChoosingSaveLocation = false
     var tabViewStates: [UUID: TabViewState] = [:]
 
     // Find & Replace, Diagnostics, References, Symbols, Navigation, Bottom Panel & Task Runner
     enum SettingsSection: String, CaseIterable, Sendable {
         case appearance
         case editor
+        case shortcuts
         case typography
         case commitAI
         case languageServers
@@ -346,12 +382,15 @@ final class WorkspaceState: ObservableObject {
 
     var fileIndexTask: Task<Void, Never>?
     var searchTask: Task<Void, Never>?
+    var searchGeneration: UInt64 = 0
     var gitMetadataTask: Task<Void, Never>?
     var symbolsTask: Task<Void, Never>?
     var autoSaveTasks: [UUID: Task<Void, Never>] = [:]
     private var hasLoadedWorkspaceTree = false
     private var isNavigatingHistory = false
+    private var isPerformingFocusAutoSave = false
     private var fileWatcher: WorkspaceFileWatcher?
+    private var fileWatcherGeneration: UInt64 = 0
     private var lspCancellables: Set<AnyCancellable> = []
 
     let userDefaults: UserDefaults
@@ -445,6 +484,18 @@ final class WorkspaceState: ObservableObject {
         }
 
         if isProductionDefaults {
+            ThemeManager.shared.$editing.removeDuplicates().scan((preferences, preferences)) { ($0.1, $1) }
+                .dropFirst().receive(on: DispatchQueue.main)
+                .sink { [weak self] previous, next in
+                    guard let self else { return }
+                    if previous.editorConfig != next.editorConfig || previous.width != next.width ||
+                        previous.detectIndent != next.detectIndent || previous.useTabs != next.useTabs || previous.crlf != next.crlf {
+                        self.refreshEditingRules()
+                    }
+                    if self.hasWorkspaceOpen && (previous.excluded != next.excluded || previous.showHidden != next.showHidden) {
+                        self.reloadWorkspace(refreshGit: false)
+                    }
+                }.store(in: &lspCancellables)
             if self.hasWorkspaceOpen {
                 LSPManager.shared.registerWorkspaceOwner(self.rootURL, ownerID: self.workspaceID)
             }
@@ -553,10 +604,16 @@ final class WorkspaceState: ObservableObject {
 
     func startFileWatcher(for directory: URL) {
         fileWatcher?.stop()
+        fileWatcherGeneration &+= 1
+        let expectedGen = fileWatcherGeneration
+        let expectedRootPath = directory.standardized.path
         guard Self.isExistingDirectory(directory) else { return }
         let watcher = WorkspaceFileWatcher(debounceInterval: 0.28) { [weak self] batch in
             Task { @MainActor [weak self] in
-                self?.handleExternalFileChangeBatch(batch)
+                guard let self,
+                      self.fileWatcherGeneration == expectedGen,
+                      self.rootURL.standardized.path == expectedRootPath else { return }
+                self.handleExternalFileChangeBatch(batch)
             }
         }
         watcher.start(watching: directory)
@@ -566,6 +623,9 @@ final class WorkspaceState: ObservableObject {
     func handleExternalFileChangeBatch(_ batch: WorkspaceFileChangeBatch) {
         guard hasWorkspaceOpen else { return }
 
+        if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.editorconfig") }) || (batch.structureChanged && configCache.hasChanges) {
+            refreshEditingRules()
+        }
         if batch.structureChanged {
             reloadWorkspace(refreshGit: false)
         }
@@ -573,49 +633,17 @@ final class WorkspaceState: ObservableObject {
             refreshGitMetadata()
         }
 
-        if !batch.modifiedFilePaths.isEmpty {
+        if batch.structureChanged {
+            recheckOpenTabsDiskState(onlyPaths: nil)
+        } else if !batch.modifiedFilePaths.isEmpty {
             let modifiedSet = Set(batch.modifiedFilePaths.map { URL(fileURLWithPath: $0).standardized.path })
-            for idx in openTabs.indices {
-                guard let tabURL = openTabs[idx].url else { continue }
-                let tabPath = tabURL.standardized.path
-                let resolvedTabPath = tabURL.resolvingSymlinksInPath().standardized.path
-                guard modifiedSet.contains(tabPath) || modifiedSet.contains(resolvedTabPath) else { continue }
+            recheckOpenTabsDiskState(onlyPaths: modifiedSet)
+        }
 
-                guard FileManager.default.fileExists(atPath: tabPath),
-                      Self.isWithinEditableFileSizeLimit(tabURL),
-                      let data = try? Data(contentsOf: tabURL),
-                      let decoded = Self.decodeTextFileWithEncoding(data) else {
-                    continue
-                }
-                let diskText = decoded.text
-
-                if !openTabs[idx].isDirty {
-                    if openTabs[idx].content != diskText {
-                        openTabs[idx].encoding = decoded.encoding
-                        openTabs[idx].replaceBufferAndMarkSaved(diskText)
-                        openTabs[idx].externalReloadRevision += 1
-                        syncMarkdownPreviewIfOpen(forSourceURL: tabURL, content: diskText)
-                        if isProductionDefaults {
-                            LSPManager.shared.notifyDocumentChanged(
-                                url: tabURL,
-                                language: openTabs[idx].language,
-                                content: diskText,
-                                workspaceRoot: rootURL
-                            )
-                        }
-                        if openTabs[idx].id == focusedTabID {
-                            refreshActiveDocumentSymbols()
-                        }
-                    }
-                } else if diskText != openTabs[idx].savedContent && diskText != openTabs[idx].content {
-                    if !openTabs[idx].hasExternalConflict {
-                        openTabs[idx].hasExternalConflict = true
-                        cancelAutoSave(for: openTabs[idx].id)
-                        statusMessage = L10n("status.externalFileChangedFormat", openTabs[idx].title)
-                    }
-                }
-            }
-
+        if !batch.modifiedFilePaths.isEmpty || batch.structureChanged {
+            let modifiedSet = batch.structureChanged
+                ? nil
+                : Set(batch.modifiedFilePaths.map { URL(fileURLWithPath: $0).standardized.path })
             // Also keep detached Markdown preview tabs fresh if their source file changed on disk after closing.
             for idx in openTabs.indices where openTabs[idx].isMarkdownPreview {
                 let previewID = openTabs[idx].id
@@ -623,7 +651,10 @@ final class WorkspaceState: ObservableObject {
                       let sourceURL = source.sourceURL else { continue }
                 let sourcePath = sourceURL.standardized.path
                 let resolvedPath = sourceURL.resolvingSymlinksInPath().standardized.path
-                guard modifiedSet.contains(sourcePath) || modifiedSet.contains(resolvedPath) else { continue }
+                if let modifiedSet,
+                   !modifiedSet.contains(sourcePath) && !modifiedSet.contains(resolvedPath) {
+                    continue
+                }
                 let hasDirtySourceTab = openTabs.contains {
                     !$0.isMarkdownPreview && $0.isDirty && $0.url?.standardized.path == sourcePath
                 }
@@ -639,19 +670,134 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
+    func recheckOpenTabsDiskState(onlyPaths: Set<String>? = nil, dirtyOnly: Bool = false) {
+        let fm = FileManager.default
+        var anyFocusedChanged = false
+
+        for idx in openTabs.indices {
+            guard openTabs[idx].virtualKey == nil,
+                  let tabURL = openTabs[idx].url else { continue }
+            if dirtyOnly && !openTabs[idx].isDirty { continue }
+
+            let tabPath = tabURL.standardized.path
+            let resolvedTabPath = tabURL.resolvingSymlinksInPath().standardized.path
+            if let onlyPaths,
+               !onlyPaths.contains(tabPath) && !onlyPaths.contains(resolvedTabPath) {
+                continue
+            }
+
+            guard fm.fileExists(atPath: tabPath) else {
+                if !openTabs[idx].isDeletedOnDisk {
+                    openTabs[idx].isDeletedOnDisk = true
+                    cancelAutoSave(for: openTabs[idx].id)
+                    statusMessage = L10n("status.externalFileDeletedFormat", openTabs[idx].title)
+                }
+                continue
+            }
+
+            let wasDeleted = openTabs[idx].isDeletedOnDisk
+            let currentMeta = FileDiskSnapshot.capture(at: tabURL)
+            if !wasDeleted,
+               let baseline = openTabs[idx].savedDiskSnapshot,
+               let currentMeta,
+               currentMeta == baseline,
+               !openTabs[idx].hasExternalConflict,
+               (currentMeta.fileSize ?? 0) > 1_048_576 {
+                continue
+            }
+
+            guard Self.isWithinEditableFileSizeLimit(tabURL),
+                  let data = try? Data(contentsOf: tabURL),
+                  let decoded = Self.decodeTextFileWithEncoding(data) else {
+                continue
+            }
+            let diskText = decoded.text
+            let diskHash = Self.sha256Digest(of: data)
+
+            if !openTabs[idx].isDirty {
+                let textChanged = openTabs[idx].content != diskText
+                let encodingChanged = openTabs[idx].encoding != decoded.encoding
+                if textChanged || encodingChanged || wasDeleted || openTabs[idx].hasExternalConflict {
+                    openTabs[idx].encoding = decoded.encoding
+                    openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
+                    openTabs[idx].replaceBufferAndMarkSaved(
+                        diskText,
+                        diskSnapshot: currentMeta,
+                        diskContentHash: diskHash,
+                        isDeletedOnDisk: false
+                    )
+                    openTabs[idx].externalReloadRevision += 1
+                    syncMarkdownPreviewIfOpen(forSourceURL: tabURL, content: diskText)
+                    if isProductionDefaults {
+                        LSPManager.shared.notifyDocumentChanged(
+                            url: tabURL,
+                            language: openTabs[idx].language,
+                            content: diskText,
+                            workspaceRoot: rootURL
+                        )
+                    }
+                    if openTabs[idx].id == focusedTabID {
+                        anyFocusedChanged = true
+                    }
+                } else {
+                    openTabs[idx].savedDiskSnapshot = currentMeta
+                    openTabs[idx].savedDiskContentHash = diskHash
+                }
+            } else {
+                if wasDeleted {
+                    openTabs[idx].isDeletedOnDisk = false
+                }
+                let baselineMatches: Bool
+                if let baselineHash = openTabs[idx].savedDiskContentHash {
+                    baselineMatches = (diskHash == baselineHash)
+                } else {
+                    baselineMatches = (diskText == openTabs[idx].savedContent && decoded.encoding == openTabs[idx].encoding)
+                }
+                if baselineMatches {
+                    openTabs[idx].savedDiskSnapshot = currentMeta
+                    continue
+                }
+                if diskText != openTabs[idx].content || decoded.encoding != openTabs[idx].encoding || wasDeleted {
+                    if !openTabs[idx].hasExternalConflict {
+                        openTabs[idx].hasExternalConflict = true
+                        cancelAutoSave(for: openTabs[idx].id)
+                        statusMessage = L10n("status.externalFileChangedFormat", openTabs[idx].title)
+                    }
+                }
+            }
+        }
+
+        if anyFocusedChanged {
+            refreshActiveDocumentSymbols()
+            syncFindStateAfterTabOrFocusChange()
+            onGitDiffUpdated?()
+        }
+    }
+
     func reloadConflictedTab(id: UUID) {
-        guard let idx = openTabs.firstIndex(where: { $0.id == id }),
-              let url = openTabs[idx].url,
-              Self.isWithinEditableFileSizeLimit(url),
-              let data = try? Data(contentsOf: url),
-              let decoded = Self.decodeTextFileWithEncoding(data) else {
+        guard let idx = openTabs.firstIndex(where: { $0.id == id }), let url = openTabs[idx].url else { return }
+        guard Self.isWithinEditableFileSizeLimit(url), let data = try? Data(contentsOf: url) else {
+            statusMessage = L10n("status.failedOpenFileFormat", url.lastPathComponent, CocoaError(.fileReadUnknown).localizedDescription)
+            return
+        }
+        guard let decoded = Self.decodeTextFileWithEncoding(data) else {
+            statusMessage = L10n("status.binaryFileFormat", url.lastPathComponent)
             return
         }
         let diskText = decoded.text
+        let diskMeta = FileDiskSnapshot.capture(at: url)
+        let diskHash = Self.sha256Digest(of: data)
         cancelAutoSave(for: id)
         openTabs[idx].encoding = decoded.encoding
-        openTabs[idx].replaceBufferAndMarkSaved(diskText)
+        openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
+        openTabs[idx].replaceBufferAndMarkSaved(
+            diskText,
+            diskSnapshot: diskMeta,
+            diskContentHash: diskHash,
+            isDeletedOnDisk: false
+        )
         openTabs[idx].externalReloadRevision += 1
+        refreshEditingRules()
         syncMarkdownPreviewIfOpen(forSourceURL: url, content: diskText)
         statusMessage = L10n("status.reloadedFromDiskFormat", openTabs[idx].title)
         if isProductionDefaults {
@@ -664,12 +810,33 @@ final class WorkspaceState: ObservableObject {
         }
         if id == focusedTabID {
             refreshActiveDocumentSymbols()
+            syncFindStateAfterTabOrFocusChange()
         }
+        onGitDiffUpdated?()
     }
 
     func keepLocalChangesForTab(id: UUID) {
         guard let idx = openTabs.firstIndex(where: { $0.id == id }) else { return }
+        if let url = openTabs[idx].url,
+           FileManager.default.fileExists(atPath: url.standardized.path),
+           let data = try? Data(contentsOf: url) {
+            openTabs[idx].savedDiskSnapshot = FileDiskSnapshot.capture(at: url)
+            openTabs[idx].savedDiskContentHash = Self.sha256Digest(of: data)
+            openTabs[idx].isDeletedOnDisk = false
+        }
         openTabs[idx].hasExternalConflict = false
+    }
+
+    func autoSaveTabIfLeavingOnFocusChange(from leavingTabID: UUID?, to enteringTabID: UUID?) {
+        guard !isPerformingFocusAutoSave,
+              ThemeManager.shared.autoSaveMode == .onFocusChange,
+              let leavingTabID,
+              leavingTabID != enteringTabID else {
+            return
+        }
+        isPerformingFocusAutoSave = true
+        defer { isPerformingFocusAutoSave = false }
+        autoSaveTabIfNeeded(id: leavingTabID)
     }
 
     // MARK: - Overlay Control
@@ -733,6 +900,7 @@ final class WorkspaceState: ObservableObject {
             closeSplitEditor()
         } else {
             guard !openTabs.isEmpty else { return }
+            let leavingTabID = focusedTabID
             isSplitEditorActive = true
             if let existingSecondary = secondaryTabID, openTabs.contains(where: { $0.id == existingSecondary }) {
                 // Keep existing secondary tab
@@ -741,15 +909,20 @@ final class WorkspaceState: ObservableObject {
             } else {
                 secondaryTabID = activeTabID
             }
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: secondaryTabID)
             focusedEditorPane = .secondary
+            syncFindStateAfterTabOrFocusChange()
             handlers(for: .secondary)?.focusEditor?()
             persistCurrentProjectSession()
         }
     }
 
     func closeSplitEditor() {
+        let leavingTabID = focusedTabID
+        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: activeTabID)
         isSplitEditorActive = false
         focusedEditorPane = .primary
+        syncFindStateAfterTabOrFocusChange()
         handlers(for: .primary)?.focusEditor?()
         persistCurrentProjectSession()
     }
@@ -820,7 +993,7 @@ final class WorkspaceState: ObservableObject {
                 language: .markdown
             )
             if let sourceIdx = openTabs.firstIndex(where: { $0.id == sourceTab.id }) {
-                openTabs.insert(tab, at: sourceIdx + 1)
+                openTabs.insert(tab, at: max(sourceIdx + 1, pinnedCount))
             } else {
                 openTabs.append(tab)
             }
@@ -834,6 +1007,7 @@ final class WorkspaceState: ObservableObject {
         )
 
         if fullOnly {
+            autoSaveTabIfLeavingOnFocusChange(from: focusedTabID, to: previewID)
             isSplitEditorActive = false
             secondaryTabID = nil
             activeTabID = previewID
@@ -847,27 +1021,34 @@ final class WorkspaceState: ObservableObject {
                 sourcePane = .primary
                 secondaryTabID = previewID
             }
+            autoSaveTabIfLeavingOnFocusChange(from: focusedTabID, to: sourceTab.id)
             isSplitEditorActive = true
             focusedEditorPane = sourcePane
         }
+        syncFindStateAfterTabOrFocusChange()
         return previewID
     }
 
     func focusPreviewOnly(tabID: UUID) {
         guard openTabs.contains(where: { $0.id == tabID }) else { return }
+        autoSaveTabIfLeavingOnFocusChange(from: focusedTabID, to: tabID)
         isSplitEditorActive = false
         secondaryTabID = nil
         activeTabID = tabID
         focusedEditorPane = .primary
+        syncFindStateAfterTabOrFocusChange()
     }
 
     func openMarkdownSourceBeside(previewTabID: UUID) {
         guard let source = markdownPreviewSources[previewTabID] else { return }
+        let leavingTabID = focusedTabID
         if let existingSource = openTabs.first(where: { !$0.isMarkdownPreview && markdownSourceKey(for: $0) == source.sourceKey }) {
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: existingSource.id)
             activeTabID = existingSource.id
             secondaryTabID = previewTabID
             isSplitEditorActive = true
             focusedEditorPane = .primary
+            syncFindStateAfterTabOrFocusChange()
             handlers(for: .primary)?.focusEditor?()
         } else if let url = source.sourceURL, FileManager.default.fileExists(atPath: url.path) {
             secondaryTabID = previewTabID
@@ -907,12 +1088,14 @@ final class WorkspaceState: ObservableObject {
 
     func openInSecondaryPane(tabID: UUID) {
         guard openTabs.contains(where: { $0.id == tabID }) else { return }
+        autoSaveTabIfLeavingOnFocusChange(from: focusedTabID, to: tabID)
         isSplitEditorActive = true
         secondaryTabID = tabID
         focusedEditorPane = .secondary
         if let tab = openTabs.first(where: { $0.id == tabID }) {
             connectTabToLSP(tab)
         }
+        syncFindStateAfterTabOrFocusChange()
         refreshActiveDocumentSymbols()
         handlers(for: .secondary)?.focusEditor?()
         persistCurrentProjectSession()
@@ -921,7 +1104,11 @@ final class WorkspaceState: ObservableObject {
     func focusPane(_ pane: EditorPane) {
         guard isSplitEditorActive || pane == .primary else { return }
         if focusedEditorPane != pane {
+            let leavingTabID = focusedTabID
+            let enteringTabID: UUID? = (pane == .secondary && isSplitEditorActive) ? (secondaryTabID ?? activeTabID) : activeTabID
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: enteringTabID)
             focusedEditorPane = pane
+            syncFindStateAfterTabOrFocusChange()
             if let tab = focusedTab {
                 if let state = tabViewStates[tab.id] {
                     editorStatus.cursorLine = state.cursorLine
@@ -931,12 +1118,14 @@ final class WorkspaceState: ObservableObject {
                 refreshActiveDocumentSymbols()
             }
         }
+        trackFocusedFile()
         handlers(for: pane)?.focusEditor?()
     }
 
     // MARK: - Session Persistence
 
     func persistCurrentProjectSession() {
+        trackFocusedFile()
         guard hasWorkspaceOpen else { return }
         let records: [PersistedTabRecord] = openTabs.compactMap { tab in
             guard tab.virtualKey == nil, let url = tab.url else { return nil }
@@ -945,7 +1134,8 @@ final class WorkspaceState: ObservableObject {
                 path: url.standardized.path,
                 cursorLine: state?.cursorLine ?? 1,
                 cursorColumn: state?.cursorColumn ?? 1,
-                scrollOffsetY: state?.scrollOffsetY.map(Double.init)
+                scrollOffsetY: state?.scrollOffsetY.map(Double.init),
+                pinned: tab.isPinned ? true : nil
             )
         }
         let session = PersistedProjectSession(
@@ -990,7 +1180,9 @@ final class WorkspaceState: ObservableObject {
                   let decoded = Self.decodeTextFileWithEncoding(data) else {
                 continue
             }
-            let tab = EditorTab(
+            let diskMeta = FileDiskSnapshot.capture(at: fileURL)
+            let diskHash = Self.sha256Digest(of: data)
+            var tab = EditorTab(
                 id: UUID(),
                 url: fileURL,
                 title: fileURL.lastPathComponent,
@@ -999,8 +1191,12 @@ final class WorkspaceState: ObservableObject {
                 language: CodeLanguage.detect(from: fileURL, content: decoded.text),
                 encoding: decoded.encoding,
                 pendingJumpLine: rec.cursorLine > 1 ? rec.cursorLine : nil,
-                pendingJumpColumn: rec.cursorColumn > 1 ? rec.cursorColumn : nil
+                pendingJumpColumn: rec.cursorColumn > 1 ? rec.cursorColumn : nil,
+                savedDiskSnapshot: diskMeta,
+                savedDiskContentHash: diskHash
             )
+            configureEditor(&tab)
+            tab.isPinned = rec.pinned ?? false
             restoredTabs.append(tab)
             restoredViewStates[tab.id] = TabViewState(
                 scrollOffsetY: rec.scrollOffsetY.map { CGFloat($0) },
@@ -1040,6 +1236,14 @@ final class WorkspaceState: ObservableObject {
     }
 
     // MARK: - Project & Folder Switching
+
+    func openFilesPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK { openExternalURLs(panel.urls) }
+    }
 
     func openFolderPanel() {
         let panel = NSOpenPanel()
@@ -1156,6 +1360,36 @@ final class WorkspaceState: ObservableObject {
             currentBreadcrumbSymbol = nil
             navigationHistory.clear()
             taskRunner.stop()
+            cancelAllAutoSaves()
+
+            // Cancel stale search & index work immediately before changing rootURL.
+            searchTask?.cancel()
+            searchTask = nil
+            searchGeneration &+= 1
+            searchQuery = ""
+            searchResults = []
+            searchState.isSearching = false
+            searchState.searchRegexError = nil
+            searchState.isResultTruncated = false
+            searchState.lastCompletedSearch = nil
+            fileIndexTask?.cancel()
+            fileIndexTask = nil
+            allWorkspaceFiles = []
+            findState.invalidateMatches()
+
+            // Reset Git state and isolate commit draft before changing rootURL so no stale repoTopLevel can leak.
+            resetGitState(for: target, savingDraftFor: wasOpen ? previousRoot : nil)
+
+            // Invalidate old file watcher callbacks before switching rootURL.
+            fileWatcher?.stop()
+            fileWatcher = nil
+            fileWatcherGeneration &+= 1
+
+            explorerSelection = []
+            cutChangeCount = nil
+            tabHistory.removeAll()
+            cyclingTabs.removeAll()
+            configCache = EditorConfigCache()
             rootURL = target
             if isProductionDefaults {
                 LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
@@ -1168,7 +1402,8 @@ final class WorkspaceState: ObservableObject {
                 isSplitEditorActive = snapshot.isSplitEditorActive
                 focusedEditorPane = .primary
                 tabViewStates = snapshot.tabViewStates
-                reloadUnmodifiedOpenTabs()
+                recheckOpenTabsDiskState()
+                refreshEditingRules()
             } else {
                 openTabs.removeAll()
                 activeTabID = nil
@@ -1186,8 +1421,6 @@ final class WorkspaceState: ObservableObject {
         }
         recordRecentProject(target)
 
-        searchQuery = ""
-        searchResults = []
         reloadWorkspace(resetExpansion: true)
         startFileWatcher(for: target)
 
@@ -1197,6 +1430,7 @@ final class WorkspaceState: ObservableObject {
             connectActiveTabToLSP()
             refreshActiveDocumentSymbols()
         }
+        syncFindStateAfterTabOrFocusChange()
         refreshTasksForCurrentContext()
         statusMessage = L10n("status.switchedToFormat", target.lastPathComponent)
         dismissOverlay()
@@ -1301,7 +1535,7 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
-        let rootItem = FileItem(url: rootURL, isDirectory: true)
+        let rootItem = FileItem(url: rootURL, isDirectory: true, filter: preferences.filter)
         rootItem.loadChildrenIfNeeded()
         let newItems = rootItem.children ?? []
 
@@ -1361,8 +1595,9 @@ final class WorkspaceState: ObservableObject {
     func rebuildFileIndex() {
         fileIndexTask?.cancel()
         let root = rootURL
+        let filter = preferences.filter
         fileIndexTask = Task.detached(priority: .utility) {
-            let indexed = Self.scanAllFiles(under: root, limit: 8000)
+            let indexed = Self.scanAllFiles(under: root, limit: 8000, filter: filter)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.rootURL.standardized.path == root.standardized.path else { return }
@@ -1371,7 +1606,7 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    nonisolated static func scanAllFiles(under root: URL, limit: Int) -> [URL] {
+    nonisolated static func scanAllFiles(under root: URL, limit: Int, filter: ExplorerFilter = .init()) -> [URL] {
         // 1. Fastest path: ripgrep `--files` (respects .gitignore & skips ignored dirs natively in C/Rust)
         if let rgPath = LSPManager.findExecutableInCommonPaths("rg") {
             let rgRes = ProcessRunner.run(
@@ -1396,7 +1631,7 @@ final class WorkspaceState: ObservableObject {
                 for rawLine in rgRes.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
                     if urls.count >= limit { break }
                     let rel = String(rawLine)
-                    urls.append(root.appendingPathComponent(rel).standardized)
+                    if filter.allows(rel) { urls.append(root.appendingPathComponent(rel).standardized) }
                 }
                 if !urls.isEmpty {
                     return urls.sorted { $0.path < $1.path }
@@ -1420,7 +1655,7 @@ final class WorkspaceState: ObservableObject {
                     if urls.count >= limit { break }
                     let rel = String(rawEntry)
                     let url = root.appendingPathComponent(rel).standardized
-                    if fm.fileExists(atPath: url.path) {
+                    if filter.allows(rel), fm.fileExists(atPath: url.path) {
                         urls.append(url)
                     }
                 }
@@ -1444,7 +1679,7 @@ final class WorkspaceState: ObservableObject {
         for case let fileURL as URL in enumerator {
             if Task.isCancelled || results.count >= limit { break }
             let name = fileURL.lastPathComponent
-            if FileItem.ignoredNames.contains(name) {
+            if FileItem.ignoredNames.contains(name) || !filter.allows(String(fileURL.path.dropFirst(root.path.count + 1))) {
                 enumerator.skipDescendants()
                 continue
             }
@@ -1478,20 +1713,7 @@ final class WorkspaceState: ObservableObject {
     }
 
     func reloadUnmodifiedOpenTabs() {
-        for idx in openTabs.indices {
-            guard !openTabs[idx].isDirty,
-                  let url = openTabs[idx].url,
-                  Self.isWithinEditableFileSizeLimit(url) else { continue }
-            if let data = try? Data(contentsOf: url),
-               let decoded = Self.decodeTextFileWithEncoding(data) {
-                let text = decoded.text
-                if openTabs[idx].content != text {
-                    openTabs[idx].encoding = decoded.encoding
-                    openTabs[idx].replaceBufferAndMarkSaved(text)
-                    openTabs[idx].externalReloadRevision += 1
-                }
-            }
-        }
+        recheckOpenTabsDiskState(onlyPaths: nil, dirtyOnly: false)
     }
 
     func connectActiveTabToLSP() {
@@ -1520,8 +1742,9 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    func closeTab(id: UUID) {
-        guard let index = openTabs.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func closeTab(id: UUID) -> TabCloseResult {
+        guard let index = openTabs.firstIndex(where: { $0.id == id }) else { return .notFound }
         let tab = openTabs[index]
         if tab.isDirty {
             let decision = promptUnsavedDecision(
@@ -1530,32 +1753,37 @@ final class WorkspaceState: ObservableObject {
             )
             switch decision {
             case .save:
-                if !saveTab(id: tab.id) { return }
+                if !saveTab(id: tab.id) { return .saveFailed }
             case .dontSave:
                 break
             case .cancel:
-                return
+                return .cancelled
             }
         }
 
-        if let tabURL = tab.url, isProductionDefaults {
+        // Re-locate index in case saving or prompting altered openTabs.
+        guard let currentIndex = openTabs.firstIndex(where: { $0.id == id }) else { return .notFound }
+        let closedTab = openTabs[currentIndex]
+        rememberClosed(closedTab, at: currentIndex)
+
+        if let tabURL = closedTab.url, isProductionDefaults {
             LSPManager.shared.notifyDocumentClosed(
                 url: tabURL,
-                language: tab.language,
+                language: closedTab.language,
                 workspaceRoot: rootURL,
-                ownerID: tab.id
+                ownerID: closedTab.id
             )
         }
         tabViewStates.removeValue(forKey: id)
         markdownPreviewSources.removeValue(forKey: id)
         cancelAutoSave(for: id)
-        openTabs.remove(at: index)
+        openTabs.remove(at: currentIndex)
 
         if activeTabID == id {
             if openTabs.isEmpty {
                 activeTabID = nil
             } else {
-                let nextIdx = min(index, openTabs.count - 1)
+                let nextIdx = min(currentIndex, openTabs.count - 1)
                 activeTabID = openTabs[nextIdx].id
             }
         }
@@ -1579,32 +1807,30 @@ final class WorkspaceState: ObservableObject {
                   let other = openTabs.first(where: { $0.id != activeTabID }) {
             secondaryTabID = other.id
         }
+        if let newFocused = focusedTab {
+            connectTabToLSP(newFocused)
+        }
+        syncFindStateAfterTabOrFocusChange()
         refreshTasksForCurrentContext()
         refreshActiveDocumentSymbols()
         persistCurrentProjectSession()
+        return .closed
     }
 
-    func closeOtherTabs(keeping id: UUID) {
-        let toClose = openTabs.filter { $0.id != id }.map(\.id)
-        for tabID in toClose {
-            closeTab(id: tabID)
-        }
+    @discardableResult
+    func closeOtherTabs(keeping id: UUID) -> TabCloseResult {
+        closeMatchingTabs { $0.id != id }
     }
 
-    func closeTabsToRight(of id: UUID) {
-        guard let idx = openTabs.firstIndex(where: { $0.id == id }), idx + 1 < openTabs.count else { return }
-        let toClose = openTabs[(idx + 1)...].map(\.id)
-        for tabID in toClose {
-            closeTab(id: tabID)
-        }
+    @discardableResult
+    func closeTabsToRight(of id: UUID) -> TabCloseResult {
+        closeTabs(onLeft: false, of: id)
     }
 
     func selectTab(id: UUID, in pane: EditorPane? = nil) {
         let targetPane = pane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
-        let leavingTabID: UUID? = (targetPane == .secondary && isSplitEditorActive) ? secondaryTabID : activeTabID
-        if let leavingTabID, leavingTabID != id, ThemeManager.shared.autoSaveMode == .onFocusChange {
-            autoSaveTabIfNeeded(id: leavingTabID)
-        }
+        let leavingTabID = focusedTabID
+        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: id)
         if targetPane == .secondary && isSplitEditorActive {
             if secondaryTabID != id {
                 recordCurrentNavigationLocation()
@@ -1631,9 +1857,7 @@ final class WorkspaceState: ObservableObject {
             connectTabToLSP(tab)
         }
         refreshActiveDocumentSymbols()
-        if findState.isFindBarVisible {
-            recomputeFindMatches()
-        }
+        syncFindStateAfterTabOrFocusChange()
         handlers(for: targetPane)?.focusEditor?()
         persistCurrentProjectSession()
     }
@@ -2122,8 +2346,8 @@ final class WorkspaceState: ObservableObject {
         return entries
     }
 
-    func formatActiveDocument(onFinished: (() -> Void)? = nil) {
-        guard let tab = focusedTab, tab.virtualKey == nil else {
+    func formatActiveDocument(target: EditorTab? = nil, onFinished: (() -> Void)? = nil) {
+        guard let tab = target ?? focusedTab, tab.virtualKey == nil else {
             onFinished?()
             return
         }
@@ -2199,7 +2423,10 @@ final class WorkspaceState: ObservableObject {
     func runTask(_ task: ProjectTask) {
         guard hasWorkspaceOpen else { return }
         if focusedTab?.isDirty == true {
-            _ = saveActiveTab()
+            guard saveActiveTab() else {
+                statusMessage = L10n("runner.saveRequiredFailed")
+                return
+            }
         }
         showBottomPanel(.run)
         taskRunner.run(task: task, in: rootURL)
@@ -2209,20 +2436,38 @@ final class WorkspaceState: ObservableObject {
         guard hasWorkspaceOpen else { return }
         refreshTasksForCurrentContext()
         if focusedTab?.isDirty == true {
-            _ = saveActiveTab()
+            guard saveActiveTab() else {
+                statusMessage = L10n("runner.saveRequiredFailed")
+                return
+            }
         }
-        showBottomPanel(.run)
-        taskRunner.runDefault(kind: .run, in: rootURL, activeFileURL: focusedTab?.url)
+        let started = taskRunner.runDefault(kind: .run, in: rootURL, activeFileURL: focusedTab?.url)
+        if started {
+            showBottomPanel(.run)
+        } else {
+            statusMessage = L10n("runner.noRunTask")
+        }
     }
 
     func runDefaultTestTask() {
         guard hasWorkspaceOpen else { return }
         refreshTasksForCurrentContext()
-        if focusedTab?.isDirty == true {
-            _ = saveActiveTab()
+        guard taskRunner.detectedTasks.contains(where: { $0.kind == .test }) else {
+            statusMessage = L10n("runner.noTestTask")
+            return
         }
-        showBottomPanel(.run)
-        taskRunner.runDefault(kind: .test, in: rootURL, activeFileURL: focusedTab?.url)
+        if focusedTab?.isDirty == true {
+            guard saveActiveTab() else {
+                statusMessage = L10n("runner.saveRequiredFailed")
+                return
+            }
+        }
+        let started = taskRunner.runDefault(kind: .test, in: rootURL, activeFileURL: focusedTab?.url)
+        if started {
+            showBottomPanel(.run)
+        } else {
+            statusMessage = L10n("runner.noTestTask")
+        }
     }
 
     func stopRunningTask() {

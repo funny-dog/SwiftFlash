@@ -86,13 +86,14 @@ struct BottomPanelView: View {
                         .padding(.trailing, 4)
                 }
 
-                ChromeGhostIconButton(icon: "plus", iconSize: 10.5, helpText: L10n("terminal.newTab")) {
+                let barIcon = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13)
+                ChromeGhostIconButton(icon: "plus", iconSize: barIcon, helpText: L10n("terminal.newTab")) {
                     terminalManager.createTab(in: workspace.rootURL)
                 }
-                ChromeGhostIconButton(icon: "arrow.clockwise", iconSize: 10.5, helpText: L10n("terminal.restartHelp")) {
+                ChromeGhostIconButton(icon: "arrow.clockwise", iconSize: barIcon, helpText: L10n("terminal.restartHelp")) {
                     terminalManager.activeTab?.restart(in: workspace.rootURL)
                 }
-                ChromeGhostIconButton(icon: "trash", iconSize: 10.5, helpText: L10n("terminal.clearHelp")) {
+                ChromeGhostIconButton(icon: "trash", iconSize: barIcon, helpText: L10n("terminal.clearHelp")) {
                     terminalManager.activeTab?.clearScreen()
                 }
             } else if workspace.bottomPanelTab == .run {
@@ -115,7 +116,7 @@ struct BottomPanelView: View {
                         workspace.runTask(task)
                     }
                 }
-                ChromeGhostIconButton(icon: "trash", iconSize: 10.5, helpText: L10n("runner.clearHelp")) {
+                ChromeGhostIconButton(icon: "trash", iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13), helpText: L10n("runner.clearHelp")) {
                     taskRunner.clear()
                 }
             } else if workspace.bottomPanelTab == .problems {
@@ -137,7 +138,7 @@ struct BottomPanelView: View {
                 }
             }
 
-            ChromeGhostIconButton(icon: "xmark", iconSize: 10.5, helpText: L10n("terminal.hideHelp")) {
+            ChromeGhostIconButton(icon: "xmark", iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12), helpText: L10n("terminal.hideHelp")) {
                 workspace.onToggleTerminalAction?()
             }
         }
@@ -260,7 +261,7 @@ struct BottomPanelView: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: entry.diagnostic.severity.iconName)
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 13))
                                         .foregroundColor(Color(nsColor: NSColor(hex: entry.diagnostic.severity.colorHex)))
 
                                     Text(entry.diagnostic.message)
@@ -381,12 +382,14 @@ private struct BottomPanelTabPillButton: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let tabFont = themeManager.uiCompactFontSize
+        let tabIcon = ThemeManager.iconSize(forFontSize: tabFont, ratio: 1.08, minimum: 12)
         Button(action: action) {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: tabIcon, weight: .medium))
                 Text(title)
-                    .font(themeManager.uiSwiftUIFont(size: 11, weight: isActive ? .semibold : .medium))
+                    .font(themeManager.uiSwiftUIFont(size: tabFont, weight: isActive ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                 if badgeCount > 0 {

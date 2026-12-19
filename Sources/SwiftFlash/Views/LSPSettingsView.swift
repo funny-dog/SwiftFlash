@@ -26,7 +26,7 @@ struct LSPSettingsView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                         Text(L10n("settings.lsp.rescan"))
                             .font(.system(size: 11.5, weight: .medium))
                     }
@@ -241,7 +241,7 @@ struct LSPSettingsView: View {
                     lspManager.uninstallServer(id: def.id)
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 11))
+                        .font(.system(size: 13))
                         .foregroundColor(Color(nsColor: ZedTheme.attribute))
                         .frame(width: 24, height: 24)
                         .background(Color(nsColor: ZedTheme.sidebarBackground))

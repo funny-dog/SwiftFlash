@@ -81,7 +81,7 @@ struct QuickOpenModalView: View {
                                     } label: {
                                         HStack(spacing: 10) {
                                             Image(systemName: lang.iconName)
-                                                .font(.system(size: 12))
+                                                .font(.system(size: 14))
                                                 .foregroundColor(Color(nsColor: lang.iconColor))
                                                 .frame(width: 16)
 
@@ -156,15 +156,19 @@ struct QuickOpenModalView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let computed: [MatchEntry]
+        let files = workspace.hasWorkspaceOpen ? workspace.allWorkspaceFiles : workspace.recentFiles
         if trimmed.isEmpty {
-            computed = workspace.allWorkspaceFiles.prefix(40).map { url in
+            let indexed = Set(files.map(\.path))
+            let recent = workspace.hasWorkspaceOpen ? workspace.recentFiles.filter { indexed.contains($0.path) } : files
+            let seen = Set(recent.map(\.path))
+            computed = (recent + files.lazy.filter { !seen.contains($0.path) }.prefix(40)).prefix(40).map { url in
                 let rel = url.path.hasPrefix(rootPath + "/")
                     ? String(url.path.dropFirst(rootPath.count + 1))
                     : url.lastPathComponent
                 return MatchEntry(url: url, relativePath: rel, score: 1)
             }
         } else {
-            let mapped: [MatchEntry] = workspace.allWorkspaceFiles.compactMap { url in
+            let mapped: [MatchEntry] = files.compactMap { url in
                 let rel = url.path.hasPrefix(rootPath + "/")
                     ? String(url.path.dropFirst(rootPath.count + 1))
                     : url.lastPathComponent

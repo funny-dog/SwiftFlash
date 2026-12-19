@@ -185,6 +185,10 @@ final class MainSplitViewController: NSViewController {
         workspace.onShowBottomPanelAction = { [weak self] tab in
             self?.rightSplitController.showBottomPanel(tab: tab)
         }
+        workspace.onOpenTerminalAt = { [weak self] directory in
+            self?.rightSplitController.showBottomPanel(tab: .terminal)
+            self?.rightSplitController.terminalManager.createTab(in: directory)
+        }
         workspace.onNewTerminalTabAction = { [weak self] in
             self?.rightSplitController.createNewTerminalTab()
         }

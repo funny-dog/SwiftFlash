@@ -6,48 +6,33 @@ enum EditorFindEngine {
     static let defaultDisplayMatchLimit = 5000
 
     static func findMatches(
-        in text: String,
-        query: String,
-        isCaseSensitive: Bool,
-        isRegex: Bool,
-        limit: Int? = defaultDisplayMatchLimit
+        in text: String, query: String, isCaseSensitive: Bool, isRegex: Bool,
+        limit: Int? = defaultDisplayMatchLimit, wholeWord: Bool = false, scope: NSRange? = nil
     ) -> [NSRange] {
-        guard !query.isEmpty, !text.isEmpty else { return [] }
-        let nsText = text as NSString
-        let fullRange = NSRange(location: 0, length: nsText.length)
-
-        if isRegex {
-            let options: NSRegularExpression.Options = isCaseSensitive
-                ? [.anchorsMatchLines]
-                : [.caseInsensitive, .anchorsMatchLines]
-            guard let regex = try? NSRegularExpression(pattern: query, options: options) else {
-                return []
-            }
-            var results: [NSRange] = []
-            regex.enumerateMatches(in: text, options: [], range: fullRange) { match, _, stop in
-                guard let range = match?.range, range.length > 0 else { return }
-                results.append(range)
-                if let limit, results.count >= limit {
-                    stop.pointee = true
-                }
-            }
-            return results
-        } else {
-            let options: NSString.CompareOptions = isCaseSensitive ? [] : [.caseInsensitive]
-            var results: [NSRange] = []
-            var searchStart = 0
-            while searchStart < nsText.length {
-                let searchRange = NSRange(location: searchStart, length: nsText.length - searchStart)
-                let found = nsText.range(of: query, options: options, range: searchRange)
-                if found.location == NSNotFound || found.length == 0 {
-                    break
-                }
-                results.append(found)
-                searchStart = found.location + found.length
-                if let limit, results.count >= limit { break }
-            }
-            return results
+        let range = scope ?? NSRange(location: 0, length: text.utf16.count)
+        guard !query.isEmpty, range.length > 0, range.location >= 0, NSMaxRange(range) <= text.utf16.count,
+              let regex = try? WorkspaceSearchEngine.buildRegex(query: query, options: .init(
+                caseSensitive: isCaseSensitive, wholeWord: wholeWord, useRegex: isRegex)) else { return [] }
+        var result: [NSRange] = []
+        regex.enumerateMatches(in: text, options: [.withTransparentBounds, .withoutAnchoringBounds], range: range) { match, _, stop in
+            guard let match, match.range.length > 0 else { return }
+            result.append(match.range)
+            if let limit, result.count >= limit { stop.pointee = true }
         }
+        return result
+    }
+
+    static func validatedReplacementString(
+        in text: String, matchRange: NSRange, query: String, replacement: String,
+        isCaseSensitive: Bool, isRegex: Bool, wholeWord: Bool = false
+    ) -> String? {
+        guard !query.isEmpty, matchRange.location >= 0, matchRange.length > 0,
+              NSMaxRange(matchRange) <= text.utf16.count,
+              let regex = try? WorkspaceSearchEngine.buildRegex(query: query, options: .init(
+                caseSensitive: isCaseSensitive, wholeWord: wholeWord, useRegex: isRegex)),
+              let match = regex.firstMatch(in: text, options: [.withTransparentBounds, .withoutAnchoringBounds], range: matchRange),
+              match.range == matchRange else { return nil }
+        return isRegex ? regex.replacementString(for: match, in: text, offset: 0, template: replacement) : replacement
     }
 
     static func replacementString(
@@ -58,65 +43,32 @@ enum EditorFindEngine {
         isCaseSensitive: Bool,
         isRegex: Bool
     ) -> String {
-        guard isRegex else { return replacement }
-        let nsText = text as NSString
-        guard matchRange.location >= 0, matchRange.location + matchRange.length <= nsText.length else {
-            return replacement
-        }
-        let options: NSRegularExpression.Options = isCaseSensitive
-            ? [.anchorsMatchLines]
-            : [.caseInsensitive, .anchorsMatchLines]
-        guard let regex = try? NSRegularExpression(pattern: query, options: options),
-              let match = regex.firstMatch(in: text, options: [.withTransparentBounds], range: matchRange),
-              match.range == matchRange else {
-            return replacement
-        }
-        return regex.replacementString(for: match, in: text, offset: 0, template: replacement)
+        validatedReplacementString(
+            in: text,
+            matchRange: matchRange,
+            query: query,
+            replacement: replacement,
+            isCaseSensitive: isCaseSensitive,
+            isRegex: isRegex
+        ) ?? replacement
     }
 
     static func replaceAll(
-        in text: String,
-        query: String,
-        replacement: String,
-        isCaseSensitive: Bool,
-        isRegex: Bool
+        in text: String, query: String, replacement: String,
+        isCaseSensitive: Bool, isRegex: Bool, wholeWord: Bool = false, scope: NSRange? = nil
     ) -> (updatedText: String, count: Int) {
-        guard !query.isEmpty, !text.isEmpty else { return (text, 0) }
-        let nsText = text as NSString
-        let fullRange = NSRange(location: 0, length: nsText.length)
-
-        if isRegex {
-            let options: NSRegularExpression.Options = isCaseSensitive
-                ? [.anchorsMatchLines]
-                : [.caseInsensitive, .anchorsMatchLines]
-            guard let regex = try? NSRegularExpression(pattern: query, options: options) else {
-                return (text, 0)
-            }
-            let nonEmptyMatches = regex.matches(in: text, options: [], range: fullRange)
-                .filter { $0.range.length > 0 }
-            guard !nonEmptyMatches.isEmpty else { return (text, 0) }
-
-            let mutable = NSMutableString(string: text)
-            for match in nonEmptyMatches.reversed() {
-                let expanded = regex.replacementString(for: match, in: text, offset: 0, template: replacement)
-                mutable.replaceCharacters(in: match.range, with: expanded)
-            }
-            return (mutable as String, nonEmptyMatches.count)
-        } else {
-            let matches = findMatches(
-                in: text,
-                query: query,
-                isCaseSensitive: isCaseSensitive,
-                isRegex: false,
-                limit: nil
-            )
-            guard !matches.isEmpty else { return (text, 0) }
-            let mutable = NSMutableString(string: text)
-            for range in matches.reversed() {
-                mutable.replaceCharacters(in: range, with: replacement)
-            }
-            return (mutable as String, matches.count)
+        let range = scope ?? NSRange(location: 0, length: text.utf16.count)
+        guard !query.isEmpty, range.length > 0, range.location >= 0, NSMaxRange(range) <= text.utf16.count,
+              let regex = try? WorkspaceSearchEngine.buildRegex(query: query, options: .init(
+                caseSensitive: isCaseSensitive, wholeWord: wholeWord, useRegex: isRegex)) else { return (text, 0) }
+        let matches = regex.matches(in: text, options: [.withTransparentBounds, .withoutAnchoringBounds], range: range)
+            .filter { $0.range.length > 0 }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let value = isRegex ? regex.replacementString(for: match, in: text, offset: 0, template: replacement) : replacement
+            mutable.replaceCharacters(in: match.range, with: value)
         }
+        return (mutable as String, matches.count)
     }
 
     static func nextMatchIndex(
@@ -153,24 +105,114 @@ final class EditorFindState: ObservableObject {
     @Published var isCaseSensitive: Bool = false
     @Published var isRegex: Bool = false
 
+    @Published var wholeWord = false
+    @Published var scope: NSRange?
+    @Published var invalidRegex = false
+    @Published var truncated = false
+    private var matchedWholeWord = false
+    private var matchedScope: NSRange?
+    private var history: [[String]] = [[], []]
+    private var historyIndex = [-1, -1]
+    private var drafts = ["", ""]
+
+    func recordHistory(replacing: Bool = false) {
+        for index in 0...(replacing ? 1 : 0) {
+            let value = index == 0 ? findQuery : replaceQuery
+            guard !value.isEmpty, value.utf8.count <= 256 else { continue }
+            history[index].removeAll { $0 == value }
+            history[index].insert(value, at: 0)
+            history[index] = Array(history[index].prefix(20))
+            historyIndex[index] = -1
+        }
+    }
+
+    func browseHistory(replacing: Bool, older: Bool) {
+        let i = replacing ? 1 : 0
+        guard !history[i].isEmpty else { return }
+        if historyIndex[i] == -1 { drafts[i] = replacing ? replaceQuery : findQuery }
+        historyIndex[i] = max(-1, min(history[i].count - 1, historyIndex[i] + (older ? 1 : -1)))
+        let text = historyIndex[i] == -1 ? drafts[i] : history[i][historyIndex[i]]
+        if replacing { replaceQuery = text } else { findQuery = text }
+    }
+
     @Published var matches: [NSRange] = []
     @Published var currentMatchIndex: Int = -1
+    private(set) var matchesTabID: UUID? = nil
+    private(set) var matchesContentVersion: UInt64 = 0
+    private(set) var matchesQuery: String = ""
+    private(set) var matchesCaseSensitive: Bool = false
+    private(set) var matchesIsRegex: Bool = false
     private var hasNavigatedCurrentMatches: Bool = false
 
-    func recomputeMatches(in text: String, cursorLocation: Int? = nil) {
+    func adjustScope(after edit: NSRange, insertedLength: Int) {
+        guard let scope else { return }
+        let delta = insertedLength - edit.length
+        if NSMaxRange(edit) <= scope.location {
+            self.scope = NSRange(location: scope.location + delta, length: scope.length)
+        } else if edit.location >= NSMaxRange(scope) {
+            return
+        } else if edit.location >= scope.location && NSMaxRange(edit) <= NSMaxRange(scope) {
+            self.scope = NSRange(location: scope.location, length: scope.length + delta)
+        } else {
+            // A rewrite crossing the boundary must never widen a scoped replacement to the document.
+            self.scope = NSRange(location: edit.location, length: 0)
+        }
+    }
+
+    func invalidateMatches() {
+        matches = []
+        currentMatchIndex = -1
+        matchesTabID = nil
+        matchesContentVersion = 0
+        matchesQuery = ""
+        hasNavigatedCurrentMatches = false
+    }
+
+    @MainActor
+    func isMatchesValid(for tab: EditorTab) -> Bool {
+        matchesTabID == tab.id
+            && matchesContentVersion == tab.contentVersion
+            && matchesQuery == findQuery
+            && matchesCaseSensitive == isCaseSensitive
+            && matchesIsRegex == isRegex && matchedWholeWord == wholeWord && matchedScope == scope
+    }
+
+    @MainActor
+    func matches(for tab: EditorTab) -> [NSRange] {
+        guard isMatchesValid(for: tab) else { return [] }
+        return matches
+    }
+
+    func recomputeMatches(
+        in text: String,
+        tabID: UUID? = nil,
+        contentVersion: UInt64 = 0,
+        cursorLocation: Int? = nil
+    ) {
+        if matchesTabID != tabID { scope = nil }
+        invalidRegex = isRegex && !findQuery.isEmpty && (try? NSRegularExpression(pattern: findQuery)) == nil
+        let limit = EditorFindEngine.defaultDisplayMatchLimit
         let computed = EditorFindEngine.findMatches(
             in: text,
             query: findQuery,
             isCaseSensitive: isCaseSensitive,
-            isRegex: isRegex
+            isRegex: isRegex, limit: limit + 1, wholeWord: wholeWord, scope: scope
         )
-        matches = computed
+        truncated = computed.count > limit
+        matchedWholeWord = wholeWord
+        matchedScope = scope
+        matches = Array(computed.prefix(limit))
+        matchesTabID = tabID
+        matchesContentVersion = contentVersion
+        matchesQuery = findQuery
+        matchesCaseSensitive = isCaseSensitive
+        matchesIsRegex = isRegex
         hasNavigatedCurrentMatches = false
         if computed.isEmpty {
             currentMatchIndex = -1
         } else if let cursorLocation {
             currentMatchIndex = EditorFindEngine.nextMatchIndex(
-                in: computed,
+                in: matches,
                 fromCursor: cursorLocation,
                 forward: true
             ) ?? 0

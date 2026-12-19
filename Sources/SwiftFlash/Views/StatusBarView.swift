@@ -62,7 +62,7 @@ struct StatusBarView: View {
                     workspace.toggleDockPanel(.search)
                 } icon: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.15, minimum: 13), weight: .medium))
                         .foregroundColor(Color(nsColor: isSearchActive ? ZedTheme.function : ZedTheme.secondaryText))
                 }
             }
@@ -76,21 +76,23 @@ struct StatusBarView: View {
             } label: {
                 let hasErrors = workspace.totalErrorCount > 0
                 let hasWarnings = workspace.totalWarningCount > 0
+                let metaFont = themeManager.uiMetaFontSize
+                let metaIcon = ThemeManager.iconSize(forFontSize: metaFont, ratio: 1.12, minimum: 12)
                 HStack(spacing: 6) {
                     HStack(spacing: 3) {
                         Image(systemName: "xmark.circle")
-                            .font(.system(size: 10))
+                            .font(.system(size: metaIcon))
                             .foregroundColor(Color(nsColor: hasErrors ? NSColor(hex: 0xE06C75) : ZedTheme.mutedText))
                         Text("\(workspace.totalErrorCount)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: metaFont, design: .monospaced))
                             .foregroundColor(Color(nsColor: hasErrors ? ZedTheme.primaryText : ZedTheme.mutedText))
                     }
                     HStack(spacing: 3) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 10))
+                            .font(.system(size: metaIcon))
                             .foregroundColor(Color(nsColor: hasWarnings ? NSColor(hex: 0xE5C07B) : ZedTheme.mutedText))
                         Text("\(workspace.totalWarningCount)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: metaFont, design: .monospaced))
                             .foregroundColor(Color(nsColor: hasWarnings ? ZedTheme.primaryText : ZedTheme.mutedText))
                     }
                 }
@@ -201,7 +203,7 @@ struct StatusBarView: View {
                 if tab.isLargeFileMode {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 8.5))
+                            .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.0, minimum: 11)))
                         Text(L10n("statusbar.largeFileMode"))
                             .font(.system(size: 10.5, weight: .medium))
                     }

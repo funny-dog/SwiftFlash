@@ -119,7 +119,7 @@ struct ZedProjectSwitcherView: View {
 
                 if isCurrent {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                 }
 
@@ -161,7 +161,7 @@ struct ZedProjectSwitcherView: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 12))
+                    .font(.system(size: 14))
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                 Text(title)
                     .font(.system(size: 13))
@@ -226,6 +226,7 @@ struct ZedWorktreeSwitcherView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 14))
                             Text(L10n("git.init.buttonFull"))
                         }
                         .font(.system(size: 12, weight: .medium))
@@ -257,7 +258,7 @@ struct ZedWorktreeSwitcherView: View {
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: "plus.square.on.square")
-                                            .font(.system(size: 12))
+                                            .font(.system(size: 14))
                                             .foregroundColor(Color(nsColor: ZedTheme.string))
                                         Text(L10n("switcher.worktree.createFormat", trimmedQuery))
                                             .font(.system(size: 12.5, weight: .medium))
@@ -292,7 +293,7 @@ struct ZedWorktreeSwitcherView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "folder.badge.gearshape")
-                            .font(.system(size: 12))
+                            .font(.system(size: 14))
                             .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                         Text(L10n("switcher.worktree.openFolder"))
                             .font(.system(size: 12.5))
@@ -330,7 +331,7 @@ struct ZedWorktreeSwitcherView: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.up.right.and.arrow.down.left")
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .foregroundColor(Color(nsColor: wt.isCurrent ? ZedTheme.function : ZedTheme.secondaryText))
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -362,7 +363,7 @@ struct ZedWorktreeSwitcherView: View {
 
                 if wt.isCurrent {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                 } else if !wt.commitShort.isEmpty {
                     Text(wt.commitShort)
@@ -458,6 +459,7 @@ struct ZedBranchSwitcherView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 14))
                             Text(L10n("git.init.buttonFull"))
                         }
                         .font(.system(size: 12, weight: .medium))
@@ -519,7 +521,7 @@ struct ZedBranchSwitcherView: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "plus.circle.fill")
-                                .font(.system(size: 12))
+                                .font(.system(size: 14))
                                 .foregroundColor(Color(nsColor: ZedTheme.string))
                             Text(L10n("switcher.branch.createFormat", trimmedQuery))
                                 .font(.system(size: 12.5, weight: .medium))
@@ -558,7 +560,7 @@ struct ZedBranchSwitcherView: View {
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: branch.isRemote ? "cloud" : "arrow.triangle.branch")
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .foregroundColor(Color(nsColor: branch.isCurrent ? ZedTheme.function : ZedTheme.secondaryText))
 
                 Text(branch.name)
@@ -588,7 +590,7 @@ struct ZedBranchSwitcherView: View {
 
                 if branch.isCurrent {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                 }
             }

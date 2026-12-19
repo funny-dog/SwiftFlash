@@ -1,6 +1,16 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct DraggedTab: Codable, Transferable {
+    let id: UUID
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "dev.swiftflash.tab")).visibility(.ownProcess)
+    }
+}
 
 struct EditorWorkspaceView: View {
+    @State private var dropTarget: UUID?
+    @ObservedObject private var shortcuts = ShortcutStore.shared
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var findState: EditorFindState
     @ObservedObject private var themeManager = ThemeManager.shared
@@ -38,6 +48,7 @@ struct EditorWorkspaceView: View {
                 }
             } else {
                 welcomeEmptyState
+                    .dropDestination(for: ExplorerDrag.self) { items, _ in workspace.openDropped(items) }
             }
         }
         .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.background))
@@ -45,61 +56,96 @@ struct EditorWorkspaceView: View {
 
     // MARK: - Primary Tab Bar
 
-    private var tabBar: some View {
-        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
-        return HStack(spacing: isFloating ? 6 : 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: isFloating ? 4 : 0) {
-                    ForEach(workspace.openTabs) { tab in
-                        let isActive = (!workspace.isSplitEditorActive && tab.id == workspace.activeTabID)
-                            || (workspace.isSplitEditorActive && tab.id == workspace.focusedTabID)
-                        TabItemView(
-                            tab: tab,
-                            isActive: isActive,
-                            isFloating: isFloating,
-                            onSelect: {
-                                workspace.selectTab(id: tab.id)
-                            },
-                            onClose: {
-                                workspace.closeTab(id: tab.id)
+    private func tabList(isFloating: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: isFloating ? 4 : 0) {
+                ForEach(workspace.openTabs) { tab in
+                    let isActive = (!workspace.isSplitEditorActive && tab.id == workspace.activeTabID)
+                        || (workspace.isSplitEditorActive && tab.id == workspace.focusedTabID)
+                    TabItemView(
+                        tab: tab,
+                        title: workspace.tabLabel(tab),
+                        isActive: isActive,
+                        isFloating: isFloating,
+                        onSelect: {
+                            workspace.selectTab(id: tab.id)
+                        },
+                        onClose: {
+                            workspace.closeTab(id: tab.id)
+                        }
+                    )
+                    .help(tab.url?.path ?? tab.title)
+                    .id(tab.id)
+                    .draggable(DraggedTab(id: tab.id))
+                    .overlay(alignment: .leading) {
+                        if dropTarget == tab.id { Color(nsColor: ZedTheme.cursor).frame(width: 2) }
+                    }
+                    .dropDestination(for: DraggedTab.self) { items, _ in
+                        guard let source = items.first else { return false }
+                        workspace.moveTab(source.id, to: tab.id)
+                        return true
+                    } isTargeted: { hovering in
+                        if hovering { dropTarget = tab.id } else if dropTarget == tab.id { dropTarget = nil }
+                    }
+                    .contextMenu {
+                        Button(L10n(tab.isPinned ? "tab.unpin" : "tab.pin")) { workspace.togglePin(tab.id) }
+                        Button(L10n("tab.context.openToSide")) {
+                            workspace.openInSecondaryPane(tabID: tab.id)
+                        }
+                        if tab.language == .markdown && !tab.isMarkdownPreview {
+                            Button(L10n("tab.context.openPreviewToSide")) {
+                                workspace.openMarkdownPreview(for: tab, fullOnly: false)
                             }
-                        )
-                        .contextMenu {
-                            Button(L10n("tab.context.openToSide")) {
-                                workspace.openInSecondaryPane(tabID: tab.id)
-                            }
-                            if tab.language == .markdown && !tab.isMarkdownPreview {
-                                Button(L10n("tab.context.openPreviewToSide")) {
-                                    workspace.openMarkdownPreview(for: tab, fullOnly: false)
-                                }
-                            }
+                        }
+                        Divider()
+                        Button(L10n("tab.context.close")) {
+                            workspace.closeTab(id: tab.id)
+                        }
+                        Button(L10n("tab.context.closeOthers")) {
+                            workspace.closeOtherTabs(keeping: tab.id)
+                        }
+                        Button(L10n("tab.context.closeToRight")) {
+                            workspace.closeTabsToRight(of: tab.id)
+                        }
+                        Button(L10n("tab.closeLeft")) { workspace.closeTabs(onLeft: true, of: tab.id) }
+                        Button(L10n("tab.closeAll")) { workspace.closeMatchingTabs { _ in true } }
+                        Button(L10n("tab.closeSaved")) { workspace.closeMatchingTabs { !$0.isDirty } }
+                        Button(L10n("tab.reopen")) { workspace.reopenClosedFile() }
+                        if let url = tab.url {
                             Divider()
-                            Button(L10n("tab.context.close")) {
-                                workspace.closeTab(id: tab.id)
+                            Button(L10n("file.revert")) { workspace.revertFile(tab) }
+                            Button(L10n("tree.reveal")) { workspace.revealFile(url) }
+                            Button(L10n("tree.copyName")) { workspace.copyFileName(url) }
+                            Divider()
+                            Button(L10n("explorer.context.copyPath")) {
+                                workspace.copyPathToPasteboard(url, relative: false)
                             }
-                            Button(L10n("tab.context.closeOthers")) {
-                                workspace.closeOtherTabs(keeping: tab.id)
+                            Button(L10n("explorer.context.copyRelativePath")) {
+                                workspace.copyPathToPasteboard(url, relative: true)
                             }
-                            Button(L10n("tab.context.closeToRight")) {
-                                workspace.closeTabsToRight(of: tab.id)
-                            }
-                            if let url = tab.url {
-                                Divider()
-                                Button(L10n("explorer.context.copyPath")) {
-                                    workspace.copyPathToPasteboard(url, relative: false)
-                                }
-                                Button(L10n("explorer.context.copyRelativePath")) {
-                                    workspace.copyPathToPasteboard(url, relative: true)
-                                }
-                                Button(L10n("explorer.context.revealInFinder")) {
-                                    workspace.revealInFinder(url)
-                                }
+                            Button(L10n("explorer.context.revealInFinder")) {
+                                workspace.revealInFinder(url)
                             }
                         }
                     }
-                    Spacer(minLength: 0)
                 }
-                .padding(.leading, isFloating ? 8 : 0)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, isFloating ? 8 : 0)
+        }
+    }
+
+    private var tabBar: some View {
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        return HStack(spacing: isFloating ? 6 : 0) {
+            ScrollViewReader { reader in
+                tabList(isFloating: isFloating)
+                    .onChange(of: workspace.focusedTabID, initial: true) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
+                    .onChange(of: dropTarget) { _, id in
+                        if let id { reader.scrollTo(id, anchor: .center) }
+                    }
             }
 
             if !workspace.openTabs.isEmpty {
@@ -181,6 +227,16 @@ struct EditorWorkspaceView: View {
                 Spacer()
             }
         }
+        .dropDestination(for: ExplorerDrag.self) { items, _ in
+            guard let id = items.first?.tabID else { return workspace.openDropped(items, pane: pane) }
+            guard workspace.openTabs.contains(where: { $0.id == id }) else { return false }
+            if pane == .secondary || !workspace.isSplitEditorActive {
+                workspace.openInSecondaryPane(tabID: id)
+            } else {
+                workspace.selectTab(id: id, in: pane)
+            }
+            return true
+        }
         .overlay(alignment: .top) {
             if workspace.isSplitEditorActive && isFocusedPane {
                 Rectangle()
@@ -206,18 +262,20 @@ struct EditorWorkspaceView: View {
                     }
                 }
             } label: {
+                let paneFont = themeManager.uiCompactFontSize
+                let paneIcon = ThemeManager.iconSize(forFontSize: paneFont, ratio: 1.08, minimum: 12)
                 HStack(spacing: 5) {
                     if let tab {
                         Image(systemName: tab.isMarkdownPreview ? "eye" : tab.language.iconName)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: paneIcon))
                             .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor))
                         Text(tab.title)
-                            .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
+                            .font(themeManager.uiSwiftUIFont(size: paneFont, weight: isFocused ? .semibold : .regular))
                             .foregroundColor(Color(nsColor: isFocused ? ZedTheme.primaryText : ZedTheme.secondaryText))
                             .lineLimit(1)
                     }
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: paneFont, ratio: 0.82, minimum: 10), weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                 }
             }
@@ -230,7 +288,7 @@ struct EditorWorkspaceView: View {
             if pane == .secondary {
                 ChromeGhostIconButton(
                     icon: "xmark",
-                    iconSize: 9.5,
+                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 0.95, minimum: 11),
                     helpText: L10n("editor.split.closeHelp")
                 ) {
                     workspace.closeSplitEditor()
@@ -255,7 +313,7 @@ struct EditorWorkspaceView: View {
     private func externalConflictBanner(for tab: EditorTab) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5))
+                .font(.system(size: 13.5))
                 .foregroundColor(Color(nsColor: ZedTheme.typeName))
 
             Text(L10n("editor.externalConflict.message", tab.title))
@@ -301,17 +359,19 @@ struct EditorWorkspaceView: View {
     }
 
     private func breadcrumbBar(for tab: EditorTab, isFocusedPane: Bool) -> some View {
-        HStack(spacing: 5) {
+        let crumbFont = themeManager.uiCompactFontSize
+        let crumbChevron = ThemeManager.iconSize(forFontSize: crumbFont, ratio: 0.82, minimum: 10)
+        return HStack(spacing: 5) {
             let rel = tab.virtualKey != nil ? tab.title : workspace.relativePath(for: tab.url)
             let parts = rel.split(separator: "/").map(String.init)
             ForEach(Array(parts.enumerated()), id: \.offset) { idx, part in
                 if idx > 0 {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.system(size: crumbChevron, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
                 }
                 Text(part)
-                    .font(themeManager.uiSwiftUIFont(size: 11))
+                    .font(themeManager.uiSwiftUIFont(size: crumbFont))
                     .foregroundColor(
                         Color(nsColor: idx == parts.count - 1 ? ZedTheme.secondaryText : ZedTheme.mutedText)
                     )
@@ -320,7 +380,7 @@ struct EditorWorkspaceView: View {
 
             if isFocusedPane, let sym = workspace.currentBreadcrumbSymbol {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: crumbChevron, weight: .semibold))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
 
                 BreadcrumbSymbolButton(symbol: sym) {
@@ -361,8 +421,8 @@ struct EditorWorkspaceView: View {
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
             }
 
-            WelcomeOpenFolderButton {
-                workspace.openFolderPanel()
+            WelcomeOpenButton(shortcut: shortcuts.display(forTitle: L10n("file.open")) ?? "⌘O") {
+                workspace.openFilesPanel()
             }
             .padding(.top, 20)
 
@@ -385,10 +445,10 @@ struct EditorWorkspaceView: View {
             }
 
             HStack(spacing: 18) {
-                inlineShortcutHint(L10n("commandPalette.title").replacingOccurrences(of: "...", with: ""), shortcut: "⌘⇧P")
-                inlineShortcutHint(L10n("editor.welcome.quickOpen"), shortcut: "⌘P")
-                inlineShortcutHint(L10n("editor.welcome.toggleTerminal"), shortcut: "⌘J")
-                inlineShortcutHint(L10n("editor.welcome.settings"), shortcut: "⌘,")
+                inlineShortcutHint(L10n("commandPalette.title").replacingOccurrences(of: "...", with: ""), shortcut: shortcuts.display(forTitle: L10n("commandPalette.title")) ?? "⌘⇧P")
+                inlineShortcutHint(L10n("editor.welcome.quickOpen"), shortcut: shortcuts.display(forTitle: L10n("menu.view.quickOpen")) ?? "⌘P")
+                inlineShortcutHint(L10n("editor.welcome.toggleTerminal"), shortcut: shortcuts.display(forTitle: L10n("menu.view.toggleTerminal")) ?? "⌘J")
+                inlineShortcutHint(L10n("editor.welcome.settings"), shortcut: shortcuts.display(forTitle: L10n("menu.app.settings")) ?? "⌘,")
             }
             .padding(.top, recentProjects.isEmpty ? 34 : 26)
 
@@ -426,11 +486,12 @@ private struct BreadcrumbSymbolButton: View {
         let _ = themeManager.activeThemeCacheKey
         Button(action: action) {
             HStack(spacing: 4) {
+                let crumbFont = themeManager.uiCompactFontSize
                 Image(systemName: symbol.kind.iconName)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: ThemeManager.iconSize(forFontSize: crumbFont, ratio: 1.05, minimum: 11), weight: .semibold))
                     .foregroundColor(Color(nsColor: NSColor(hex: symbol.kind.badgeColorHex)).opacity(0.85))
                 Text(symbol.name)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: crumbFont, weight: .medium, design: .monospaced))
                     .foregroundColor(Color(nsColor: isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
                     .lineLimit(1)
             }
@@ -448,7 +509,8 @@ private struct BreadcrumbSymbolButton: View {
     }
 }
 
-private struct WelcomeOpenFolderButton: View {
+private struct WelcomeOpenButton: View {
+    let shortcut: String
     let action: () -> Void
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
@@ -458,10 +520,10 @@ private struct WelcomeOpenFolderButton: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "folder")
-                    .font(.system(size: 12, weight: .medium))
-                Text(L10n("menu.file.openFolder"))
+                    .font(.system(size: 14, weight: .medium))
+                Text(L10n("file.open"))
                     .font(.system(size: 12.5, weight: .medium))
-                Text("⌘O")
+                Text(shortcut)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
             }
@@ -490,7 +552,7 @@ private struct WelcomeRecentProjectRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "folder")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 13.5))
                     .foregroundColor(Color(nsColor: isHovered ? ZedTheme.function : ZedTheme.mutedText))
                 Text(url.lastPathComponent)
                     .font(themeManager.uiSwiftUIFont(size: 12.5, weight: .medium))
@@ -519,6 +581,7 @@ private struct WelcomeRecentProjectRow: View {
 
 private struct TabItemView: View {
     let tab: EditorTab
+    let title: String
     let isActive: Bool
     var isFloating: Bool = false
     let onSelect: () -> Void
@@ -528,13 +591,17 @@ private struct TabItemView: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let tabFont = themeManager.uiHeaderFontSize
+        let tabIcon = ThemeManager.iconSize(forFontSize: tabFont, ratio: 1.08, minimum: 13)
+        let closeIcon = ThemeManager.iconSize(forFontSize: tabFont, ratio: 0.82, minimum: 10)
         HStack(spacing: 6) {
             Image(systemName: tab.isMarkdownPreview ? "eye" : tab.language.iconName)
-                .font(.system(size: 10.5))
+                .font(.system(size: tabIcon))
                 .foregroundColor(Color(nsColor: tab.isMarkdownPreview ? ZedTheme.function : tab.language.iconColor).opacity(isActive ? 1.0 : 0.72))
 
-            Text(tab.title)
-                .font(themeManager.uiSwiftUIFont(size: 12, weight: isActive ? .medium : .regular))
+            if tab.isPinned { Image(systemName: "pin.fill").font(.system(size: 10)).accessibilityLabel(L10n("tab.pin")) }
+            Text(title)
+                .font(themeManager.uiSwiftUIFont(size: tabFont, weight: isActive ? .medium : .regular))
                 .foregroundColor(Color(nsColor: isActive ? ZedTheme.primaryText : (isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText)))
                 .lineLimit(1)
 
@@ -545,13 +612,13 @@ private struct TabItemView: View {
                         .frame(width: 6.5, height: 6.5)
                 } else {
                     Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: closeIcon, weight: .semibold))
                         .foregroundColor(Color(nsColor: isHovered ? ZedTheme.primaryText : ZedTheme.mutedText))
                         .opacity(isActive || isHovered ? 1 : 0)
                 }
             }
             .buttonStyle(.plain)
-            .frame(width: 14, height: 14)
+            .frame(width: max(16, closeIcon + 5), height: max(16, closeIcon + 5))
         }
         .padding(.horizontal, isFloating ? 10 : 11)
         .frame(height: isFloating ? 26 : 32)

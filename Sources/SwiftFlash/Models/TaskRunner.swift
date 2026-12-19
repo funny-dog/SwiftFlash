@@ -484,6 +484,9 @@ final class TaskRunnerState: ObservableObject {
     private var activeRunToken: UUID?
     private var swiftPMTargetsCache: [String: [SwiftPMTargetInfo]] = [:]
     private var swiftPMDumpTask: Task<Void, Never>?
+    private var swiftPMDumpGeneration: UInt64 = 0
+    private var activeRefreshRootKey: String = ""
+    private var activeRefreshFilePath: String? = nil
 
     var selectedTask: ProjectTask? {
         if let selectedTaskID, let found = detectedTasks.first(where: { $0.id == selectedTaskID }) {
@@ -495,11 +498,24 @@ final class TaskRunnerState: ObservableObject {
     func refreshTasks(in rootURL: URL, activeFileURL: URL?, hasWorkspaceOpen: Bool) {
         guard hasWorkspaceOpen else {
             swiftPMDumpTask?.cancel()
+            swiftPMDumpTask = nil
+            swiftPMDumpGeneration &+= 1
+            activeRefreshRootKey = ""
+            activeRefreshFilePath = nil
             detectedTasks = []
             selectedTaskID = nil
             return
         }
         let rootKey = rootURL.standardized.path
+        let filePath = activeFileURL?.standardized.path
+        if activeRefreshRootKey != rootKey {
+            swiftPMDumpTask?.cancel()
+            swiftPMDumpTask = nil
+            swiftPMDumpGeneration &+= 1
+        }
+        activeRefreshRootKey = rootKey
+        activeRefreshFilePath = filePath
+
         let cachedTargets = swiftPMTargetsCache[rootKey] ?? []
         let tasks = ProjectTaskDetector.detectTasks(
             in: rootURL,
@@ -516,18 +532,23 @@ final class TaskRunnerState: ObservableObject {
         let hasPackageSwift = FileManager.default.fileExists(atPath: rootURL.appendingPathComponent("Package.swift").path)
         if hasPackageSwift && swiftPMTargetsCache[rootKey] == nil {
             swiftPMDumpTask?.cancel()
-            let capturedRoot = rootURL
-            let capturedFile = activeFileURL
+            swiftPMDumpGeneration &+= 1
+            let expectedGen = swiftPMDumpGeneration
+            let capturedRoot = rootURL.standardized
+            let capturedFile = activeFileURL?.standardized
             swiftPMDumpTask = Task.detached(priority: .utility) { [weak self] in
                 let dumped = ProjectTaskDetector.dumpSwiftPMTargets(in: capturedRoot)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.activeRefreshRootKey == rootKey,
+                          self.swiftPMDumpGeneration == expectedGen else { return }
                     self.swiftPMTargetsCache[rootKey] = dumped
                     guard !dumped.isEmpty else { return }
+                    let currentFileURL = self.activeRefreshFilePath.map { URL(fileURLWithPath: $0).standardized } ?? capturedFile
                     let merged = ProjectTaskDetector.detectTasks(
                         in: capturedRoot,
-                        activeFileURL: capturedFile,
+                        activeFileURL: currentFileURL,
                         swiftPMTargets: dumped
                     )
                     self.detectedTasks = merged
@@ -540,20 +561,34 @@ final class TaskRunnerState: ObservableObject {
         }
     }
 
-    func runDefault(kind: ProjectTaskKind, in workspaceRoot: URL, activeFileURL: URL?) {
-        if kind == .run, let selected = selectedTask {
-            run(task: selected, in: workspaceRoot)
-            return
-        }
-        if let match = detectedTasks.first(where: { $0.kind == kind }) {
-            if kind == .run {
-                selectedTaskID = match.id
+    @discardableResult
+    func runDefault(kind: ProjectTaskKind, in workspaceRoot: URL, activeFileURL: URL?) -> Bool {
+        _ = activeFileURL
+        switch kind {
+        case .test:
+            // Strict test semantics: never fall back to a regular script/run/build task.
+            guard let match = detectedTasks.first(where: { $0.kind == .test }) else {
+                return false
             }
             run(task: match, in: workspaceRoot)
-            return
-        }
-        if let first = detectedTasks.first {
-            run(task: first, in: workspaceRoot)
+            return true
+        case .run:
+            if let selected = selectedTask {
+                run(task: selected, in: workspaceRoot)
+                return true
+            }
+            if let match = detectedTasks.first(where: { $0.kind == .run }) {
+                selectedTaskID = match.id
+                run(task: match, in: workspaceRoot)
+                return true
+            }
+            return false
+        case .build:
+            guard let match = detectedTasks.first(where: { $0.kind == .build }) else {
+                return false
+            }
+            run(task: match, in: workspaceRoot)
+            return true
         }
     }
 

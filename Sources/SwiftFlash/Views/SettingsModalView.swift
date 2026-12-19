@@ -412,7 +412,7 @@ struct SettingsCapsulePicker<Selection: Hashable, Content: View>: View {
             HStack(spacing: 7) {
                 if let leadingIcon {
                     Image(systemName: leadingIcon)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: 12, ratio: 1.15, minimum: 13)))
                         .foregroundColor(Color(nsColor: SettingsPalette.accentText))
                 }
                 Text(title)
@@ -430,7 +430,7 @@ struct SettingsCapsulePicker<Selection: Hashable, Content: View>: View {
                             .frame(width: 10, height: 10)
                     } else {
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(Color(nsColor: activeHover ? SettingsPalette.accentText : ZedTheme.mutedText))
                     }
                 }
@@ -473,7 +473,7 @@ private struct SettingsSmallActionButton: View {
             HStack(spacing: 4) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: 11.5, ratio: 1.15, minimum: 12), weight: .semibold))
                 }
                 if let title {
                     Text(title)
@@ -517,7 +517,7 @@ private struct SettingsSidebarItem: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: ThemeManager.iconSize(forFontSize: 13, ratio: 1.15, minimum: 14)))
                     .frame(width: 20)
                     .foregroundColor(Color(nsColor: isSelected ? SettingsPalette.accentText : ZedTheme.mutedText))
                 Text(title)
@@ -571,7 +571,7 @@ struct ThemeAndFontSettingsModalView: View {
     }
 
     private let sidebarGroups: [SidebarGroup] = [
-        SidebarGroup(id: "general", titleKey: "settings.group.general", sections: [.appearance, .editor, .typography]),
+        SidebarGroup(id: "general", titleKey: "settings.group.general", sections: [.appearance, .editor, .typography, .shortcuts]),
         SidebarGroup(id: "intelligence", titleKey: "settings.group.intelligence", sections: [.commitAI, .languageServers])
     ]
 
@@ -582,6 +582,7 @@ struct ThemeAndFontSettingsModalView: View {
     private func navTitle(for section: WorkspaceState.SettingsSection) -> String {
         switch section {
         case .appearance: return L10n("settings.nav.appearance")
+        case .shortcuts: return L10n("keys.title")
         case .editor: return L10n("settings.nav.editor")
         case .typography: return L10n("settings.nav.typography")
         case .commitAI: return L10n("settings.nav.commitAI")
@@ -592,6 +593,7 @@ struct ThemeAndFontSettingsModalView: View {
     private func navIcon(for section: WorkspaceState.SettingsSection) -> String {
         switch section {
         case .appearance: return "paintbrush"
+        case .shortcuts: return "keyboard"
         case .editor: return "slider.horizontal.3"
         case .typography: return "textformat.size"
         case .commitAI: return "sparkles"
@@ -617,9 +619,9 @@ struct ThemeAndFontSettingsModalView: View {
                     workspace.dismissOverlay()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: 13, ratio: 1.08, minimum: 13), weight: .semibold))
                         .foregroundColor(Color(nsColor: isCloseHovered ? ZedTheme.primaryText : ZedTheme.mutedText))
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                         .background(
                             Circle().fill(Color(nsColor: isCloseHovered ? SettingsPalette.hover : SettingsPalette.dropdownFill))
                         )
@@ -659,6 +661,7 @@ struct ThemeAndFontSettingsModalView: View {
                       !SwitcherKeyboardSupport.hasActiveMarkedText() else {
                     return event
                 }
+                if ShortcutStore.shared.capture(event, in: hostWindow) { return nil }
                 if Int(event.keyCode) == 53 {
                     workspace.dismissOverlay()
                     return nil
@@ -667,6 +670,7 @@ struct ThemeAndFontSettingsModalView: View {
             }
         }
         .onDisappear {
+            ShortcutStore.shared.cancelRecording()
             if let escapeMonitor {
                 NSEvent.removeMonitor(escapeMonitor)
                 self.escapeMonitor = nil
@@ -759,6 +763,8 @@ struct ThemeAndFontSettingsModalView: View {
         switch workspace.preferredSettingsSection {
         case .appearance:
             appearancePage
+        case .shortcuts:
+            ShortcutSettingsView()
         case .editor:
             editorPage
         case .typography:
@@ -793,14 +799,14 @@ struct ThemeAndFontSettingsModalView: View {
             SettingsCard {
                 HStack(spacing: 10) {
                     layoutStyleCard(
-                        style: .classic,
-                        title: L10n("settings.layout.classic"),
-                        description: L10n("settings.layout.classicDesc")
-                    )
-                    layoutStyleCard(
                         style: .floatingIslands,
                         title: L10n("settings.layout.floatingIslands"),
                         description: L10n("settings.layout.floatingIslandsDesc")
+                    )
+                    layoutStyleCard(
+                        style: .classic,
+                        title: L10n("settings.layout.classic"),
+                        description: L10n("settings.layout.classicDesc")
                     )
                 }
                 .padding(12)
@@ -869,6 +875,7 @@ struct ThemeAndFontSettingsModalView: View {
             title: L10n("settings.nav.editor"),
             subtitle: L10n("settings.page.editor.subtitle")
         ) {
+            EditorBehaviorSettings()
             SettingsSection(L10n("settings.section.saving")) {
                 SettingsCard {
                     SettingsRow(
@@ -1390,7 +1397,7 @@ struct ThemeAndFontSettingsModalView: View {
                         } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "globe")
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: ThemeManager.iconSize(forFontSize: 12, ratio: 1.15, minimum: 13)))
                                     .foregroundColor(Color(nsColor: SettingsPalette.accentText))
                                 Text(currentDropdownDisplayName)
                                     .font(.system(size: 12, weight: .medium))
@@ -1407,7 +1414,7 @@ struct ThemeAndFontSettingsModalView: View {
                                             .frame(width: 10, height: 10)
                                     } else {
                                         Image(systemName: "chevron.up.chevron.down")
-                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .font(.system(size: 10, weight: .semibold))
                                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                                     }
                                 }
@@ -1713,7 +1720,7 @@ struct ThemeAndFontSettingsModalView: View {
                 pluginManager.uninstallPlugin(id: theme.id)
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 12.5))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
@@ -1765,7 +1772,7 @@ struct ThemeAndFontSettingsModalView: View {
                 Spacer()
                 if isSelected {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 14))
                         .foregroundColor(Color(nsColor: SettingsPalette.accent))
                 } else {
                     Text(palette.isDark ? L10n("settings.theme.dark") : L10n("settings.theme.light"))
@@ -1801,7 +1808,7 @@ struct ThemeAndFontSettingsModalView: View {
             HStack(spacing: 0) {
                 Button(action: onMinus) {
                     Image(systemName: "minus")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }
@@ -1822,7 +1829,7 @@ struct ThemeAndFontSettingsModalView: View {
 
                 Button(action: onPlus) {
                     Image(systemName: "plus")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
                 }

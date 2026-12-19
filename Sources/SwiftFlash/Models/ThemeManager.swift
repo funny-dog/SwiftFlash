@@ -5,10 +5,19 @@ import Foundation
 import SwiftUI
 
 enum WindowLayoutStyle: String, CaseIterable, Identifiable, Sendable {
-    case classic = "classic"
+    static let defaultStyle: WindowLayoutStyle = .floatingIslands
+
     case floatingIslands = "floatingIslands"
+    case classic = "classic"
 
     var id: String { rawValue }
+
+    static func resolve(rawValue: String?) -> WindowLayoutStyle {
+        guard let rawValue, let parsed = WindowLayoutStyle(rawValue: rawValue) else {
+            return defaultStyle
+        }
+        return parsed
+    }
 }
 
 enum AutoSaveMode: String, CaseIterable, Identifiable, Sendable {
@@ -778,6 +787,14 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var editing = EditingPreferences.load(from: .standard) {
+        didSet {
+            if let data = try? JSONEncoder().encode(editing) {
+                UserDefaults.standard.set(data, forKey: "swiftflash.editing")
+            }
+        }
+    }
+
     @Published var formatOnSave: Bool {
         didSet {
             UserDefaults.standard.set(formatOnSave, forKey: Keys.formatOnSave)
@@ -918,6 +935,19 @@ final class ThemeManager: ObservableObject {
         return .system(size: size, design: .monospaced)
     }
 
+    var uiHeaderFontSize: CGFloat { max(12, uiFontSize - 1.0) }
+    var uiCompactFontSize: CGFloat { max(11, uiFontSize - 2.0) }
+    var uiMetaFontSize: CGFloat { max(10.5, uiFontSize - 2.5) }
+
+    /// Derives a balanced SF Symbol point size from its neighboring text size.
+    static func iconSize(forFontSize fontSize: CGFloat, ratio: CGFloat = 1.08, minimum: CGFloat = 10) -> CGFloat {
+        max(minimum, (fontSize * ratio).rounded(.toNearestOrAwayFromZero))
+    }
+
+    func uiIconSize(ratio: CGFloat = 1.08, minimum: CGFloat = 10) -> CGFloat {
+        Self.iconSize(forFontSize: uiFontSize, ratio: ratio, minimum: minimum)
+    }
+
     func uiSwiftUIFont(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         if uiFontFamily == Self.systemUIDisplayName {
             return .system(size: size, weight: weight)
@@ -1009,12 +1039,9 @@ final class ThemeManager: ObservableObject {
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
         self.showBreadcrumbs = defaults.object(forKey: Keys.showBreadcrumbs) as? Bool ?? true
         self.showPerformanceStats = defaults.bool(forKey: Keys.showPerformanceStats)
-        if let savedLayout = defaults.string(forKey: Keys.windowLayoutStyle),
-           let parsedLayout = WindowLayoutStyle(rawValue: savedLayout) {
-            self.windowLayoutStyle = parsedLayout
-        } else {
-            self.windowLayoutStyle = .classic
-        }
+        self.windowLayoutStyle = WindowLayoutStyle.resolve(
+            rawValue: defaults.string(forKey: Keys.windowLayoutStyle)
+        )
         reloadInstalledThemePlugins()
     }
 

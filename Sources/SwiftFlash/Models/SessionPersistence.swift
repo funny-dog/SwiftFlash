@@ -7,6 +7,7 @@ struct PersistedTabRecord: Codable, Equatable, Sendable {
     let cursorLine: Int
     let cursorColumn: Int
     let scrollOffsetY: Double?
+    var pinned: Bool? = nil
 }
 
 struct PersistedProjectSession: Codable, Equatable, Sendable {

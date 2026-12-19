@@ -422,6 +422,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     weak var workspace: WorkspaceState?
 
+    private let guides = IndentGuideView()
     private var currentTabID: UUID?
     private var currentTabURL: URL?
     private var currentReloadRevision: Int = 0
@@ -441,6 +442,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private let resourceBag = EditorResourceBag()
     private var themeCancellables: Set<AnyCancellable> = []
     private var tabUndoManagers: [UUID: CEUndoManager] = [:]
+    private var undoRevisions: [UUID: Int] = [:]
     private let invisibleCharactersDelegate = FlashInvisibleCharactersDelegate()
     private var foldableRanges: [CodeFoldEngine.FoldRange] = []
     private var foldComputeTask: Task<Void, Never>?
@@ -601,6 +603,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
         addSubview(gutterView)
         addSubview(scrollView)
+        guides.editor = textView
+        guides.isHidden = true
+        guides.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(guides)
+        NSLayoutConstraint.activate([guides.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
+            guides.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor), guides.topAnchor.constraint(equalTo: scrollView.topAnchor),
+            guides.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor)])
 
         let widthConstraint = gutterView.widthAnchor.constraint(equalToConstant: 58)
         self.gutterWidthConstraint = widthConstraint
@@ -647,6 +656,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.guides.needsDisplay = true
                 self.updateGutterWidthIfNeeded()
                 if self.needsHighlightAfterIME && !self.textView.hasMarkedText() {
                     self.needsHighlightAfterIME = false
@@ -669,6 +679,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.gutterView.needsDisplay = true
+                self.guides.needsDisplay = true
                 // Stored in non-@Published tab view state so scrolling causes zero SwiftUI redraws.
                 if let tabID = self.currentTabID {
                     self.workspace?.updateTabScroll(tabID: tabID, y: self.scrollView.documentVisibleRect.origin.y)
@@ -793,45 +804,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 }
             }
 
-            // Manual Completion Trigger: Ctrl+Space (49) or Option+ESC (53)
-            if (Int(event.keyCode) == 49 && modifiers == [.control])
-                || (Int(event.keyCode) == 53 && modifiers == [.option]) {
+            // The main menu owns configurable shortcuts. Keep the alternate completion trigger.
+            if Int(event.keyCode) == 53 && modifiers == [.option] {
                 self.triggerCompletion(forceShow: true)
-                return nil
-            }
-
-            // F12 (111): Go to Definition | Shift+F12: Find References
-            if Int(event.keyCode) == 111 {
-                let offset = self.textView.selectionManager.textSelections.first?.range.location ?? 0
-                if modifiers == [.shift] {
-                    self.findReferences(atOffset: offset)
-                    return nil
-                } else if modifiers.isEmpty {
-                    self.goToDefinition(atOffset: offset)
-                    return nil
-                }
-            }
-
-            // F8 (100): Next Diagnostic | Shift+F8: Previous Diagnostic
-            if Int(event.keyCode) == 100 {
-                if modifiers == [.shift] {
-                    self.workspace?.jumpToDiagnostic(next: false)
-                    return nil
-                } else if modifiers.isEmpty {
-                    self.workspace?.jumpToDiagnostic(next: true)
-                    return nil
-                }
-            }
-
-            // F2 (120): Rename Symbol
-            if Int(event.keyCode) == 120 && modifiers.isEmpty {
-                self.triggerRenameSymbol()
-                return nil
-            }
-
-            // Option+Return (36): Code Action / Quick Fix (avoids Cmd+. used for Stop Task)
-            if Int(event.keyCode) == 36 && modifiers == [.option] {
-                self.triggerCodeActions()
                 return nil
             }
 
@@ -893,7 +868,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 }
             }
             // Auto-pairs
-            if self.textView.handleAutoPairEvent(event) {
+            if ThemeManager.shared.editing.autoPairs && self.textView.handleAutoPairEvent(event) {
                 return nil
             }
             return event
@@ -914,6 +889,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             self?.applyThemeAndFont()
         }
         .store(in: &themeCancellables)
+
+        tm.$editing.removeDuplicates().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateEditingOptions() }
+            .store(in: &themeCancellables)
 
         tm.$showInvisibleCharacters.dropFirst()
             .receive(on: DispatchQueue.main)
@@ -1033,6 +1012,47 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scheduleViewportHighlight(debounceMs: 12)
     }
 
+    private func updateEditingOptions() {
+        let options = ThemeManager.shared.editing
+        guides.isHidden = !options.guides || isLargeFileMode
+        guides.needsDisplay = true
+        let wrap = options.wrap && !isLargeFileMode
+        guard textView.wrapLines != wrap else { return }
+        textView.wrapLines = wrap
+        scrollView.hasHorizontalScroller = !wrap
+        if wrap {
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollView.contentView.bounds.minY))
+        }
+        textView.layoutManager.setNeedsLayout()
+        textView.updateFrameIfNeeded()
+        textView.layoutManager.layoutLines()
+        gutterView.needsDisplay = true
+    }
+
+    func applySaveCleanup(id: UUID, content: String) -> Bool {
+        guard currentTabID == id, textView.isEditable else { return false }
+        let positions = textView.selectionManager.textSelections.map {
+            (lspPosition(for: $0.range.location), lspPosition(for: NSMaxRange($0.range)))
+        }
+        let origin = scrollView.contentView.bounds.origin
+        textView._undoManager?.beginUndoGrouping()
+        replaceEntireDocument(with: content)
+        textView._undoManager?.endUndoGrouping()
+        let text = content as NSString
+        func offset(_ position: LSPPosition?) -> Int {
+            guard let position, let line = textView.layoutManager.textLineForIndex(position.line) else { return text.length }
+            var end = min(text.length, NSMaxRange(line.range))
+            while end > line.range.location && [10, 13].contains(text.character(at: end - 1)) { end -= 1 }
+            return min(line.range.location + position.character, end)
+        }
+        textView.selectionManager.setSelectedRanges(positions.map {
+            let start = offset($0.0)
+            return NSRange(location: start, length: max(0, offset($0.1) - start))
+        })
+        scrollView.contentView.scroll(to: origin)
+        return true
+    }
+
     func syncWithTab(_ tab: EditorTab?) {
         guard let tab else {
             if let oldID = currentTabID, let existingUndo = textView._undoManager {
@@ -1044,6 +1064,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
 
+        defer {
+            textView.layoutManager.detectedLineEnding = tab.lineEnding
+            updateEditingOptions()
+        }
         let isReadOnly = (tab.virtualKey != nil)
         if textView.isEditable == isReadOnly {
             textView.isEditable = !isReadOnly
@@ -1052,6 +1076,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             textView.indentStyle = tab.indentStyle
         }
 
+        if currentTabID == tab.id, currentTabURL != tab.url, textView.string.utf8.elementsEqual(tab.content.utf8) {
+            // A rename can invalidate highlighting without invalidating the editor’s undo stack.
+            currentReloadRevision = tab.externalReloadRevision
+            undoRevisions[tab.id] = tab.externalReloadRevision
+        }
         let isSameTabExternalReload = (currentTabID == tab.id) && (currentReloadRevision != tab.externalReloadRevision)
         let tabChanged = (currentTabID != tab.id) || isSameTabExternalReload
         let languageChanged = (currentLanguage != tab.language)
@@ -1077,15 +1106,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             textView.layoutManager.attachments.removeAll()
             gutterView.foldedLineStarts = []
             textView.setText(tab.content, clearUndoStack: false)
-            if isSameTabExternalReload {
+            if undoRevisions[tab.id] != tab.externalReloadRevision {
                 tabUndoManagers[tab.id]?.clearStack()
             }
+            undoRevisions[tab.id] = tab.externalReloadRevision
             let manager = tabUndoManagers[tab.id] ?? CEUndoManager()
             tabUndoManagers[tab.id] = manager
             textView.setUndoManager(manager)
             if let openIDs = workspace?.openTabs.map(\.id) {
                 let validIDs = Set(openIDs)
                 tabUndoManagers = tabUndoManagers.filter { validIDs.contains($0.key) }
+                undoRevisions = undoRevisions.filter { validIDs.contains($0.key) }
             }
             textView.updateFrameIfNeeded()
 
@@ -1108,7 +1139,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if workspace?.findState.isFindBarVisible == true,
                (workspace?.isSplitEditorActive != true || workspace?.focusedEditorPane == pane) {
                 let cursor = textView.selectionManager.textSelections.first?.range.location ?? 0
-                workspace?.findState.recomputeMatches(in: tab.content, cursorLocation: cursor)
+                workspace?.findState.recomputeMatches(in: tab.content, tabID: tab.id, contentVersion: tab.contentVersion, cursorLocation: cursor)
             }
             refreshDiagnosticsOverlay()
             applyOverlayAttributes()
@@ -1136,7 +1167,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 focusEditor()
             }
         } else {
-            currentTabURL = tab.url
+            if currentTabURL != tab.url {
+                currentTabURL = tab.url
+                textView.customLineCommentPrefix = CustomLanguageRegistry.shared.config(forURL: tab.url)?.lineComment
+                scheduleGitDiffHunksRefresh()
+            }
             if isLargeFileMode != tab.isLargeFileMode {
                 isLargeFileMode = tab.isLargeFileMode
             }
@@ -1294,7 +1329,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func scheduleGitDiffHunksRefresh(debounceMs: UInt64 = 180) {
         gitDiffTask?.cancel()
         guard let workspace,
-              workspace.isGitRepository,
+              let repoTop = workspace.verifiedGitRepoTopLevel(),
               let tab = displayedTab,
               tab.virtualKey == nil,
               let fileURL = tab.url else {
@@ -1302,8 +1337,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             gutterView.gitDiffLines = [:]
             return
         }
-        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
         let expectedTabID = tab.id
+        let expectedRootPath = workspace.rootURL.standardized.path
+        let expectedContext = workspace.gitContextID
 
         gitDiffTask = Task { [weak self] in
             if debounceMs > 0 {
@@ -1315,7 +1351,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.currentTabID == expectedTabID else { return }
+                guard let self,
+                      self.currentTabID == expectedTabID,
+                      let ws = self.workspace,
+                      ws.rootURL.standardized.path == expectedRootPath,
+                      ws.gitContextID == expectedContext,
+                      ws.verifiedGitRepoTopLevel()?.path == repoTop.path else { return }
                 self.gitDiffHunks = hunks
                 var lineMap: [Int: GitGutterLineKind] = [:]
                 for hunk in hunks {
@@ -1330,34 +1371,46 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     private func presentGitHunkMenu(forLine lineIndex: Int, atPointInGutter point: NSPoint) {
         guard let workspace,
+              let repoTop = workspace.verifiedGitRepoTopLevel(),
               let tab = displayedTab,
+              tab.virtualKey == nil,
               let fileURL = tab.url,
               let hunk = gitDiffHunks.first(where: { $0.affectedNewLineIndices.contains(lineIndex) }) else {
             return
         }
-        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
         let stdTop = repoTop.resolvingSymlinksInPath().standardized.path
         let stdFile = fileURL.resolvingSymlinksInPath().standardized.path
         let prefix = stdTop.hasSuffix("/") ? stdTop : stdTop + "/"
         guard stdFile.hasPrefix(prefix) else { return }
         let relPath = String(stdFile.dropFirst(prefix.count))
+        let expectedRoot = workspace.rootURL.standardized.path
+        let expectedContext = workspace.gitContextID
 
         let menu = NSMenu(title: L10n("git.hunk.menuTitle"))
         activeCodeActionMenuTargets.removeAll()
 
         let stageTarget = CodeActionMenuTarget { [weak self, weak workspace] in
             Task { @MainActor [weak self, weak workspace] in
+                guard let workspace,
+                      workspace.rootURL.standardized.path == expectedRoot,
+                      workspace.gitContextID == expectedContext,
+                      workspace.verifiedGitRepoTopLevel()?.path == repoTop.path else { return }
                 let res = await Task.detached(priority: .userInitiated) {
                     GitService.stageHunk(hunk, relativePath: relPath, in: repoTop)
                 }.value
-                guard let workspace else { return }
+                guard workspace.rootURL.standardized.path == expectedRoot,
+                      workspace.gitContextID == expectedContext,
+                      workspace.verifiedGitRepoTopLevel()?.path == repoTop.path else { return }
                 if res.exitCode == 0 {
                     workspace.statusMessage = L10n("git.hunk.staged")
                     workspace.refreshGitMetadata()
                     self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
                 } else {
                     let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
+                    workspace.statusMessage = msg == "stale hunk"
+                        ? L10n("git.hunk.stale")
+                        : (msg.isEmpty ? L10n("status.gitOpFailed") : msg)
+                    self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
                 }
             }
         }
@@ -1367,26 +1420,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         menu.addItem(stageItem)
 
         let revertTarget = CodeActionMenuTarget { [weak self, weak workspace] in
-            Task { @MainActor [weak self, weak workspace] in
-                let res = await Task.detached(priority: .userInitiated) {
-                    GitService.revertHunk(hunk, relativePath: relPath, in: repoTop)
-                }.value
-                guard let workspace else { return }
-                if res.exitCode == 0 {
-                    if let data = try? Data(contentsOf: fileURL),
-                       let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
-                        if let idx = workspace.openTabs.firstIndex(where: { $0.id == tab.id }) {
-                            workspace.openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
-                            workspace.openTabs[idx].externalReloadRevision += 1
-                        }
-                    }
-                    workspace.statusMessage = L10n("git.hunk.reverted")
-                    workspace.refreshGitMetadata()
-                    self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
-                } else {
-                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    workspace.statusMessage = msg.isEmpty ? L10n("status.gitOpFailed") : msg
-                }
+            guard let workspace else { return }
+            workspace.revertGitHunkSafely(hunk: hunk, forTabID: tab.id, fileURL: fileURL) { [weak self] _ in
+                self?.scheduleGitDiffHunksRefresh(debounceMs: 30)
             }
         }
         activeCodeActionMenuTargets.append(revertTarget)
@@ -1402,7 +1438,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guard let workspace,
               let storage = textView.textStorage else { return }
         let lineIdx = textView.layoutManager.textLineForOffset(min(offset, storage.length))?.index ?? 0
-        let repoTop = workspace.gitRepoTopLevel ?? workspace.rootURL
+        guard let repoTop = workspace.verifiedGitRepoTopLevel() else {
+            workspace.statusMessage = L10n("status.gitNotReady")
+            return
+        }
         guard let loc = GitService.parseDiffSourceLocation(
             in: storage.string,
             atLineIndex: lineIdx,
@@ -1521,6 +1560,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             pendingIncrementalChange = nil
             clampAllEmphasesToStorageLength()
             if let tabID = currentTabID {
+                if let workspace, workspace.findState.matchesTabID == tabID, workspace.findState.scope != nil {
+                    workspace.findState.adjustScope(after: range, insertedLength: string.utf16.count)
+                }
                 workspace?.updateTabContent(
                     tabID: tabID,
                     newContent: textView.string,
@@ -1834,8 +1876,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guard let emphasisManager = textView.emphasisManager else { return }
         let isTargetPane = (workspace?.isSplitEditorActive != true) || (workspace?.focusedEditorPane == pane)
         guard isTargetPane,
+              let tab = displayedTab,
               let findState = workspace?.findState,
               findState.isFindBarVisible,
+              findState.isMatchesValid(for: tab),
               !findState.matches.isEmpty else {
             emphasisManager.removeEmphases(for: "find-matches")
             return
@@ -2689,7 +2733,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             selectedRange: { [weak view] in
                 view?.textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
-            }
+            },
+            applySaveCleanup: { [weak view] id, text in view?.applySaveCleanup(id: id, content: text) ?? false },
+            performEdit: { [weak view] command in view?.textView.performEdit(command) }
         )
         workspace.registerEditorHandlers(handlers, for: pane)
     }

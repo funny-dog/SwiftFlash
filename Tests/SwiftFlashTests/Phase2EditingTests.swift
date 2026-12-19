@@ -1,0 +1,260 @@
+import AppKit
+import XCTest
+@testable import SwiftFlash
+
+@MainActor
+final class Phase2EditingTests: XCTestCase {
+    private let suite = "swiftflash.editing.tests." + UUID().uuidString
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    private var defaults: UserDefaults { UserDefaults(suiteName: suite)! }
+
+    override func setUp() async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suite)
+        try FileManager.default.removeItem(at: root)
+    }
+
+    @discardableResult
+    private func write(_ name: String, _ text: String = "value") throws -> URL {
+        let url = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
+    func testSaveAsPreservesSourceAndRejectsOpenDestination() throws {
+        let a = try write("a.txt", "原始\r\n")
+        let b = try write("b.txt")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openExternalURLs([b, a])
+        let id = try XCTUnwrap(ws.focusedTabID)
+        ws.updateActiveTabContent("修改😀\r\n")
+        XCTAssertFalse(ws.saveAs(id: id, to: b))
+        XCTAssertFalse(ws.saveAs(id: id, to: root.appendingPathComponent("missing/c.swift")))
+        XCTAssertTrue(ws.focusedTab?.isDirty == true)
+        XCTAssertEqual(ws.focusedTab?.url?.path, a.path)
+        let c = root.appendingPathComponent("c.swift")
+        XCTAssertTrue(ws.saveAs(id: id, to: c))
+        XCTAssertEqual(ws.focusedTab?.language, .swift)
+        XCTAssertEqual(ws.focusedTabID, id)
+        XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "原始\r\n")
+        XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), "value")
+        XCTAssertEqual(try String(contentsOf: c, encoding: .utf8), "修改😀\r\n")
+        XCTAssertEqual(ws.recentFiles.first?.path, c.path)
+    }
+
+    func testSaveAllStopsAtConflictAndKeepsUnsavedChanges() async throws {
+        let a = try write("a.txt"), b = try write("b.txt"), c = try write("c.txt")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        for file in [a,b,c] {
+            ws.openFile(url: file)
+            ws.updateActiveTabContent("new")
+        }
+        try write("b.txt", "outside")
+        ws.externalConflictPromptHandler = { _,_,_ in false }
+        await ws.saveAll()
+        XCTAssertEqual(ws.openTabs.map(\.isDirty), [false,true,true])
+        XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "new")
+        XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), "outside")
+        XCTAssertEqual(try String(contentsOf: c, encoding: .utf8), "value")
+    }
+
+    func testTabsPinMoveHistoryAndSession() throws {
+        let a = try write("a/file.txt"), b = try write("b/file.txt"), c = try write("c.txt")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openExternalURLs([a,b,c])
+        let ids = ws.openTabs.map(\.id)
+        XCTAssertEqual(ids.count, 3)
+        XCTAssertTrue(ws.tabLabel(ws.openTabs[0]).contains("a"))
+        ws.cycleTabs(reverse: false)
+        XCTAssertEqual(ws.focusedTabID, ids[1])
+        ws.cycleTabs(reverse: true)
+        XCTAssertEqual(ws.focusedTabID, ids[2])
+        ws.cyclingTabs = []
+        ws.trackFocusedFile()
+        ws.togglePin(ids[1])
+        ws.moveTab(ids[0], to: ids[2])
+        XCTAssertEqual(ws.openTabs.map(\.id), [ids[1],ids[2],ids[0]])
+        let restored = WorkspaceState(initialURL: root, userDefaults: defaults)
+        XCTAssertEqual(restored.openTabs.map { $0.url?.path }, [b.path,c.path,a.path])
+        XCTAssertTrue(restored.openTabs[0].isPinned)
+        restored.teardownResources()
+        ws.openInSecondaryPane(tabID: ids[0])
+        ws.tabViewStates[ids[0]] = TabViewState(scrollOffsetY: 23, selectedRange: NSRange(location: 2, length: 1))
+        ws.closeTab(id: ids[0])
+        ws.reopenClosedFile()
+        XCTAssertEqual(ws.secondaryTab?.url?.path, a.path)
+        XCTAssertEqual(ws.scrollOffsetY(for: try XCTUnwrap(ws.secondaryTabID)), 23)
+        ws.closeMatchingTabs { _ in true }
+        XCTAssertEqual(ws.openTabs.map(\.id), [ids[1]])
+        ws.reopenClosedFile()
+        XCTAssertEqual(ws.focusedTab?.url?.path, a.path)
+    }
+
+    func testFileTransferPreservesDirtyEditorAndRejectsEscapes() async throws {
+        let file = try write("a/t.txt")
+        let dir = file.deletingLastPathComponent()
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: file)
+        let id = ws.focusedTabID
+        ws.updateActiveTabContent("editing")
+        XCTAssertEqual(WorkspaceState.topLevelItems([dir,file,file]).count, 1)
+        await ws.transferFiles([dir], into: dir, move: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let escape = root.appendingPathComponent("escape")
+        try FileManager.default.createSymbolicLink(at: escape, withDestinationURL: root.deletingLastPathComponent())
+        await ws.transferFiles([file], into: escape, move: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        await ws.transferFiles([file], into: root, move: true)
+        XCTAssertEqual(ws.focusedTabID, id)
+        XCTAssertEqual(ws.focusedTab?.content, "editing")
+        XCTAssertEqual(ws.focusedTab?.url?.path, root.appendingPathComponent("t.txt").path)
+        XCTAssertTrue(ws.focusedTab?.isDirty == true)
+        let moved = try XCTUnwrap(ws.focusedTab?.url)
+        await ws.transferFiles([moved], into: root, move: false)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("t 2.txt"), encoding: .utf8), "value")
+    }
+
+    func testScopedRegexUnicodeAndWordMatching() {
+        let text = "😀foo foo_x foo=23\r\nfoo=45"
+        let scope = (text as NSString).range(of: "foo=23")
+        let matches = EditorFindEngine.findMatches(in: text, query: "foo", isCaseSensitive: true, isRegex: false, wholeWord: true)
+        XCTAssertEqual(matches.count, 3)
+        let result = EditorFindEngine.replaceAll(in: text, query: #"foo=(\d+)"#, replacement: "值$1", isCaseSensitive: true, isRegex: true, wholeWord: true, scope: scope)
+        XCTAssertEqual(result.updatedText, "😀foo foo_x 值23\r\nfoo=45")
+        let state = EditorFindState()
+        state.isRegex = true
+        state.findQuery = "["
+        state.recomputeMatches(in: text)
+        XCTAssertTrue(state.invalidRegex)
+        state.findQuery = "a"
+        state.recomputeMatches(in: String(repeating: "a", count: 5001))
+        XCTAssertTrue(state.truncated)
+        XCTAssertEqual(state.matches.count, 5000)
+    }
+
+    func testEditorConfigOverridesAndCleanup() throws {
+        try write(".editorconfig", "root = true\n[*]\nindent_style = space\nindent_size = 4\ntrim_trailing_whitespace = true\n")
+        try write("src/.editorconfig", "[**/*.{js,ts}]\nindent_size = 2\ninsert_final_newline = true\nend_of_line = crlf")
+        let url = try write("src/sub/a.ts", "hello  ")
+        var cache = EditorConfigCache()
+        let rules = cache.rules(for: url)
+        XCTAssertEqual(rules.indent(for: "", preferences: .init()), .spaces(2))
+        XCTAssertEqual(rules.cleaned("hello  ", preferences: .init(), markdown: false, lineEnding: .carriageReturnLineFeed, manualEnding: false), "hello\r\n")
+        try write("src/.editorconfig", "[*.ts]\nindent_size=unset\nindent_style=tab\ntab_width=8")
+        XCTAssertEqual(cache.rules(for: url).indent(for: "", preferences: .init()), .tabs(8))
+        var prefs = EditingPreferences()
+        prefs.trim = true
+        XCTAssertEqual(EditorRules().cleaned("line  \n", preferences: prefs, markdown: true, lineEnding: .lineFeed, manualEnding: false), "line  \n")
+        let filter = ExplorerFilter(showHidden: false, excluded: "dist, *.tmp")
+        XCTAssertFalse(filter.allows("src/dist/output.txt"))
+        XCTAssertFalse(filter.allows(".hidden/a"))
+        XCTAssertFalse(filter.allows("b.tmp"))
+        XCTAssertTrue(filter.allows("a.txt"))
+        let nested = ExplorerFilter(excluded: "**/cache/**")
+        XCTAssertFalse(nested.allows("src/cache/a.txt"))
+        XCTAssertTrue(nested.allows("src/notcache/a.txt"))
+    }
+
+    func testScopeTracksEditsAndSaveCleanupIsUndoable() throws {
+        try write(".editorconfig", "root=true\n[*]\ntrim_trailing_whitespace=true\ninsert_final_newline=true")
+        let file = try write("scope.txt", "foo  \nfoo foo")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: file)
+        let editor = HighPerformanceEditorContainerView(workspace: ws)
+        editor.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        editor.syncWithTab(ws.focusedTab)
+        ws.registerEditorHandlers(EditorPaneHandlers(
+            replaceText: { [weak editor] in editor?.replaceRange($0, with: $1) },
+            applySaveCleanup: { [weak editor] in editor?.applySaveCleanup(id: $0, content: $1) ?? false }
+        ), for: .primary)
+        ws.findState.findQuery = "foo"
+        ws.findState.replaceQuery = "😀"
+        ws.findState.isFindBarVisible = true
+        ws.recomputeFindMatches()
+        ws.findState.scope = NSRange(location: 6, length: 3)
+        editor.replaceRange(NSRange(location: 0, length: 0), with: "x")
+        XCTAssertEqual(ws.findState.scope, NSRange(location: 7, length: 3))
+        ws.replaceAllInActiveFile()
+        XCTAssertEqual(ws.findState.scope, NSRange(location: 7, length: 2))
+        XCTAssertEqual(ws.focusedTab?.content, "xfoo  \n😀 foo")
+        editor.textView.selectionManager.setSelectedRange(NSRange(location: 10, length: 0))
+        XCTAssertTrue(ws.saveActiveTab())
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "xfoo\n😀 foo\n")
+        XCTAssertEqual(editor.textView.selectionManager.textSelections.first?.range.location, 8)
+        XCTAssertFalse(ws.focusedTab?.isDirty ?? true)
+        let renamed = root.appendingPathComponent("scope.swift")
+        try FileManager.default.moveItem(at: file, to: renamed)
+        ws.updateOpenTabsForRenamedItem(from: file, to: renamed, isDirectory: false)
+        editor.syncWithTab(ws.focusedTab)
+        XCTAssertEqual(editor.textView.currentLanguage, .swift)
+        editor.textView._undoManager?.undo()
+        XCTAssertEqual(ws.focusedTab?.content, "xfoo  \n😀 foo")
+        XCTAssertTrue(ws.focusedTab?.isDirty == true)
+    }
+
+    func testBackgroundMoveAndSavePreserveSession() async throws {
+        let file = try write("sub/a.txt")
+        try write(".editorconfig", "root=true\n[*]\ninsert_final_newline=true")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: file)
+        ws.updateActiveTabContent("change")
+        let key = file.deletingLastPathComponent().path
+        ws.projectSessions[key] = ProjectSessionSnapshot(openTabs: ws.openTabs, activeTabID: ws.activeTabID,
+            secondaryTabID: nil, isSplitEditorActive: false, tabViewStates: [:])
+        ws.openTabs = []
+        ws.activeTabID = nil
+        await ws.transferFiles([file], into: root, move: true)
+        let moved = root.appendingPathComponent("a.txt")
+        XCTAssertEqual(ws.projectSessions[key]?.openTabs.first?.url?.path, moved.path)
+        XCTAssertTrue(ws.saveAllDirtyTabsAcrossSessions())
+        XCTAssertEqual(try String(contentsOf: moved, encoding: .utf8), "change\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testLineCommandsAndMultiCursor() {
+        XCTAssertEqual(EditorCommand.uniqueLines.transformed("b\r\na\r\nb\r\n", width: 4), "b\r\na\r\n")
+        XCTAssertEqual(EditorCommand.ascending.transformed("b\na", width: 4), "a\nb")
+        XCTAssertEqual(EditorCommand.spacesToTabs.transformed("    a    b\n", width: 4), "\ta    b\n")
+        let tv = FlashTextView(string: "foo foo_bar foo", font: .monospacedSystemFont(ofSize: 13, weight: .regular),
+            textColor: .white, lineHeightMultiplier: 1.4, wrapLines: false, isEditable: true,
+            isSelectable: true, letterSpacing: 1, useSystemCursor: false, delegate: nil)
+        tv.selectionManager.setSelectedRange(NSRange(location: 1,length: 0))
+        tv.performEdit(.selectMatches)
+        XCTAssertEqual(tv.selectionManager.textSelections.count, 2)
+        tv.wrapLines = true
+        XCTAssertEqual(tv.string, "foo foo_bar foo")
+        XCTAssertEqual(tv.selectionManager.textSelections.count, 2)
+    }
+
+    func testShortcutConflictPersistenceAndReset() throws {
+        func store() -> ShortcutStore {
+            let menu = NSMenu()
+            let sub = NSMenu()
+            menu.addItem(withTitle: "File", action: nil, keyEquivalent: "").submenu = sub
+            sub.addItem(withTitle: "First", action: Selector(("firstAction:")), keyEquivalent: "o")
+            sub.addItem(withTitle: "Second", action: Selector(("secondAction:")), keyEquivalent: "s")
+            let result = ShortcutStore(defaults: defaults)
+            result.install(in: menu)
+            return result
+        }
+        let keys = store()
+        let first = try XCTUnwrap(keys.entries.first)
+        keys.set(.init("s", .command), for: first)
+        XCTAssertFalse(keys.error.isEmpty)
+        keys.set(.init("u", [.command, .option]), for: first)
+        XCTAssertEqual(store().display(forTitle: "First"), "⌥⌘U")
+        keys.resetAll()
+        XCTAssertEqual(store().display(forTitle: "First"), "⌘O")
+        XCTAssertFalse(KeyBinding("q", .command).recordable)
+    }
+}

@@ -23,6 +23,14 @@ struct CommandPaletteModalView: View {
 
     private var allCommands: [PaletteCommand] {
         [
+            PaletteCommand(id: "file.open", title: L10n("file.open"), category: "File", shortcut: "⌘O", icon: "doc", keywords: "open files folder") { workspace.openFilesPanel() },
+            PaletteCommand(id: "file.saveAs", title: L10n("file.saveAs"), category: "File", shortcut: "⌘⇧S", icon: "square.and.arrow.down", keywords: "save as") { workspace.saveAs() },
+            PaletteCommand(id: "file.saveAll", title: L10n("file.saveAll"), category: "File", shortcut: "⌥⌘S", icon: "square.stack", keywords: "save all") { Task { await workspace.saveAll() } },
+            PaletteCommand(id: "file.revert", title: L10n("file.revert"), category: "File", shortcut: "", icon: "arrow.counterclockwise", keywords: "reload from disk") {
+                if let tab = workspace.focusedTab { workspace.revertFile(tab) }
+            },
+            PaletteCommand(id: "tab.reopen", title: L10n("tab.reopen"), category: "File", shortcut: "⌘⇧T", icon: "arrow.uturn.backward", keywords: "reopen closed tab") { workspace.reopenClosedFile() },
+            PaletteCommand(id: "tree.reveal", title: L10n("tree.reveal"), category: "File", shortcut: "", icon: "scope", keywords: "reveal in explorer") { workspace.revealFile(workspace.focusedTab?.url) },
             PaletteCommand(
                 id: "file.quickOpen",
                 title: L10n("menu.view.quickOpen"),
@@ -223,7 +231,7 @@ struct CommandPaletteModalView: View {
                 id: "file.openFolder",
                 title: L10n("menu.file.openFolder"),
                 category: "File",
-                shortcut: "⌘O",
+                shortcut: "",
                 icon: "folder",
                 keywords: "open directory project",
                 action: { workspace.openFolderPanel() }
@@ -499,7 +507,13 @@ struct CommandPaletteModalView: View {
                     UserScriptRunner.openScriptsFolder()
                 }
             )
-        ] + discoveredScripts.map { script in
+        ] + [
+            PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") { themeManager.editing.wrap.toggle() }
+        ] + EditorCommand.allCases.map { command in
+            PaletteCommand(id: command.key, title: L10n(command.key), category: "Editor", shortcut: "", icon: "textformat", keywords: command.rawValue) {
+                workspace.handlers(for: workspace.focusedEditorPane)?.performEdit?(command)
+            }
+        } + discoveredScripts.map { script in
             PaletteCommand(
                 id: "scripts.run.\(script.id)",
                 title: L10n("scripts.command.runFormat", script.name),
@@ -577,7 +591,7 @@ struct CommandPaletteModalView: View {
                                     } label: {
                                         HStack(spacing: 10) {
                                             Image(systemName: cmd.icon)
-                                                .font(.system(size: 11.5))
+                                                .font(.system(size: 13.5))
                                                 .foregroundColor(Color(nsColor: isSelected ? ZedTheme.function : ZedTheme.secondaryText))
                                                 .frame(width: 16)
 
@@ -593,8 +607,9 @@ struct CommandPaletteModalView: View {
 
                                             Spacer()
 
-                                            if !cmd.shortcut.isEmpty {
-                                                Text(cmd.shortcut)
+                                            let shortcut = ShortcutStore.shared.display(forTitle: cmd.title) ?? cmd.shortcut
+                                            if !shortcut.isEmpty {
+                                                Text(shortcut)
                                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                                     .foregroundColor(Color(nsColor: ZedTheme.function))
                                                     .padding(.horizontal, 6)

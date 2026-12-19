@@ -110,7 +110,7 @@ struct SwitcherSearchInput: View {
                     query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: 13))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                 }
                 .buttonStyle(.plain)

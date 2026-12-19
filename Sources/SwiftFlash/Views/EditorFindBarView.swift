@@ -67,7 +67,7 @@ struct EditorFindBarView: View {
                 findState.isReplaceExpanded.toggle()
             } label: {
                 Image(systemName: findState.isReplaceExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                     .frame(width: 18, height: 22)
             }
@@ -76,10 +76,18 @@ struct EditorFindBarView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
 
-                TextField(L10n("find.placeholder"), text: $findState.findQuery)
+                TextField(L10n("find.placeholder"), text: $findState.findQuery, axis: .vertical)
+                    .lineLimit(1...4)
+                    .onKeyPress(.upArrow) { findState.browseHistory(replacing: false, older: true); return .handled }
+                    .onKeyPress(.downArrow) { findState.browseHistory(replacing: false, older: false); return .handled }
+                    .onKeyPress(keys: [.return]) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        workspace.findNextInActiveFile()
+                        return .handled
+                    }
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
@@ -123,6 +131,17 @@ struct EditorFindBarView: View {
                 workspace.recomputeFindMatches()
             }
 
+            toggleChip(label: "ab", isActive: findState.wholeWord, helpText: L10n("search.wholeWordHelp")) {
+                findState.wholeWord.toggle()
+                workspace.recomputeFindMatches()
+            }
+            let range = workspace.focusedTab.map { workspace.selectedRange(for: $0.id) }
+            toggleChip(label: "[…]", isActive: findState.scope != nil, helpText: L10n("find.selection")) {
+                findState.scope = findState.scope == nil ? range : nil
+                workspace.recomputeFindMatches()
+            }
+            .disabled(findState.scope == nil && (range?.length ?? 0) == 0)
+
             Text(matchCounterText)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundColor(
@@ -156,10 +175,18 @@ struct EditorFindBarView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 12.5))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
 
-                TextField(L10n("find.replacePlaceholder"), text: $findState.replaceQuery)
+                TextField(L10n("find.replacePlaceholder"), text: $findState.replaceQuery, axis: .vertical)
+                    .lineLimit(1...4)
+                    .onKeyPress(.upArrow) { findState.browseHistory(replacing: true, older: true); return .handled }
+                    .onKeyPress(.downArrow) { findState.browseHistory(replacing: true, older: false); return .handled }
+                    .onKeyPress(keys: [.return]) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        workspace.replaceCurrentInActiveFile()
+                        return .handled
+                    }
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
@@ -185,12 +212,12 @@ struct EditorFindBarView: View {
             actionButton(title: L10n("find.replaceButton")) {
                 workspace.replaceCurrentInActiveFile()
             }
-            .disabled(findState.matches.isEmpty)
+            .disabled(findState.matches.isEmpty || workspace.focusedTab?.virtualKey != nil)
 
             actionButton(title: L10n("find.replaceAllButton")) {
                 workspace.replaceAllInActiveFile()
             }
-            .disabled(findState.matches.isEmpty)
+            .disabled(findState.matches.isEmpty || workspace.focusedTab?.virtualKey != nil)
 
             Spacer()
         }
@@ -199,7 +226,7 @@ struct EditorFindBarView: View {
     private var goToLineRow: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.right.to.line")
-                .font(.system(size: 11))
+                .font(.system(size: 13))
                 .foregroundColor(Color(nsColor: ZedTheme.function))
 
             Text(L10n("goToLine.label"))
@@ -243,10 +270,11 @@ struct EditorFindBarView: View {
     }
 
     private var matchCounterText: String {
+        if findState.invalidRegex { return L10n("find.invalid") }
         if findState.findQuery.isEmpty { return "" }
         if findState.matches.isEmpty { return L10n("find.noResults") }
         let idx = max(0, findState.currentMatchIndex) + 1
-        return "\(idx)/\(findState.matches.count)"
+        return "\(idx)/\(findState.matches.count)" + (findState.truncated ? "+" : "")
     }
 
     private func toggleChip(label: String, isActive: Bool, helpText: String, action: @escaping () -> Void) -> some View {
@@ -272,9 +300,9 @@ struct EditorFindBarView: View {
     private func iconButton(icon: String, helpText: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                .frame(width: 24, height: 22)
+                .frame(width: 26, height: 24)
                 .background(Color(nsColor: ZedTheme.background))
                 .cornerRadius(4)
                 .overlay(

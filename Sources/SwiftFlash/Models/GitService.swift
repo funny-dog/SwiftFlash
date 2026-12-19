@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import CodeEditTextView
 import Foundation
 
 // MARK: - Concurrent, Deadlock-Free Git Runner & Parsers
@@ -100,7 +101,22 @@ enum GitService {
     /// Lightweight single-process status query (`git --no-optional-locks status --porcelain=v2 --branch -uall`)
     /// used for routine saves and FSEvents refreshes so saving a file spawns only 1 git process.
     static func fetchLightStatusSnapshot(in root: URL, knownTopLevel: URL? = nil) -> GitMetadataSnapshot? {
-        let topLevel = knownTopLevel ?? root.resolvingSymlinksInPath().standardized
+        let resolvedRoot = root.resolvingSymlinksInPath().standardized
+        let topLevel: URL
+        if let knownTopLevel {
+            let resolvedTop = knownTopLevel.resolvingSymlinksInPath().standardized
+            let topPrefix = resolvedTop.path == "/" ? "/" : resolvedTop.path + "/"
+            guard resolvedRoot.path == resolvedTop.path || resolvedRoot.path.hasPrefix(topPrefix) else {
+                return nil
+            }
+            topLevel = resolvedTop
+        } else {
+            let topLevelRes = runGit(["--no-optional-locks", "rev-parse", "--show-toplevel"], in: root, timeoutSeconds: 8)
+            guard topLevelRes.exitCode == 0 else { return nil }
+            let topStr = topLevelRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !topStr.isEmpty else { return nil }
+            topLevel = URL(fileURLWithPath: topStr).resolvingSymlinksInPath().standardized
+        }
         let res = runGit(
             ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-uall"],
             in: root,
@@ -127,7 +143,9 @@ enum GitService {
 
     static func fetchMetadataSnapshot(in root: URL, includeDetails: Bool = true, knownTopLevel: URL? = nil) async -> GitMetadataSnapshot? {
         if !includeDetails, let knownTopLevel {
-            return fetchLightStatusSnapshot(in: root, knownTopLevel: knownTopLevel)
+            if let fast = fetchLightStatusSnapshot(in: root, knownTopLevel: knownTopLevel) {
+                return fast
+            }
         }
 
         let topLevelRes = runGit(["--no-optional-locks", "rev-parse", "--show-toplevel"], in: root, timeoutSeconds: 8)
@@ -494,32 +512,49 @@ enum GitService {
         return hunks
     }
 
+    /// Fetches unstaged (Index -> Working Tree) unified-zero diff hunks for a file.
+    /// These hunks match the Index base required by `git apply --cached` (stageHunk) and
+    /// `git apply -R` (revertHunk) without corrupting already-staged changes.
     static func fetchFileDiffHunks(for fileURL: URL, repoTopLevel: URL) -> [GitDiffHunk] {
         let stdTop = repoTopLevel.resolvingSymlinksInPath().standardized.path
         let stdFile = fileURL.resolvingSymlinksInPath().standardized.path
         let prefix = stdTop.hasSuffix("/") ? stdTop : stdTop + "/"
         guard stdFile.hasPrefix(prefix) else { return [] }
         let relPath = String(stdFile.dropFirst(prefix.count))
+        return fetchUnstagedDiffHunks(relativePath: relPath, in: repoTopLevel)
+    }
 
-        var res = runGit(
-            ["--no-optional-locks", "diff", "-U0", "HEAD", "--", relPath],
+    static func fetchUnstagedDiffHunks(relativePath: String, in repoTopLevel: URL) -> [GitDiffHunk] {
+        let res = runGit(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U0", "--", relativePath],
             in: repoTopLevel,
             maxStdoutBytes: maxDiffOutputBytes,
             timeoutSeconds: 8
         )
-        if res.exitCode != 0 {
-            res = runGit(
-                ["--no-optional-locks", "diff", "-U0", "--", relPath],
-                in: repoTopLevel,
-                maxStdoutBytes: maxDiffOutputBytes,
-                timeoutSeconds: 8
-            )
-        }
         guard res.exitCode == 0 else { return [] }
         return parseUnifiedZeroDiff(res.stdout)
     }
 
+    static func fetchStagedDiffHunks(relativePath: String, in repoTopLevel: URL) -> [GitDiffHunk] {
+        let res = runGit(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U0", "--cached", "--", relativePath],
+            in: repoTopLevel,
+            maxStdoutBytes: maxDiffOutputBytes,
+            timeoutSeconds: 8
+        )
+        guard res.exitCode == 0 else { return [] }
+        return parseUnifiedZeroDiff(res.stdout)
+    }
+
+    static func isHunkCurrent(_ hunk: GitDiffHunk, relativePath: String, in repoTopLevel: URL) -> Bool {
+        let fresh = fetchUnstagedDiffHunks(relativePath: relativePath, in: repoTopLevel)
+        return fresh.contains(hunk)
+    }
+
     static func stageHunk(_ hunk: GitDiffHunk, relativePath: String, in repoTopLevel: URL) -> ProcessRunResult {
+        guard isHunkCurrent(hunk, relativePath: relativePath, in: repoTopLevel) else {
+            return ProcessRunResult(exitCode: 1, stdoutData: Data(), stderrData: Data("stale hunk".utf8), timedOut: false)
+        }
         let patch = hunk.buildSingleHunkPatch(relativePath: relativePath)
         return runGit(
             ["apply", "--cached", "--unidiff-zero", "-"],
@@ -530,6 +565,9 @@ enum GitService {
     }
 
     static func revertHunk(_ hunk: GitDiffHunk, relativePath: String, in repoTopLevel: URL) -> ProcessRunResult {
+        guard isHunkCurrent(hunk, relativePath: relativePath, in: repoTopLevel) else {
+            return ProcessRunResult(exitCode: 1, stdoutData: Data(), stderrData: Data("stale hunk".utf8), timedOut: false)
+        }
         let patch = hunk.buildSingleHunkPatch(relativePath: relativePath)
         return runGit(
             ["apply", "-R", "--unidiff-zero", "-"],
@@ -787,14 +825,64 @@ extension WorkspaceState {
         }
     }
 
+    func verifiedGitRepoTopLevel() -> URL? {
+        guard isGitRepository,
+              let top = gitRepoTopLevel,
+              gitRepoTopLevelOwnerRootPath == rootURL.standardized.path else {
+            return nil
+        }
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardized.path
+        let resolvedTop = top.resolvingSymlinksInPath().standardized.path
+        let prefix = resolvedTop == "/" ? "/" : resolvedTop + "/"
+        guard resolvedRoot == resolvedTop || resolvedRoot.hasPrefix(prefix) else {
+            return nil
+        }
+        return top
+    }
+
+    func resetGitState(for newRoot: URL, savingDraftFor previousRoot: URL? = nil) {
+        if let previousRoot {
+            let prevKey = previousRoot.standardized.path
+            gitCommitDraftsByProject[prevKey] = (gitDraft.commitActionMode, gitDraft.commitMessage)
+        }
+        gitMetadataTask?.cancel()
+        gitMetadataTask = nil
+        gitContextID &+= 1
+        gitMetadataGeneration &+= 1
+        gitDraftGeneration &+= 1
+        isGitRepository = false
+        gitRepoTopLevel = nil
+        gitRepoTopLevelOwnerRootPath = nil
+        gitBranch = "no-git"
+        currentWorktreeName = newRoot.lastPathComponent
+        gitWorktrees = []
+        gitBranches = []
+        gitChanges = []
+        gitCommitHistory = []
+        lastCommitSubject = ""
+        lastCommitShortHash = ""
+        gitAheadCount = 0
+        gitBehindCount = 0
+        let restored = gitCommitDraftsByProject[newRoot.standardized.path]
+        gitDraft.commitActionMode = restored?.mode ?? .commitTracked
+        gitDraft.commitMessage = restored?.message ?? ""
+        gitDraft.isGeneratingCommitMessage = false
+        onGitDiffUpdated?()
+    }
+
     func refreshGitMetadata(includeDetails: Bool? = nil, completion: (@MainActor @Sendable () -> Void)? = nil) {
         gitMetadataTask?.cancel()
+        gitMetadataGeneration &+= 1
+        let expectedGen = gitMetadataGeneration
+        let expectedContext = gitContextID
         let root = rootURL.standardized
+        let hasVerifiedTop = verifiedGitRepoTopLevel() != nil
         let shouldFetchDetails = includeDetails
-            ?? ((isSidebarVisible && sidebarMode == .git)
+            ?? (!hasVerifiedTop
+                || (isSidebarVisible && sidebarMode == .git)
                 || activeOverlay == .branchSwitcher
                 || activeOverlay == .worktreeSwitcher)
-        let knownTopLevel = gitRepoTopLevel
+        let knownTopLevel = verifiedGitRepoTopLevel()
         gitMetadataTask = Task.detached(priority: .utility) {
             let snapshot = await GitService.fetchMetadataSnapshot(
                 in: root,
@@ -804,10 +892,16 @@ extension WorkspaceState {
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
-                guard let self, self.rootURL.standardized.path == root.path else { return }
+                guard let self,
+                      self.rootURL.standardized.path == root.path,
+                      self.gitContextID == expectedContext,
+                      self.gitMetadataGeneration == expectedGen else {
+                    return
+                }
                 guard let snapshot else {
                     self.isGitRepository = false
                     self.gitRepoTopLevel = nil
+                    self.gitRepoTopLevelOwnerRootPath = nil
                     self.gitBranch = "no-git"
                     self.currentWorktreeName = root.lastPathComponent
                     self.gitWorktrees = []
@@ -824,6 +918,7 @@ extension WorkspaceState {
                 }
                 self.isGitRepository = true
                 self.gitRepoTopLevel = snapshot.repoTopLevel
+                self.gitRepoTopLevelOwnerRootPath = root.path
                 self.gitBranch = snapshot.branch
                 self.gitChanges = snapshot.changes
                 self.gitAheadCount = snapshot.aheadCount
@@ -878,9 +973,11 @@ extension WorkspaceState {
             return
         }
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         refreshGitMetadata(includeDetails: true) { [weak self] in
             guard let self,
                   self.rootURL.standardized.path == expectedRoot,
+                  self.gitContextID == expectedContext,
                   !self.gitDraft.isGeneratingCommitMessage,
                   !self.gitChanges.isEmpty,
                   self.gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -898,10 +995,15 @@ extension WorkspaceState {
     func createAndSwitchWorktree(named rawName: String) {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "-")
-        guard !name.isEmpty, isGitRepository else { return }
+        guard !name.isEmpty, let currentRoot = verifiedGitRepoTopLevel() else {
+            if !name.isEmpty && isGitRepository {
+                statusMessage = L10n("status.gitNotReady")
+            }
+            return
+        }
 
         let sanitizedDirSuffix = name.replacingOccurrences(of: "/", with: "-")
-        let baseRepoDir = gitWorktrees.first?.url ?? rootURL
+        let baseRepoDir = gitWorktrees.first?.url ?? currentRoot
         let targetURL = baseRepoDir.deletingLastPathComponent()
             .appendingPathComponent("\(baseRepoDir.lastPathComponent)-\(sanitizedDirSuffix)")
             .standardized
@@ -912,7 +1014,8 @@ extension WorkspaceState {
             return
         }
 
-        let currentRoot = rootURL.standardized
+        let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         let hasLocalBranch = gitBranches.contains { !$0.isRemote && $0.name == name }
         beginGitOperation()
 
@@ -925,7 +1028,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == currentRoot.path else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
                     self.switchProject(to: targetURL)
                     self.statusMessage = L10n("status.createdWorktreeFormat", targetURL.lastPathComponent, name)
@@ -939,9 +1043,15 @@ extension WorkspaceState {
 
     func switchGitBranch(to branchName: String, createNew: Bool = false, isRemote: Bool = false) {
         let trimmed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isGitRepository else { return }
+        guard !trimmed.isEmpty, let currentRoot = verifiedGitRepoTopLevel() else {
+            if !trimmed.isEmpty && isGitRepository {
+                statusMessage = L10n("status.gitNotReady")
+            }
+            return
+        }
 
-        let currentRoot = rootURL.standardized
+        let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         beginGitOperation()
 
         Task.detached(priority: .userInitiated) {
@@ -964,7 +1074,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == currentRoot.path else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
                     self.reloadWorkspace()
                     self.reloadUnmodifiedOpenTabs()
@@ -980,15 +1091,19 @@ extension WorkspaceState {
 
     func initializeGitRepository() {
         let currentRoot = rootURL.standardized
+        let expectedContext = gitContextID
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
             let res = GitService.runGit(["init"], in: currentRoot)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == currentRoot.path else { return }
+                guard self.rootURL.standardized.path == currentRoot.path,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
-                    self.refreshGitMetadata()
+                    self.gitRepoTopLevel = nil
+                    self.gitRepoTopLevelOwnerRootPath = nil
+                    self.refreshGitMetadata(includeDetails: true)
                     self.statusMessage = L10n("status.initializedGitFormat", currentRoot.lastPathComponent)
                 } else {
                     self.statusMessage = L10n("status.gitInitFailedFormat", res.stderr)
@@ -998,14 +1113,18 @@ extension WorkspaceState {
     }
 
     func stageGitFile(_ item: GitChangedFileItem) {
-        guard isGitRepository else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         runGitMutation(["add", "--", item.relativePath], in: repoDir, successMessage: L10n("status.stagedFileFormat", item.fileName))
     }
 
     func unstageGitFile(_ item: GitChangedFileItem) {
-        guard isGitRepository else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let hasHead = !lastCommitShortHash.isEmpty
         let args = hasHead
             ? ["reset", "-q", "HEAD", "--", item.relativePath]
@@ -1022,8 +1141,10 @@ extension WorkspaceState {
     }
 
     func stageGitFiles(_ items: [GitChangedFileItem]) {
-        guard isGitRepository, !items.isEmpty else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard !items.isEmpty, let repoDir = verifiedGitRepoTopLevel() else {
+            if !items.isEmpty { statusMessage = L10n("status.gitNotReady") }
+            return
+        }
         var seen = Set<String>()
         let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
         guard !paths.isEmpty else { return }
@@ -1031,8 +1152,10 @@ extension WorkspaceState {
     }
 
     func unstageGitFiles(_ items: [GitChangedFileItem]) {
-        guard isGitRepository, !items.isEmpty else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard !items.isEmpty, let repoDir = verifiedGitRepoTopLevel() else {
+            if !items.isEmpty { statusMessage = L10n("status.gitNotReady") }
+            return
+        }
         var seen = Set<String>()
         let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
         guard !paths.isEmpty else { return }
@@ -1044,23 +1167,30 @@ extension WorkspaceState {
     }
 
     func stageAllGitChanges(trackedOnly: Bool = false) {
-        guard isGitRepository else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let args = trackedOnly ? ["add", "-u"] : ["add", "-A"]
         let msg = trackedOnly ? L10n("status.stagedAllTracked") : L10n("status.stagedAll")
         runGitMutation(args, in: repoDir, successMessage: msg)
     }
 
     func unstageAllGitChanges() {
-        guard isGitRepository else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let hasHead = !lastCommitShortHash.isEmpty
         let args = hasHead ? ["reset", "-q", "HEAD"] : ["rm", "-r", "--cached", "-q", "."]
         runGitMutation(args, in: repoDir, successMessage: L10n("status.unstagedAll"))
     }
 
     func discardGitFileChanges(_ item: GitChangedFileItem) {
-        guard isGitRepository else { return }
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let alert = NSAlert()
         alert.messageText = L10n("alert.discardFile.titleFormat", item.fileName)
         alert.informativeText = item.isUntracked
@@ -1071,8 +1201,8 @@ extension WorkspaceState {
         alert.addButton(withTitle: L10n("common.cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
             let res: ProcessRunResult
@@ -1090,7 +1220,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
                     self.reloadWorkspace()
                     self.reloadUnmodifiedOpenTabs()
@@ -1104,7 +1235,10 @@ extension WorkspaceState {
     }
 
     func discardAllUnstagedGitChanges() {
-        guard isGitRepository else { return }
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let alert = NSAlert()
         alert.messageText = L10n("alert.discardAll.title")
         alert.informativeText = L10n("alert.discardAll.message")
@@ -1113,8 +1247,8 @@ extension WorkspaceState {
         alert.addButton(withTitle: L10n("common.cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         let hasHead = !lastCommitShortHash.isEmpty
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
@@ -1125,7 +1259,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 let checkoutOK = (checkoutRes?.exitCode ?? 0) == 0
                 if checkoutOK && cleanRes.exitCode == 0 {
                     self.reloadWorkspace()
@@ -1140,15 +1275,18 @@ extension WorkspaceState {
     }
 
     func commitGitChanges() {
-        guard isGitRepository else { return }
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let msg = gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         if msg.isEmpty && gitCommitActionMode != .amend {
             statusMessage = L10n("status.enterCommitMessage")
             return
         }
 
-        let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         let mode = gitCommitActionMode
         beginGitOperation()
 
@@ -1177,7 +1315,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
                     self.gitCommitMessage = ""
                     self.refreshGitMetadata()
@@ -1194,13 +1333,17 @@ extension WorkspaceState {
     }
 
     func uncommitLastGitCommit() {
-        guard isGitRepository, !lastCommitShortHash.isEmpty else {
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
+        guard !lastCommitShortHash.isEmpty else {
             statusMessage = L10n("status.noCommitToUndo")
             return
         }
 
-        let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         beginGitOperation()
 
         Task.detached(priority: .userInitiated) {
@@ -1215,7 +1358,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if resetRes.exitCode == 0 {
                     if self.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !prevMessage.isEmpty {
                         self.gitCommitMessage = prevMessage
@@ -1231,7 +1375,12 @@ extension WorkspaceState {
     }
 
     func generateDraftCommitMessage() {
-        guard isGitRepository, !gitDraft.isGeneratingCommitMessage else { return }
+        guard let repoDir = verifiedGitRepoTopLevel(), !gitDraft.isGeneratingCommitMessage else {
+            if !gitDraft.isGeneratingCommitMessage && isGitRepository {
+                statusMessage = L10n("status.gitNotReady")
+            }
+            return
+        }
 
         let stagedItems = gitChanges.filter { $0.isStaged }
         let targetItems = stagedItems.isEmpty ? gitChanges : stagedItems
@@ -1247,8 +1396,10 @@ extension WorkspaceState {
             return
         }
 
-        let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
+        gitDraftGeneration &+= 1
+        let expectedDraftGen = gitDraftGeneration
         let stagedOnly = !stagedItems.isEmpty
         let preferredLocale = LocalizationManager.shared.loadedLanguagePluginID.lowercased().contains("zh")
             ? "zh-CN"
@@ -1269,18 +1420,22 @@ extension WorkspaceState {
                     preferredLocale: preferredLocale
                 )
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.rootURL.standardized.path == expectedRoot,
+                          self.gitContextID == expectedContext,
+                          self.gitDraftGeneration == expectedDraftGen else { return }
                     self.gitDraft.isGeneratingCommitMessage = false
-                    guard self.rootURL.standardized.path == expectedRoot else { return }
                     self.gitCommitMessage = generated
                     self.statusMessage = L10n("status.generatedAICommitFormat", config.model)
                 }
             } catch {
                 let errorDetail = error.localizedDescription
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.rootURL.standardized.path == expectedRoot,
+                          self.gitContextID == expectedContext,
+                          self.gitDraftGeneration == expectedDraftGen else { return }
                     self.gitDraft.isGeneratingCommitMessage = false
-                    guard self.rootURL.standardized.path == expectedRoot else { return }
                     self.gitCommitMessage = fallbackMessage
                     self.statusMessage = L10n("status.aiCommitFallbackFormat", errorDetail)
                 }
@@ -1311,9 +1466,14 @@ extension WorkspaceState {
     }
 
     func performGitRemoteAction(_ action: String) {
-        guard isGitRepository, !isGitOperationInProgress else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard !isGitOperationInProgress, let repoDir = verifiedGitRepoTopLevel() else {
+            if !isGitOperationInProgress && isGitRepository {
+                statusMessage = L10n("status.gitNotReady")
+            }
+            return
+        }
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         let normalized = action.lowercased()
         let args: [String]
         switch normalized {
@@ -1338,7 +1498,8 @@ extension WorkspaceState {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.timedOut {
                     self.statusMessage = L10n("status.gitTimedOutFormat", normalized)
                 } else if res.exitCode == 0 {
@@ -1362,9 +1523,12 @@ extension WorkspaceState {
             statusMessage = L10n("git.notARepo.title")
             return
         }
-
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard let repoDir = verifiedGitRepoTopLevel() else {
+            statusMessage = L10n("status.gitNotReady")
+            return
+        }
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         let hasHead = !lastCommitShortHash.isEmpty
         let snapshotChanges = gitChanges
 
@@ -1405,7 +1569,9 @@ extension WorkspaceState {
 
             let combined = diffChunks.joined(separator: "\n")
             await MainActor.run { [weak self] in
-                guard let self, self.rootURL.standardized.path == expectedRoot else { return }
+                guard let self,
+                      self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.statusMessage = item == nil ? L10n("status.noUncommittedDiff") : L10n("status.noFileDiffFormat", item!.fileName)
                     return
@@ -1418,9 +1584,14 @@ extension WorkspaceState {
     }
 
     func openGitCommitDiffInEditor(commitHash: String, shortHash: String) {
-        guard isGitRepository, !commitHash.isEmpty else { return }
-        let repoDir = gitRepoTopLevel ?? rootURL
+        guard !commitHash.isEmpty, let repoDir = verifiedGitRepoTopLevel() else {
+            if !commitHash.isEmpty && isGitRepository {
+                statusMessage = L10n("status.gitNotReady")
+            }
+            return
+        }
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
 
         Task.detached(priority: .userInitiated) {
             let res = GitService.runGit(
@@ -1430,7 +1601,9 @@ extension WorkspaceState {
                 timeoutSeconds: 20
             )
             await MainActor.run { [weak self] in
-                guard let self, self.rootURL.standardized.path == expectedRoot else { return }
+                guard let self,
+                      self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0, !res.stdout.isEmpty {
                     self.openVirtualDiffTab(
                         key: "commit:\(commitHash)",
@@ -1448,13 +1621,15 @@ extension WorkspaceState {
     func openVirtualDiffTab(key: String, title: String, content: String) {
         let displayContent = content.isEmpty ? "# No diff output\n" : content
         let targetPane: EditorPane = (isSplitEditorActive && focusedEditorPane == .secondary) ? .secondary : .primary
+        let leavingTabID = focusedTabID
         let targetTabID: UUID
         if let existingIdx = openTabs.firstIndex(where: { $0.virtualKey == key }) {
+            targetTabID = openTabs[existingIdx].id
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: targetTabID)
             openTabs[existingIdx].title = title
             openTabs[existingIdx].replaceBufferAndMarkSaved(displayContent)
             openTabs[existingIdx].language = .diff
             openTabs[existingIdx].externalReloadRevision += 1
-            targetTabID = openTabs[existingIdx].id
         } else {
             let tab = EditorTab(
                 id: UUID(),
@@ -1465,6 +1640,7 @@ extension WorkspaceState {
                 savedContent: displayContent,
                 language: .diff
             )
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id)
             openTabs.append(tab)
             targetTabID = tab.id
         }
@@ -1475,19 +1651,22 @@ extension WorkspaceState {
             activeTabID = targetTabID
             focusedEditorPane = .primary
         }
+        syncFindStateAfterTabOrFocusChange()
         statusMessage = title
         handlers(for: targetPane)?.focusEditor?()
     }
 
     private func runGitMutation(_ arguments: [String], in repoDir: URL, successMessage: String) {
         let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
             let res = GitService.runGit(arguments, in: repoDir, timeoutSeconds: 20)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
-                guard self.rootURL.standardized.path == expectedRoot else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
                     self.refreshGitMetadata()
                     self.statusMessage = successMessage
@@ -1496,6 +1675,142 @@ extension WorkspaceState {
                     self.statusMessage = err.isEmpty ? L10n("status.gitOpFailed") : err
                 }
             }
+        }
+    }
+
+    // MARK: - Safe Git Hunk Revert (P0-05)
+
+    enum GitHunkRevertPreflight: Equatable {
+        case allowed(tabID: UUID, fileURL: URL, initialContent: String, initialContentVersion: UInt64, repoTopLevel: URL, relativePath: String)
+        case blocked(reason: String)
+    }
+
+    func prepareGitHunkRevert(tabID: UUID, fileURL: URL) -> GitHunkRevertPreflight {
+        guard let repoTop = verifiedGitRepoTopLevel() else {
+            return .blocked(reason: L10n("status.gitNotReady"))
+        }
+        guard let tab = openTabs.first(where: { $0.id == tabID }),
+              tab.virtualKey == nil,
+              tab.url?.standardized.path == fileURL.standardized.path else {
+            return .blocked(reason: L10n("status.gitOpFailed"))
+        }
+        if tab.isDeletedOnDisk {
+            return .blocked(reason: L10n("status.externalFileDeletedFormat", tab.title))
+        }
+        if tab.hasExternalConflict || tab.isDirty {
+            return .blocked(reason: L10n("git.hunk.revertRequiresClean"))
+        }
+        let stdTop = repoTop.resolvingSymlinksInPath().standardized.path
+        let stdFile = fileURL.resolvingSymlinksInPath().standardized.path
+        let prefix = stdTop.hasSuffix("/") ? stdTop : stdTop + "/"
+        guard stdFile.hasPrefix(prefix) else {
+            return .blocked(reason: L10n("status.gitOpFailed"))
+        }
+        let relPath = String(stdFile.dropFirst(prefix.count))
+        cancelAutoSave(for: tabID)
+        return .allowed(
+            tabID: tabID,
+            fileURL: fileURL.standardized,
+            initialContent: tab.content,
+            initialContentVersion: tab.contentVersion,
+            repoTopLevel: repoTop,
+            relativePath: relPath
+        )
+    }
+
+    func revertGitHunkSafely(
+        hunk: GitDiffHunk,
+        forTabID tabID: UUID,
+        fileURL: URL,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        let preflight = prepareGitHunkRevert(tabID: tabID, fileURL: fileURL)
+        guard case let .allowed(targetTabID, targetFileURL, initialContent, initialContentVersion, repoTop, relPath) = preflight else {
+            if case let .blocked(reason) = preflight {
+                statusMessage = reason
+            }
+            completion?(false)
+            return
+        }
+
+        let expectedRoot = rootURL.standardized.path
+        let expectedContext = gitContextID
+
+        Task { @MainActor [weak self] in
+            let res = await Task.detached(priority: .userInitiated) {
+                GitService.revertHunk(hunk, relativePath: relPath, in: repoTop)
+            }.value
+            guard let self,
+                  self.rootURL.standardized.path == expectedRoot,
+                  self.gitContextID == expectedContext,
+                  self.verifiedGitRepoTopLevel()?.path == repoTop.path else {
+                completion?(false)
+                return
+            }
+            guard res.exitCode == 0 else {
+                let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.statusMessage = msg == "stale hunk"
+                    ? L10n("git.hunk.stale")
+                    : (msg.isEmpty ? L10n("status.gitOpFailed") : msg)
+                self.onGitDiffUpdated?()
+                completion?(false)
+                return
+            }
+
+            guard let idx = self.openTabs.firstIndex(where: { $0.id == targetTabID }),
+                  self.openTabs[idx].url?.standardized.path == targetFileURL.path else {
+                self.refreshGitMetadata()
+                self.onGitDiffUpdated?()
+                completion?(true)
+                return
+            }
+
+            // Preserve any new edits made while `git apply -R` was running.
+            if self.openTabs[idx].isDirty
+                || self.openTabs[idx].contentVersion != initialContentVersion
+                || self.openTabs[idx].content != initialContent {
+                self.openTabs[idx].hasExternalConflict = true
+                self.cancelAutoSave(for: targetTabID)
+                self.statusMessage = L10n("git.hunk.revertConcurrentEdit")
+                self.refreshGitMetadata()
+                self.onGitDiffUpdated?()
+                completion?(true)
+                return
+            }
+
+            if let data = try? Data(contentsOf: targetFileURL),
+               let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
+                let diskMeta = FileDiskSnapshot.capture(at: targetFileURL)
+                let diskHash = WorkspaceState.sha256Digest(of: data)
+                self.openTabs[idx].encoding = decoded.encoding
+                self.openTabs[idx].lineEnding = LineEnding.detect(in: decoded.text)
+                self.openTabs[idx].replaceBufferAndMarkSaved(
+                    decoded.text,
+                    diskSnapshot: diskMeta,
+                    diskContentHash: diskHash
+                )
+                self.openTabs[idx].externalReloadRevision += 1
+                for pane in [EditorPane.primary, .secondary] {
+                    self.handlers(for: pane)?.syncBufferExternally?(targetTabID, decoded.text)
+                }
+                self.syncMarkdownPreviewIfOpen(forSourceURL: targetFileURL, content: decoded.text)
+                if self.isProductionDefaults {
+                    LSPManager.shared.notifyDocumentChanged(
+                        url: targetFileURL,
+                        language: self.openTabs[idx].language,
+                        content: decoded.text,
+                        workspaceRoot: self.rootURL
+                    )
+                }
+                if targetTabID == self.focusedTabID {
+                    self.refreshActiveDocumentSymbols()
+                }
+                self.syncFindStateAfterTabOrFocusChange()
+            }
+            self.statusMessage = L10n("git.hunk.reverted")
+            self.refreshGitMetadata()
+            self.onGitDiffUpdated?()
+            completion?(true)
         }
     }
 }

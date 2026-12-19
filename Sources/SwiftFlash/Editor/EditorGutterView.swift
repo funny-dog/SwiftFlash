@@ -205,6 +205,7 @@ final class EditorGutterView: NSView {
                 continue
             }
 
+            let firstHeight = min(linePos.height, layoutManager.estimateLineHeight())
             let isCurrent = (linePos.index == activeLineIndex)
             if isCurrent {
                 ZedTheme.activeLineBackground.setFill()
@@ -213,16 +214,16 @@ final class EditorGutterView: NSView {
 
             if let sev = lineSeverities[linePos.index] {
                 NSColor(hex: sev.colorHex).setFill()
-                let dotRect = NSRect(x: 5, y: yInGutter + (linePos.height - 5) / 2.0, width: 5, height: 5)
+                let dotRect = NSRect(x: 5, y: yInGutter + (firstHeight - 5) / 2.0, width: 5, height: 5)
                 NSBezierPath(ovalIn: dotRect).fill()
             } else if runnableTestLines.contains(linePos.index) {
-                drawTestRunPlayTriangle(centerX: 8.0, centerY: yInGutter + linePos.height / 2.0)
+                drawTestRunPlayTriangle(centerX: 8.0, centerY: yInGutter + firstHeight / 2.0)
             }
 
             let glyph = cachedGlyph(forLineNumber: linePos.index + 1, isCurrent: isCurrent)
             if let context {
                 context.saveGState()
-                let baselineY = yInGutter + (linePos.height + glyph.ascent - glyph.descent) / 2.0
+                let baselineY = yInGutter + (firstHeight + glyph.ascent - glyph.descent) / 2.0
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
                 context.textPosition = CGPoint(x: bounds.width - 18 - glyph.width, y: baselineY)
                 CTLineDraw(glyph.ctLine, context)
@@ -234,7 +235,7 @@ final class EditorGutterView: NSView {
                 drawFoldChevron(
                     collapsed: isFolded,
                     centerX: bounds.width - 10.5,
-                    centerY: yInGutter + linePos.height / 2.0
+                    centerY: yInGutter + firstHeight / 2.0
                 )
             }
 

@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import CodeEditTextView
+import CryptoKit
 import Foundation
 
 // MARK: - External URL Parsing, File CRUD, Save, Termination Guard & Find/Replace
@@ -229,12 +230,92 @@ extension WorkspaceState {
             }
             if !hasWorkspaceOpen || rootURL.standardized.path != primaryDir.path {
                 switchProject(to: primaryDir)
+                guard hasWorkspaceOpen, rootURL.standardized.path == primaryDir.path else { return }
             }
         }
 
         for fileTarget in files {
             openFile(url: fileTarget.url, atLine: fileTarget.line, atColumn: fileTarget.column)
         }
+    }
+
+    nonisolated static func sha256Digest(of data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
+    enum DiskWriteCheckResult: Equatable {
+        case ok(snapshot: FileDiskSnapshot?, hash: Data?)
+        case deleted
+        case conflict(snapshot: FileDiskSnapshot?, hash: Data?)
+        case unreadable(String)
+    }
+
+    func checkDiskStateBeforeWrite(
+        at url: URL,
+        baselineSnapshot: FileDiskSnapshot?,
+        baselineHash: Data?,
+        baselineText: String,
+        encoding: String.Encoding,
+        hasExternalConflict: Bool,
+        isDeletedOnDisk: Bool
+    ) -> DiskWriteCheckResult {
+        let stdURL = url.standardized
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stdURL.path) else {
+            return .deleted
+        }
+        let currentMeta = FileDiskSnapshot.capture(at: stdURL)
+        // Fast path: unchanged metadata on large files (>1 MB) with no prior conflict flag avoids reading multi-MB bytes.
+        if let baselineSnapshot,
+           let currentMeta,
+           currentMeta == baselineSnapshot,
+           !hasExternalConflict,
+           !isDeletedOnDisk,
+           (currentMeta.fileSize ?? 0) > 1_048_576 {
+            return .ok(snapshot: currentMeta, hash: baselineHash)
+        }
+        let diskData: Data
+        do {
+            diskData = try Data(contentsOf: stdURL)
+        } catch {
+            return .unreadable(error.localizedDescription)
+        }
+        let diskHash = Self.sha256Digest(of: diskData)
+        if let baselineHash {
+            if diskHash == baselineHash && !hasExternalConflict && !isDeletedOnDisk {
+                return .ok(snapshot: currentMeta, hash: diskHash)
+            }
+            if diskHash == baselineHash && hasExternalConflict {
+                return .ok(snapshot: currentMeta, hash: diskHash)
+            }
+            return .conflict(snapshot: currentMeta, hash: diskHash)
+        }
+        // Legacy fallback when a tab was constructed without a raw byte hash.
+        if let decoded = Self.decodeTextFileWithEncoding(diskData),
+           decoded.text == baselineText,
+           decoded.encoding == encoding,
+           !hasExternalConflict,
+           !isDeletedOnDisk {
+            return .ok(snapshot: currentMeta, hash: diskHash)
+        }
+        return .conflict(snapshot: currentMeta, hash: diskHash)
+    }
+
+    func promptExternalConflictOverwrite(title: String, isDeleted: Bool) -> Bool {
+        let alertTitle = L10n("alert.externalConflict.titleFormat", title)
+        let alertMessage = isDeleted
+            ? L10n("alert.externalConflict.deletedMessage")
+            : L10n("alert.externalConflict.overwriteMessage")
+        if let handler = externalConflictPromptHandler {
+            return handler(alertTitle, alertMessage, isDeleted)
+        }
+        let alert = NSAlert()
+        alert.messageText = alertTitle
+        alert.informativeText = alertMessage
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: L10n(isDeleted ? "alert.externalConflict.recreateButton" : "alert.externalConflict.overwriteButton"))
+        alert.addButton(withTitle: L10n("common.cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     // MARK: - Open, Create, Rename, Duplicate, Delete Files
@@ -248,6 +329,7 @@ extension WorkspaceState {
     ) {
         let targetURL = url.standardized
         let resolvedPane = targetPane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
+        let leavingTabID = focusedTabID
 
         if recordHistory {
             recordCurrentNavigationLocation()
@@ -255,6 +337,7 @@ extension WorkspaceState {
 
         if let existingIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == targetURL.path }) {
             let targetID = openTabs[existingIdx].id
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: targetID)
             let alreadyShowingInPane: Bool
             if resolvedPane == .secondary && isSplitEditorActive {
                 alreadyShowingInPane = (secondaryTabID == targetID)
@@ -274,6 +357,7 @@ extension WorkspaceState {
                     openTabs[existingIdx].pendingJumpColumn = column
                 }
             }
+            syncFindStateAfterTabOrFocusChange()
             refreshTasksForCurrentContext()
             refreshActiveDocumentSymbols()
             handlers(for: resolvedPane)?.focusEditor?()
@@ -303,9 +387,11 @@ extension WorkspaceState {
             return
         }
 
+        let diskMeta = FileDiskSnapshot.capture(at: targetURL)
+        let diskHash = Self.sha256Digest(of: data)
         let isLargeFile = data.count > Self.largeFileModeThresholdBytes
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
-        let tab = EditorTab(
+        var tab = EditorTab(
             id: UUID(),
             url: targetURL,
             title: targetURL.lastPathComponent,
@@ -315,8 +401,12 @@ extension WorkspaceState {
             encoding: decoded.encoding,
             pendingJumpLine: line,
             pendingJumpColumn: column,
+            savedDiskSnapshot: diskMeta,
+            savedDiskContentHash: diskHash,
             isLargeFileMode: isLargeFile
         )
+        configureEditor(&tab)
+        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id)
         openTabs.append(tab)
         if resolvedPane == .secondary && isSplitEditorActive {
             secondaryTabID = tab.id
@@ -325,6 +415,7 @@ extension WorkspaceState {
             activeTabID = tab.id
             focusedEditorPane = .primary
         }
+        syncFindStateAfterTabOrFocusChange()
         updateRenderLatency(elapsedMs)
         statusMessage = L10n("status.openedFileFormat", targetURL.lastPathComponent, elapsedMs)
         refreshTasksForCurrentContext()
@@ -335,8 +426,9 @@ extension WorkspaceState {
     }
 
     func createNewUntitledFile() {
+        let leavingTabID = focusedTabID
         let count = openTabs.filter { $0.url == nil && $0.virtualKey == nil }.count + 1
-        let tab = EditorTab(
+        var tab = EditorTab(
             id: UUID(),
             url: nil,
             title: count == 1 ? "Untitled.swift" : "Untitled-\(count).swift",
@@ -344,6 +436,8 @@ extension WorkspaceState {
             savedContent: "",
             language: .swift
         )
+        configureEditor(&tab)
+        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id)
         openTabs.append(tab)
         if isSplitEditorActive && focusedEditorPane == .secondary {
             secondaryTabID = tab.id
@@ -353,6 +447,8 @@ extension WorkspaceState {
             focusedEditorPane = .primary
             handlers(for: .primary)?.focusEditor?()
         }
+        syncFindStateAfterTabOrFocusChange()
+        trackFocusedFile()
         statusMessage = L10n("status.createdBuffer")
     }
 
@@ -490,6 +586,7 @@ extension WorkspaceState {
         ) else { return }
 
         guard newName != oldName else { return }
+        guard !isDirectory || !containsProjectRoot(sourceURL) else { statusMessage = L10n("status.invalidPath"); return }
         guard !newName.contains("/"), !newName.contains("\0"), newName != ".", newName != ".." else {
             statusMessage = L10n("status.invalidPath")
             return
@@ -504,7 +601,7 @@ extension WorkspaceState {
 
         do {
             try FileManager.default.moveItem(at: sourceURL, to: destURL)
-            updateOpenTabsForRenamedItem(from: sourceURL, to: destURL, isDirectory: isDirectory)
+            for ws in liveWorkspaces { ws.updateOpenTabsForRenamedItem(from: sourceURL, to: destURL, isDirectory: isDirectory) }
             reloadWorkspace(replacingExpandedPrefix: isDirectory ? (sourceURL, destURL) : nil)
             statusMessage = L10n("status.renamedFormat", newName)
         } catch {
@@ -631,7 +728,22 @@ extension WorkspaceState {
 
     func updateOpenTabsForRenamedItem(from oldURL: URL, to newURL: URL, isDirectory: Bool) {
         let oldPath = oldURL.standardized.path
-        let newPath = newURL.standardized.path
+        navigationHistory.relocate(from: oldURL, to: newURL)
+        recentFiles = (userDefaults.stringArray(forKey: "swiftflash.recentFiles") ?? []).map {
+            URL(fileURLWithPath: $0).relocated(from: oldURL, to: newURL)
+        }
+        for key in Array(closedFiles.keys) {
+            closedFiles[key] = closedFiles[key]?.map { item in
+                var changed = item
+                changed.url = item.url.relocated(from: oldURL, to: newURL)
+                return changed
+            }
+        }
+        for preview in Array(markdownPreviewSources.values) {
+            guard let url = preview.sourceURL else { continue }
+            let destination = url.relocated(from: oldURL, to: newURL)
+            if destination != url { relocatePreview(from: url.path, to: destination) }
+        }
 
         // Remove stale diagnostics for old path(s).
         var diagChanged = false
@@ -645,38 +757,37 @@ extension WorkspaceState {
             onDiagnosticsUpdated?()
         }
 
-        for idx in openTabs.indices {
-            guard let oldTabURL = openTabs[idx].url else { continue }
-            let tabPath = oldTabURL.standardized.path
-            let updatedURL: URL?
-            if tabPath == oldPath {
-                updatedURL = newURL
-            } else if isDirectory && tabPath.hasPrefix(oldPath + "/") {
-                let suffix = String(tabPath.dropFirst(oldPath.count + 1))
-                updatedURL = newURL.appendingPathComponent(suffix).standardized
-            } else {
-                updatedURL = nil
-            }
-
-            if let updatedURL {
-                let oldLang = openTabs[idx].language
-                if isProductionDefaults {
-                    LSPManager.shared.notifyDocumentClosed(
-                        url: oldTabURL,
-                        language: oldLang,
-                        workspaceRoot: rootURL,
-                        ownerID: openTabs[idx].id
-                    )
-                }
-                openTabs[idx].url = updatedURL
-                openTabs[idx].title = updatedURL.lastPathComponent
-                openTabs[idx].language = CodeLanguage.detect(from: updatedURL)
-                // Force editor container to resync language & re-highlight if extension changed.
-                openTabs[idx].externalReloadRevision += 1
-                connectTabToLSP(openTabs[idx])
-            }
+        func relocated(_ tab: EditorTab) -> EditorTab? {
+            guard let url = tab.url else { return nil }
+            let target = url.relocated(from: oldURL, to: newURL)
+            guard target != url else { return nil }
+            var updated = tab
+            updated.url = target
+            updated.title = target.lastPathComponent
+            updated.language = CodeLanguage.detect(from: target, content: tab.content)
+            if updated.language != tab.language { updated.externalReloadRevision += 1 }
+            // Preserve the last saved hash and force a disk comparison after a move.
+            updated.savedDiskSnapshot = nil
+            updated.isDeletedOnDisk = false
+            configureEditor(&updated)
+            return updated
         }
-        _ = newPath
+        for idx in openTabs.indices {
+            let old = openTabs[idx]
+            guard let updated = relocated(old) else { continue }
+            if isProductionDefaults, let url = old.url {
+                LSPManager.shared.notifyDocumentClosed(url: url, language: old.language, workspaceRoot: rootURL, ownerID: old.id)
+            }
+            openTabs[idx] = updated
+            connectTabToLSP(updated)
+            if updated.isDirty { scheduleAutoSave(for: updated.id) }
+        }
+        for (key, var snapshot) in projectSessions where key != rootURL.path {
+            snapshot.openTabs = snapshot.openTabs.map { relocated($0) ?? $0 }
+            projectSessions[key] = snapshot
+        }
+        explorerSelection = Set(explorerSelection.map { $0.relocated(from: oldURL, to: newURL) })
+        persistCurrentProjectSession()
     }
 
     func closeOpenTabsForDeletedItem(at deletedURL: URL, isDirectory: Bool) {
@@ -731,6 +842,7 @@ extension WorkspaceState {
 
     func setIndentStyle(_ style: IndentStyle, for tabID: UUID) {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        openTabs[idx].manualIndent = true
         openTabs[idx].indentStyle = style
         statusMessage = L10n("status.indentChangedFormat", style.displayLabel)
     }
@@ -746,6 +858,7 @@ extension WorkspaceState {
             ? normalizedLF
             : normalizedLF.replacingOccurrences(of: "\n", with: target.rawValue)
 
+        openTabs[idx].manualEnding = true
         openTabs[idx].lineEnding = target
         if converted != current {
             _ = openTabs[idx].updateBufferContent(converted)
@@ -804,10 +917,14 @@ extension WorkspaceState {
             statusMessage = L10n("status.encodingFailedFormat", encoding.flashDisplayName)
             return
         }
+        let diskMeta = FileDiskSnapshot.capture(at: url)
+        let diskHash = Self.sha256Digest(of: data)
+        openTabs[idx].manualEncoding = true
         openTabs[idx].encoding = encoding
         openTabs[idx].lineEnding = LineEnding.detect(in: text)
-        openTabs[idx].replaceBufferAndMarkSaved(text)
+        openTabs[idx].replaceBufferAndMarkSaved(text, diskSnapshot: diskMeta, diskContentHash: diskHash)
         openTabs[idx].externalReloadRevision += 1
+        syncFindStateAfterTabOrFocusChange()
         if isProductionDefaults {
             LSPManager.shared.notifyDocumentChanged(
                 url: url,
@@ -823,6 +940,7 @@ extension WorkspaceState {
     func saveTabWithEncoding(_ encoding: String.Encoding, for tabID: UUID) -> Bool {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
               openTabs[idx].virtualKey == nil else { return false }
+        openTabs[idx].manualEncoding = true
         openTabs[idx].encoding = encoding
         return saveTab(id: tabID)
     }
@@ -857,11 +975,67 @@ extension WorkspaceState {
         }
     }
 
+    func revertFile(_ tab: EditorTab) {
+        guard tab.virtualKey == nil, let url = tab.url else { return }
+        if tab.isDirty {
+            let alert = NSAlert()
+            alert.messageText = L10n("file.revertWarning", tab.title)
+            alert.addButton(withTitle: L10n("common.cancel"))
+            alert.addButton(withTitle: L10n("file.revert"))
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+            return
+        }
+        reloadConflictedTab(id: tab.id)
+    }
+
+    func saveAs() {
+        guard let tab = focusedTab, tab.virtualKey == nil else { return }
+        let panel = NSSavePanel()
+        panel.directoryURL = tab.url?.deletingLastPathComponent() ?? rootURL
+        panel.nameFieldStringValue = tab.title
+        isChoosingSaveLocation = true
+        defer { isChoosingSaveLocation = false }
+        cancelAutoSave(for: tab.id)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        _ = saveAs(id: tab.id, to: url)
+    }
+
+    @discardableResult
+    func saveAs(id: UUID, to url: URL) -> Bool {
+        guard let i = openTabs.firstIndex(where: { $0.id == id }) else { return false }
+        return saveTab(at: i, destination: url.standardized)
+    }
+
+    func saveAll() async {
+        let root = rootURL
+        var count = 0
+        for id in openTabs.filter({ $0.isDirty && $0.virtualKey == nil }).map(\.id) {
+            guard rootURL == root, let tab = openTabs.first(where: { $0.id == id }) else { return }
+            if ThemeManager.shared.formatOnSave && isProductionDefaults {
+                await withCheckedContinuation { continuation in
+                    formatActiveDocument(target: tab) { continuation.resume() }
+                }
+            }
+            guard rootURL == root else { return }
+            statusMessage = ""
+            guard saveTab(id: id) else {
+                statusMessage = L10n("file.saveStopped", count, tab.title, statusMessage)
+                return
+            }
+            count += 1
+        }
+        statusMessage = L10n("file.savedCount", count)
+    }
+
     private func isEligibleForAutoSave(_ tab: EditorTab) -> Bool {
         guard tab.virtualKey == nil,
               tab.url != nil,
               tab.isDirty,
-              !tab.hasExternalConflict else {
+              !tab.hasExternalConflict,
+              !tab.isDeletedOnDisk else {
             return false
         }
         return true
@@ -914,14 +1088,26 @@ extension WorkspaceState {
     }
 
     func handleWindowFocusLost() {
-        guard ThemeManager.shared.autoSaveMode == .onFocusChange else { return }
+        guard !isChoosingSaveLocation, ThemeManager.shared.autoSaveMode == .onFocusChange else { return }
         autoSaveAllDirtyTabs()
     }
 
+    private func preparedContent(_ tab: inout EditorTab, at url: URL, newDocument: Bool) -> String {
+        let rules = editingRules(for: url)
+        if newDocument {
+            if !tab.manualEncoding, let encoding = rules.charset { tab.encoding = encoding }
+            configureEditor(&tab)
+        }
+        if !tab.manualEnding, let ending = rules.ending { tab.lineEnding = ending }
+        return rules.cleaned(tab.content, preferences: preferences, markdown: tab.language == .markdown,
+                             lineEnding: tab.lineEnding, manualEnding: tab.manualEnding)
+    }
+
     @discardableResult
-    private func saveTab(at idx: Int, silent: Bool = false) -> Bool {
+    private func saveTab(at idx: Int, silent: Bool = false, destination: URL? = nil) -> Bool {
         guard openTabs.indices.contains(idx) else { return false }
         var tab = openTabs[idx]
+        if silent && tab.id == focusedTabID && (hostWindow?.firstResponder as? FlashTextView)?.hasMarkedText() == true { return false }
         cancelAutoSave(for: tab.id)
         if tab.virtualKey != nil {
             if !silent {
@@ -930,53 +1116,110 @@ extension WorkspaceState {
             return false
         }
         if silent {
-            guard isEligibleForAutoSave(tab),
-                  let existingURL = tab.url,
-                  FileManager.default.fileExists(atPath: existingURL.standardized.path) else {
+            guard isEligibleForAutoSave(tab), tab.url != nil else {
                 return false
             }
         }
 
-        let wasNewFile = (tab.url == nil)
-        if tab.url == nil {
+        let oldLanguage = tab.language
+        let oldURL = tab.url
+        var chosen = destination ?? oldURL
+        if chosen == nil {
             let panel = NSSavePanel()
             panel.directoryURL = rootURL
             panel.nameFieldStringValue = tab.title
-            guard panel.runModal() == .OK, let chosenURL = panel.url else { return false }
-            tab.url = chosenURL.standardized
-            tab.title = chosenURL.lastPathComponent
-            tab.language = CodeLanguage.detect(from: chosenURL, content: tab.content)
-            tab.externalReloadRevision += 1
+            isChoosingSaveLocation = true
+            defer { isChoosingSaveLocation = false }
+            guard panel.runModal() == .OK, let url = panel.url else { return false }
+            chosen = url.standardized
+        }
+        guard let targetURL = chosen, openTabs.indices.contains(idx), openTabs[idx].id == tab.id else { return false }
+        let wasNewFile = oldURL?.standardized.path != targetURL.path
+        if wasNewFile {
+            guard !isFileInUse(targetURL, excluding: tab.id) else {
+                statusMessage = L10n("file.inUse", targetURL.lastPathComponent)
+                return false
+            }
+            tab.url = targetURL
+            tab.title = targetURL.lastPathComponent
+            tab.language = CodeLanguage.detect(from: targetURL, content: tab.content)
+        }
+        if !wasNewFile {
+            let diskCheck = checkDiskStateBeforeWrite(
+                at: targetURL,
+                baselineSnapshot: tab.savedDiskSnapshot,
+                baselineHash: tab.savedDiskContentHash,
+                baselineText: tab.savedContent,
+                encoding: tab.encoding,
+                hasExternalConflict: tab.hasExternalConflict,
+                isDeletedOnDisk: tab.isDeletedOnDisk
+            )
+            switch diskCheck {
+            case .ok:
+                break
+            case .deleted:
+                openTabs[idx].isDeletedOnDisk = true
+                if silent {
+                    statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+                    return false
+                }
+                guard promptExternalConflictOverwrite(title: tab.title, isDeleted: true) else {
+                    statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+                    return false
+                }
+            case .conflict:
+                openTabs[idx].hasExternalConflict = true
+                if silent {
+                    statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                    return false
+                }
+                guard promptExternalConflictOverwrite(title: tab.title, isDeleted: false) else {
+                    statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                    return false
+                }
+            case .unreadable(let errMsg):
+                statusMessage = L10n("status.saveFailedFormat", errMsg)
+                return false
+            }
         }
 
-        guard let targetURL = tab.url else { return false }
-        if !wasNewFile && tab.hasExternalConflict {
-            guard !silent else { return false }
-            let alert = NSAlert()
-            alert.messageText = L10n("alert.saveChanges.titleFormat", tab.title)
-            alert.informativeText = L10n("alert.saveChanges.message")
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: L10n("common.save"))
-            alert.addButton(withTitle: L10n("common.cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        }
-        guard let encoded = Self.encodeText(tab.content, encoding: tab.encoding) else {
-            if !silent {
-                statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
-            }
+        if wasNewFile && oldURL != nil { configureEditor(&tab) }
+        let cleaned = preparedContent(&tab, at: targetURL, newDocument: oldURL == nil)
+        guard let encoded = Self.encodeText(cleaned, encoding: tab.encoding) else {
+            statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
             return false
         }
         do {
             let startTime = DispatchTime.now().uptimeNanoseconds
             try encoded.write(to: targetURL, options: .atomic)
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
-            tab.replaceBufferAndMarkSaved(tab.content)
+            let savedMeta = FileDiskSnapshot.capture(at: targetURL)
+            let savedHash = Self.sha256Digest(of: encoded)
+            if cleaned != tab.content {
+                let mounted = [EditorPane.primary, .secondary].contains { pane in
+                    handlers(for: pane)?.applySaveCleanup?(tab.id, cleaned) == true
+                }
+                if !mounted { tab.externalReloadRevision += 1 }
+                cancelAutoSave(for: tab.id)
+                syncMarkdownPreviewIfOpen(forSourceURL: targetURL, content: cleaned)
+            }
+            tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
             openTabs[idx] = tab
+            if tab.id == focusedTabID && findState.isFindBarVisible { recomputeFindMatches() }
             statusMessage = silent
                 ? L10n("status.autoSavedFileFormat", tab.title)
                 : L10n("status.savedFileFormat", tab.title, elapsedMs)
+            if wasNewFile {
+                relocatePreview(from: oldURL?.path ?? tab.id.uuidString, to: targetURL)
+                persistCurrentProjectSession()
+                refreshTasksForCurrentContext()
+                refreshActiveDocumentSymbols()
+            }
             if isProductionDefaults {
                 if wasNewFile {
+                    if let oldURL {
+                        LSPManager.shared.notifyDocumentClosed(url: oldURL, language: oldLanguage, workspaceRoot: rootURL, ownerID: tab.id)
+                    }
                     connectTabToLSP(tab)
                 } else {
                     LSPManager.shared.notifyDocumentSaved(
@@ -987,7 +1230,7 @@ extension WorkspaceState {
                     )
                 }
             }
-            if wasNewFile {
+            if wasNewFile && hasWorkspaceOpen {
                 reloadWorkspace(ensuringExpanded: [targetURL.deletingLastPathComponent()])
             } else {
                 // Fast path: overwriting an existing file only needs Git status refresh,
@@ -1008,6 +1251,95 @@ extension WorkspaceState {
             count += snapshot.openTabs.filter(\.isDirty).count
         }
         return count
+    }
+
+    /// Saves all dirty tabs in the active workspace and background project snapshots while enforcing
+    /// identical external-conflict and deletion guards on every file.
+    func saveAllDirtyTabsAcrossSessions() -> Bool {
+        // Save all dirty tabs in the current workspace first.
+        for idx in openTabs.indices where openTabs[idx].isDirty {
+            if !saveTab(at: idx) {
+                return false
+            }
+        }
+        // Save any dirty tabs stored in cached background project sessions.
+        let currentKey = rootURL.standardized.path
+        for (sessionKey, var snapshot) in projectSessions where sessionKey != currentKey {
+            for idx in snapshot.openTabs.indices where snapshot.openTabs[idx].isDirty {
+                var tab = snapshot.openTabs[idx]
+                let wasNewFile = (tab.url == nil)
+                if tab.url == nil {
+                    let panel = NSSavePanel()
+                    panel.directoryURL = URL(fileURLWithPath: sessionKey)
+                    panel.nameFieldStringValue = tab.title
+                    guard panel.runModal() == .OK, let chosen = panel.url else {
+                        return false
+                    }
+                    guard !isFileInUse(chosen, excluding: tab.id) else {
+                        statusMessage = L10n("file.inUse", chosen.lastPathComponent)
+                        return false
+                    }
+                    tab.url = chosen.standardized
+                    tab.title = chosen.lastPathComponent
+                    tab.language = CodeLanguage.detect(from: chosen, content: tab.content)
+                }
+                guard let url = tab.url else { return false }
+                if !wasNewFile {
+                    let diskCheck = checkDiskStateBeforeWrite(
+                        at: url,
+                        baselineSnapshot: tab.savedDiskSnapshot,
+                        baselineHash: tab.savedDiskContentHash,
+                        baselineText: tab.savedContent,
+                        encoding: tab.encoding,
+                        hasExternalConflict: tab.hasExternalConflict,
+                        isDeletedOnDisk: tab.isDeletedOnDisk
+                    )
+                    switch diskCheck {
+                    case .ok:
+                        break
+                    case .deleted:
+                        tab.isDeletedOnDisk = true
+                        snapshot.openTabs[idx] = tab
+                        projectSessions[sessionKey] = snapshot
+                        guard promptExternalConflictOverwrite(title: tab.title, isDeleted: true) else {
+                            statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+                            return false
+                        }
+                    case .conflict:
+                        tab.hasExternalConflict = true
+                        snapshot.openTabs[idx] = tab
+                        projectSessions[sessionKey] = snapshot
+                        guard promptExternalConflictOverwrite(title: tab.title, isDeleted: false) else {
+                            statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                            return false
+                        }
+                    case .unreadable(let errMsg):
+                        statusMessage = L10n("status.saveFailedFormat", errMsg)
+                        return false
+                    }
+                }
+                let cleaned = preparedContent(&tab, at: url, newDocument: wasNewFile)
+                guard let encoded = Self.encodeText(cleaned, encoding: tab.encoding) else {
+                    statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+                    return false
+                }
+                do {
+                    try encoded.write(to: url, options: .atomic)
+                    let savedMeta = FileDiskSnapshot.capture(at: url)
+                    let savedHash = Self.sha256Digest(of: encoded)
+                    if cleaned != tab.content { tab.externalReloadRevision += 1 }
+                    tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
+                    snapshot.openTabs[idx] = tab
+                    // Persist each saved background tab immediately so later cancel/failure does not lose URLs.
+                    projectSessions[sessionKey] = snapshot
+                } catch {
+                    statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
+                    return false
+                }
+            }
+            projectSessions[sessionKey] = snapshot
+        }
+        return true
     }
 
     /// Prompts the user before quitting if any tab (including background project snapshots) has unsaved changes.
@@ -1032,45 +1364,7 @@ extension WorkspaceState {
             return false
         }
 
-        // Save all dirty tabs in the current workspace first.
-        for idx in openTabs.indices where openTabs[idx].isDirty {
-            if !saveTab(at: idx) {
-                return false
-            }
-        }
-        // Save any dirty tabs stored in cached background project sessions.
-        let currentKey = rootURL.standardized.path
-        for (sessionKey, var snapshot) in projectSessions where sessionKey != currentKey {
-            for idx in snapshot.openTabs.indices where snapshot.openTabs[idx].isDirty {
-                var tab = snapshot.openTabs[idx]
-                if tab.url == nil {
-                    let panel = NSSavePanel()
-                    panel.directoryURL = URL(fileURLWithPath: sessionKey)
-                    panel.nameFieldStringValue = tab.title
-                    guard panel.runModal() == .OK, let chosen = panel.url else {
-                        return false
-                    }
-                    tab.url = chosen.standardized
-                }
-                guard let url = tab.url else { return false }
-                guard let encoded = Self.encodeText(tab.content, encoding: tab.encoding) else {
-                    statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
-                    return false
-                }
-                do {
-                    try encoded.write(to: url, options: .atomic)
-                    tab.replaceBufferAndMarkSaved(tab.content)
-                    snapshot.openTabs[idx] = tab
-                    // Persist each saved background tab immediately so later cancel/failure does not lose URLs.
-                    projectSessions[sessionKey] = snapshot
-                } catch {
-                    statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
-                    return false
-                }
-            }
-            projectSessions[sessionKey] = snapshot
-        }
-        return true
+        return saveAllDirtyTabsAcrossSessions()
     }
 
     // MARK: - In-File Find & Replace + Go to Line
@@ -1105,29 +1399,46 @@ extension WorkspaceState {
     }
 
     func closeFindAndGoToLine() {
+        findState.scope = nil
         findState.isFindBarVisible = false
         findState.isGoToLineVisible = false
         onFindMatchesChanged?()
         onFocusEditorRequested?()
     }
 
+    func syncFindStateAfterTabOrFocusChange() {
+        if findState.matchesTabID != focusedTabID { findState.scope = nil }
+        if findState.isFindBarVisible {
+            recomputeFindMatches()
+        } else {
+            findState.invalidateMatches()
+            onFindMatchesChanged?()
+        }
+    }
+
     func recomputeFindMatches(fromCursor overrideCursor: Int? = nil) {
         guard let tab = focusedTab else {
-            findState.matches = []
-            findState.currentMatchIndex = -1
+            findState.invalidateMatches()
             onFindMatchesChanged?()
             return
         }
         let cursor = overrideCursor ?? selectedRange(for: tab.id).location
-        findState.recomputeMatches(in: tab.content, cursorLocation: cursor)
+        findState.recomputeMatches(
+            in: tab.content,
+            tabID: tab.id,
+            contentVersion: tab.contentVersion,
+            cursorLocation: cursor
+        )
         onFindMatchesChanged?()
     }
 
     func findNextInActiveFile() {
+        findState.recordHistory()
         guard let tab = focusedTab else { return }
-        if findState.matches.isEmpty && !findState.findQuery.isEmpty {
+        if !findState.isMatchesValid(for: tab) && !findState.findQuery.isEmpty {
             recomputeFindMatches()
         }
+        guard findState.isMatchesValid(for: tab) else { return }
         let sel = selectedRange(for: tab.id)
         if let range = findState.stepMatch(forward: true, cursorLocation: sel.location + sel.length) {
             onHighlightRangeRequested?(range)
@@ -1136,10 +1447,12 @@ extension WorkspaceState {
     }
 
     func findPreviousInActiveFile() {
+        findState.recordHistory()
         guard let tab = focusedTab else { return }
-        if findState.matches.isEmpty && !findState.findQuery.isEmpty {
+        if !findState.isMatchesValid(for: tab) && !findState.findQuery.isEmpty {
             recomputeFindMatches()
         }
+        guard findState.isMatchesValid(for: tab) else { return }
         let sel = selectedRange(for: tab.id)
         if let range = findState.stepMatch(forward: false, cursorLocation: sel.location) {
             onHighlightRangeRequested?(range)
@@ -1148,20 +1461,37 @@ extension WorkspaceState {
     }
 
     func replaceCurrentInActiveFile() {
-        guard let tab = focusedTab, tab.virtualKey == nil, !findState.matches.isEmpty else { return }
+        guard let tab = focusedTab,
+              tab.virtualKey == nil,
+              !tab.isMarkdownPreview,
+              !findState.findQuery.isEmpty else {
+            return
+        }
+        if !findState.isMatchesValid(for: tab) {
+            recomputeFindMatches()
+            return
+        }
+        guard !findState.matches.isEmpty else { return }
         let idx = (findState.currentMatchIndex >= 0 && findState.currentMatchIndex < findState.matches.count)
             ? findState.currentMatchIndex
             : 0
         let targetRange = findState.matches[idx]
-        let expandedReplacement = EditorFindEngine.replacementString(
+        guard let expandedReplacement = EditorFindEngine.validatedReplacementString(
             in: tab.content,
             matchRange: targetRange,
             query: findState.findQuery,
             replacement: findState.replaceQuery,
             isCaseSensitive: findState.isCaseSensitive,
-            isRegex: findState.isRegex
-        )
+            isRegex: findState.isRegex, wholeWord: findState.wholeWord
+        ) else {
+            recomputeFindMatches()
+            return
+        }
         let advanceCursorTo = targetRange.location + (expandedReplacement as NSString).length
+        findState.recordHistory(replacing: true)
+        if let scope = findState.scope {
+            guard NSIntersectionRange(scope, targetRange) == targetRange else { return }
+        }
         onReplaceTextInActiveEditor?(targetRange, expandedReplacement)
         // Advance past the inserted text so replacements containing the query (e.g. `foo` -> `foobar`) never loop in place.
         recomputeFindMatches(fromCursor: advanceCursorTo)
@@ -1173,16 +1503,29 @@ extension WorkspaceState {
     }
 
     func replaceAllInActiveFile() {
-        guard let tab = focusedTab, tab.virtualKey == nil, !findState.findQuery.isEmpty else { return }
+        guard let tab = focusedTab,
+              tab.virtualKey == nil,
+              !tab.isMarkdownPreview,
+              !findState.findQuery.isEmpty else {
+            return
+        }
+        if findState.scope != nil && !findState.isMatchesValid(for: tab) { recomputeFindMatches(); return }
+        findState.recordHistory(replacing: true)
         let result = EditorFindEngine.replaceAll(
             in: tab.content,
             query: findState.findQuery,
             replacement: findState.replaceQuery,
             isCaseSensitive: findState.isCaseSensitive,
-            isRegex: findState.isRegex
+            isRegex: findState.isRegex, wholeWord: findState.wholeWord, scope: findState.scope
         )
         guard result.count > 0 else { return }
-        onReplaceAllTextInActiveEditor?(result.updatedText)
+        if let scope = findState.scope {
+            let length = scope.length + result.updatedText.utf16.count - tab.content.utf16.count
+            let updatedScope = NSRange(location: scope.location, length: length)
+            onReplaceTextInActiveEditor?(scope, (result.updatedText as NSString).substring(with: updatedScope))
+        } else {
+            onReplaceAllTextInActiveEditor?(result.updatedText)
+        }
         recomputeFindMatches()
         statusMessage = L10n("find.replacedAllCountFormat", result.count)
     }

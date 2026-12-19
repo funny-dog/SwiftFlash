@@ -5,6 +5,10 @@ struct SidebarView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isCreatingFile = false
+    @State private var anchor: URL?
+    @State private var cursor: URL?
+    @State private var treeFocused = false
+    @State private var rootTargeted = false
     @State private var newFileName = ""
 
     private var activeFilePath: String? {
@@ -13,15 +17,88 @@ struct SidebarView: View {
 
     private var treeActions: FileTreeActions {
         FileTreeActions(
+            workspace: workspace,
+            onSelect: { item in
+                let modifiers = NSEvent.modifierFlags
+                select(item, extending: modifiers.contains(.shift), toggling: modifiers.contains(.command))
+                if modifiers.isDisjoint(with: [.shift, .command]) {
+                    if item.isDirectory {
+                        item.loadChildrenIfNeeded()
+                        item.isExpanded.toggle()
+                    } else { workspace.openFile(url: item.url) }
+                }
+                treeFocused = true
+            },
             onOpen: { workspace.openFile(url: $0) },
             onNewFile: { workspace.promptNewFile(inside: $0) },
             onNewFolder: { workspace.promptNewFolder(inside: $0) },
             onRename: { workspace.promptRenameItem(at: $0, isDirectory: $1) },
             onDuplicate: { workspace.duplicateItem(at: $0, isDirectory: $1) },
-            onDelete: { workspace.promptDeleteItem(at: $0, isDirectory: $1) },
             onCopyPath: { workspace.copyPathToPasteboard($0, relative: $1) },
             onRevealInFinder: { workspace.revealInFinder($0) }
         )
+    }
+
+    private var visibleItems: [FileItem] {
+        func flatten(_ items: [FileItem]) -> [FileItem] {
+            items.flatMap { [$0] + ($0.isExpanded ? flatten($0.children ?? []) : []) }
+        }
+        return flatten(workspace.rootItems)
+    }
+
+    private func select(_ item: FileItem, extending: Bool, toggling: Bool = false) {
+        cursor = item.url
+        if extending {
+            let rows = visibleItems
+            if let a = rows.firstIndex(where: { $0.url == anchor }),
+               let b = rows.firstIndex(where: { $0.url == item.url }) {
+                workspace.explorerSelection = Set(rows[min(a,b)...max(a,b)].map(\.url))
+                return
+            }
+        }
+        anchor = item.url
+        if toggling { workspace.explorerSelection.formSymmetricDifference([item.url]) }
+        else { workspace.explorerSelection = [item.url] }
+    }
+
+    private func treeKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+        let selection = Array(workspace.explorerSelection)
+        let rows = visibleItems
+        let index = rows.firstIndex { $0.url == cursor }
+        let current = index.map { rows[$0] }
+        let directory = current.map { $0.isDirectory ? $0.url : $0.url.deletingLastPathComponent() } ?? workspace.rootURL
+        if flags.contains(.command) {
+            switch code {
+            case 8, 7: workspace.copyFiles(selection, cut: code == 7)
+            case 9: workspace.pasteFiles(into: directory, move: flags.contains(.option))
+            case 51: workspace.trashFiles(selection)
+            default: return false
+            }
+            return true
+        }
+        switch code {
+        case 53: workspace.explorerSelection = []; cursor = nil; anchor = nil
+        case 36:
+            if let current, selection.count == 1, selection.contains(current.url) {
+                workspace.promptRenameItem(at: current.url, isDirectory: current.isDirectory)
+            }
+        case 125, 126:
+            guard !rows.isEmpty else { return true }
+            let next = min(rows.count - 1, max(0, (index ?? -1) + (code == 125 ? 1 : -1)))
+            select(rows[next], extending: flags.contains(.shift))
+        case 123, 124:
+            guard let current else { return true }
+            if code == 123 && !current.isExpanded {
+                if let parent = rows.first(where: { $0.url.path == current.url.deletingLastPathComponent().path }) {
+                    select(parent, extending: false)
+                }
+            } else if current.isDirectory {
+                current.loadChildrenIfNeeded()
+                current.isExpanded = code == 124
+            }
+        default: return false
+        }
+        return true
     }
 
     var body: some View {
@@ -74,7 +151,7 @@ struct SidebarView: View {
                 if workspace.hasWorkspaceOpen {
                     ChromeGhostIconButton(
                         icon: "doc.badge.plus",
-                        iconSize: 11,
+                        iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.15, minimum: 13),
                         helpText: L10n("sidebar.explorer.newFileHelp")
                     ) {
                         newFileName = ""
@@ -84,7 +161,7 @@ struct SidebarView: View {
 
                 ChromeGhostIconButton(
                     icon: "folder",
-                    iconSize: 11,
+                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.15, minimum: 13),
                     helpText: L10n("sidebar.explorer.openFolderHelp")
                 ) {
                     workspace.openFolderPanel()
@@ -92,8 +169,20 @@ struct SidebarView: View {
 
                 if workspace.hasWorkspaceOpen {
                     ChromeGhostIconButton(
+                        icon: "scope", helpText: L10n("tree.reveal")
+                    ) { workspace.revealFile(workspace.focusedTab?.url) }
+                    ChromeGhostIconButton(icon: "arrow.up.left.and.arrow.down.right", helpText: L10n("tree.collapse")) {
+                        @MainActor func collapse(_ items: [FileItem]) {
+                            for item in items where item.isDirectory {
+                                item.isExpanded = false
+                                collapse(item.children ?? [])
+                            }
+                        }
+                        collapse(workspace.rootItems)
+                    }
+                    ChromeGhostIconButton(
                         icon: "arrow.clockwise",
-                        iconSize: 10.5,
+                        iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13),
                         helpText: L10n("sidebar.explorer.refreshHelp")
                     ) {
                         workspace.reloadWorkspace()
@@ -140,7 +229,7 @@ struct SidebarView: View {
                         isCreatingFile = false
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10))
+                            .font(.system(size: 12))
                             .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     }
                     .buttonStyle(.plain)
@@ -176,7 +265,8 @@ struct SidebarView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                GeometryReader { geo in
+                ScrollViewReader { reader in
+                  GeometryReader { geo in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 1) {
                             ForEach(workspace.rootItems) { item in
@@ -195,7 +285,13 @@ struct SidebarView: View {
                         .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
                         .padding(.vertical, 4)
                         .contentShape(Rectangle())
+                        .background(rootTargeted ? Color.accentColor.opacity(0.10) : .clear)
+                        .dropDestination(for: ExplorerDrag.self) { items, _ in
+                            workspace.dropFiles(items, into: workspace.rootURL)
+                        } isTargeted: { rootTargeted = $0 }
                         .contextMenu {
+                            Button(L10n("menu.edit.paste")) { workspace.pasteFiles(into: workspace.rootURL) }
+                            Button(L10n("tree.terminal")) { workspace.onOpenTerminalAt?(workspace.rootURL) }
                             Button(L10n("explorer.context.newFile")) {
                                 DispatchQueue.main.async {
                                     workspace.promptNewFile(inside: workspace.rootURL)
@@ -215,7 +311,57 @@ struct SidebarView: View {
                             }
                         }
                     }
+                    .background(TreeResponder(requestFocus: $treeFocused, handle: treeKey))
+                  }
+                  .onChange(of: cursor) { _, value in
+                      if let value { reader.scrollTo(value.path) }
+                  }
+                  .onChange(of: workspace.revealRequest, initial: true) { _, _ in
+                      if let url = workspace.explorerSelection.first {
+                          anchor = url
+                          cursor = url
+                          DispatchQueue.main.async { reader.scrollTo(url.path, anchor: .center) }
+                      }
+                  }
+                  .onChange(of: currentPath, initial: true) { _, _ in
+                      if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
+                          workspace.revealFile(workspace.focusedTab?.url, explicit: false)
+                      }
+                  }
+                  .onChange(of: workspace.rootURL) { _, _ in cursor = nil; anchor = nil }
                 }
+            }
+        }
+    }
+}
+
+private struct TreeResponder: NSViewRepresentable {
+    @Binding var requestFocus: Bool
+    let handle: (UInt16, NSEvent.ModifierFlags) -> Bool
+
+    final class Responder: NSView {
+        var handle: ((UInt16, NSEvent.ModifierFlags) -> Bool)?
+        override var acceptsFirstResponder: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func keyDown(with event: NSEvent) {
+            if handle?(event.keyCode, event.modifierFlags) != true { super.keyDown(with: event) }
+        }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard window?.firstResponder === self, event.modifierFlags.contains(.command),
+                  event.modifierFlags.intersection([.control, .shift]).isEmpty else { return false }
+            return handle?(event.keyCode, event.modifierFlags) ?? false
+        }
+        @objc func copy(_ sender: Any?) { _ = handle?(8, .command) }
+        @objc func cut(_ sender: Any?) { _ = handle?(7, .command) }
+        @objc func paste(_ sender: Any?) { _ = handle?(9, .command) }
+    }
+    func makeNSView(context: Context) -> Responder { Responder() }
+    func updateNSView(_ view: Responder, context: Context) {
+        view.handle = handle
+        if requestFocus {
+            DispatchQueue.main.async {
+                view.window?.makeFirstResponder(view)
+                requestFocus = false
             }
         }
     }
@@ -224,12 +370,13 @@ struct SidebarView: View {
 // MARK: - Explorer File Tree Row (Decoupled from WorkspaceState ObservableObject)
 
 private struct FileTreeActions {
+    let workspace: WorkspaceState
+    let onSelect: (FileItem) -> Void
     let onOpen: (URL) -> Void
     let onNewFile: (URL) -> Void
     let onNewFolder: (URL) -> Void
     let onRename: (URL, Bool) -> Void
     let onDuplicate: (URL, Bool) -> Void
-    let onDelete: (URL, Bool) -> Void
     let onCopyPath: (URL, Bool) -> Void
     let onRevealInFinder: (URL) -> Void
 }
@@ -244,8 +391,14 @@ private struct FileTreeNodeView: View {
     let actions: FileTreeActions
     @State private var isHovered = false
 
+    @State private var targeted = false
+    private var selection: [URL] {
+        let selected = actions.workspace.explorerSelection
+        return selected.contains(item.url) ? Array(selected) : [item.url]
+    }
+
     private var isSelected: Bool {
-        activeFilePath == item.url.standardized.path
+        targeted || actions.workspace.explorerSelection.contains(item.url)
     }
 
     var body: some View {
@@ -256,23 +409,26 @@ private struct FileTreeNodeView: View {
                 Spacer()
                     .frame(width: CGFloat(depth) * 14 + 8)
 
+                let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
+                let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
                 if item.isDirectory {
                     Image(systemName: item.isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: chevronSize, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .frame(width: 10)
+                        .frame(width: max(12, chevronSize + 2))
 
                     Image(systemName: item.isExpanded ? "folder.fill" : "folder")
-                        .font(.system(size: 12))
+                        .font(.system(size: rowIconSize))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                 } else {
-                    Spacer().frame(width: 10)
+                    Spacer().frame(width: max(12, chevronSize + 2))
                     Image(systemName: item.language.iconName)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: rowIconSize))
                         .foregroundColor(Color(nsColor: item.language.iconColor))
                 }
 
                 Text(item.name)
+                    .fontWeight(activeFilePath == item.id ? .semibold : .regular)
                     .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
                     .foregroundColor(isSelected ? Color(nsColor: ZedTheme.primaryText) : Color(nsColor: ZedTheme.secondaryText))
                     .lineLimit(1)
@@ -295,14 +451,12 @@ private struct FileTreeNodeView: View {
             .onHover { hovering in
                 isHovered = hovering
             }
-            .onTapGesture {
-                if item.isDirectory {
-                    item.loadChildrenIfNeeded()
-                    item.isExpanded.toggle()
-                } else {
-                    actions.onOpen(item.url)
-                }
-            }
+            .id(item.id)
+            .onTapGesture { actions.onSelect(item) }
+            .draggable(ExplorerDrag(urls: selection, owner: actions.workspace.workspaceID))
+            .dropDestination(for: ExplorerDrag.self) { items, _ in
+                actions.workspace.dropFiles(items, into: item.isDirectory ? item.url : item.url.deletingLastPathComponent())
+            } isTargeted: { targeted = $0 }
             .contextMenu {
                 let targetDirectory = item.isDirectory ? item.url : item.url.deletingLastPathComponent()
 
@@ -326,6 +480,11 @@ private struct FileTreeNodeView: View {
 
                 Divider()
 
+                Button(L10n("menu.edit.copy")) { actions.workspace.copyFiles(selection, cut: false) }
+                Button(L10n("menu.edit.cut")) { actions.workspace.copyFiles(selection, cut: true) }
+                Button(L10n("menu.edit.paste")) { actions.workspace.pasteFiles(into: targetDirectory) }
+                Button(L10n("tree.terminal")) { actions.workspace.onOpenTerminalAt?(targetDirectory) }
+                Divider()
                 Button(L10n("explorer.context.rename")) {
                     DispatchQueue.main.async {
                         actions.onRename(item.url, item.isDirectory)
@@ -335,13 +494,13 @@ private struct FileTreeNodeView: View {
                     actions.onDuplicate(item.url, item.isDirectory)
                 }
                 Button(L10n("explorer.context.delete"), role: .destructive) {
-                    DispatchQueue.main.async {
-                        actions.onDelete(item.url, item.isDirectory)
-                    }
+                    let urls = selection
+                    DispatchQueue.main.async { actions.workspace.trashFiles(urls) }
                 }
 
                 Divider()
 
+                Button(L10n("tree.copyName")) { actions.workspace.copyFileName(item.url) }
                 Button(L10n("explorer.context.copyPath")) {
                     actions.onCopyPath(item.url, false)
                 }

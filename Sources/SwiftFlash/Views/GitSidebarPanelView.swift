@@ -163,7 +163,7 @@ struct ZedGitPanelView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                         .fixedSize()
                 }
@@ -175,7 +175,7 @@ struct ZedGitPanelView: View {
 
             ChromeGhostIconButton(
                 icon: "plusminus",
-                iconSize: 11,
+                iconSize: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.12, minimum: 13),
                 isDisabled: workspace.gitChanges.isEmpty,
                 helpText: L10n("git.action.viewDiffHelp")
             ) {
@@ -205,9 +205,9 @@ struct ZedGitPanelView: View {
                 .disabled(workspace.gitChanges.isEmpty)
             } label: {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11))
+                    .font(.system(size: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.12, minimum: 13)))
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                    .frame(width: 20, height: 20)
+                    .frame(width: 22, height: 22)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -312,7 +312,7 @@ struct ZedGitPanelView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: checkboxIcon)
-                        .font(.system(size: 12))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: uiSize, ratio: 1.08, minimum: 13)))
                         .foregroundColor(Color(nsColor: checkboxColor))
                     Text(allStaged ? L10n("git.action.deselectAll") : L10n("git.action.selectAll"))
                         .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
@@ -351,7 +351,7 @@ struct ZedGitPanelView: View {
                 workspace.refreshGitMetadata()
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11))
+                    .font(.system(size: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.10, minimum: 13)))
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
             }
             .buttonStyle(.plain)
@@ -459,7 +459,7 @@ struct ZedGitPanelView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 11))
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: max(10.5, uiSize - 0.5), ratio: 1.08, minimum: 12)))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     Text(workspace.gitBranch)
                         .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: .medium))
@@ -550,9 +550,9 @@ struct ZedGitPanelView: View {
                             Image(systemName: isCommitExpanded
                                   ? "arrow.down.right.and.arrow.up.left"
                                   : "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 12.5))
                                 .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                                .frame(width: 18, height: 18)
+                                .frame(width: 20, height: 20)
                         }
                         .buttonStyle(.plain)
                         .help(isCommitExpanded ? L10n("git.commit.collapseHelp") : L10n("git.commit.expandHelp"))
@@ -579,9 +579,9 @@ struct ZedGitPanelView: View {
                     }
                 } label: {
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                        .frame(width: 18, height: 18)
+                        .frame(width: 20, height: 20)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -596,7 +596,7 @@ struct ZedGitPanelView: View {
                 } else {
                     ChromeGhostIconButton(
                         icon: "wand.and.stars",
-                        iconSize: 11.5,
+                        iconSize: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.15, minimum: 13),
                         helpText: L10n("git.commit.generateHelp")
                     ) {
                         workspace.generateDraftCommitMessage()
@@ -678,7 +678,7 @@ struct ZedGitPanelView: View {
                 workspace.uncommitLastGitCommit()
             } label: {
                 Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .foregroundColor(
                         Color(nsColor: workspace.lastCommitShortHash.isEmpty ? ZedTheme.mutedText : ZedTheme.secondaryText)
                     )
@@ -696,7 +696,7 @@ struct ZedGitPanelView: View {
                 }
             } label: {
                 Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .foregroundColor(
                         Color(nsColor: workspace.lastCommitShortHash.isEmpty ? ZedTheme.mutedText : ZedTheme.secondaryText)
                     )
@@ -733,7 +733,7 @@ struct ZedGitPanelView: View {
                             .frame(width: 11, height: 11)
                     } else if let leadingIcon {
                         Image(systemName: leadingIcon)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 12.5))
                     }
                     Text(title)
                         .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
@@ -759,7 +759,7 @@ struct ZedGitPanelView: View {
                 menuContent()
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(
                         Color(nsColor: isEmphasized ? ZedTheme.pillText : ZedTheme.secondaryText)
                     )
@@ -830,7 +830,7 @@ private struct GitChangedFileRowView: View {
                 workspace.toggleStageGitFile(item)
             } label: {
                 Image(systemName: checkboxIcon)
-                    .font(.system(size: 12))
+                    .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiFontSize, ratio: 1.08, minimum: 13)))
                     .foregroundColor(Color(nsColor: checkboxColor))
             }
             .buttonStyle(.plain)
@@ -860,7 +860,7 @@ private struct GitChangedFileRowView: View {
                             workspace.openFile(url: item.url)
                         } label: {
                             Image(systemName: "arrow.up.forward.square")
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 12.5))
                                 .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                         }
                         .buttonStyle(.plain)
@@ -871,7 +871,7 @@ private struct GitChangedFileRowView: View {
                         workspace.discardGitFileChanges(item)
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 12.5))
                             .foregroundColor(Color(nsColor: ZedTheme.attribute))
                     }
                     .buttonStyle(.plain)

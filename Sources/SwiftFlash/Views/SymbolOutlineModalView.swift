@@ -157,7 +157,7 @@ struct SymbolOutlineModalView: View {
                                             }
 
                                             Image(systemName: row.kind.iconName)
-                                                .font(.system(size: 11, weight: .semibold))
+                                                .font(.system(size: 13, weight: .semibold))
                                                 .foregroundColor(Color(nsColor: NSColor(hex: row.kind.badgeColorHex)))
                                                 .frame(width: 18, height: 18)
                                                 .background(

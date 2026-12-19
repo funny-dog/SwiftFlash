@@ -13,11 +13,8 @@ struct FloatingLayoutMetrics: Equatable, Sendable {
     let headerHeight: CGFloat
     let cornerRadius: CGFloat
 
-    /// Vertical shift so controls align cleanly with macOS traffic lights (midY = 16pt from top in windowed mode).
-    var headerControlsOffsetY: CGFloat {
-        if isFullScreen { return 0 }
-        return isCompact ? -2 : -4
-    }
+    /// Keep top bar controls vertically centered across windowed, compact, and full-screen sizes.
+    var headerControlsOffsetY: CGFloat { 0 }
 
     static func resolve(for size: CGSize, isFullScreen: Bool) -> FloatingLayoutMetrics {
         let compact = isFullScreen || size.width < 1040 || size.height < 640
@@ -759,6 +756,12 @@ struct FloatingTopHeaderBarView: View {
         .ignoresSafeArea()
     }
 
+    private var headerFontSize: CGFloat { themeManager.uiHeaderFontSize }
+    private var headerIconSize: CGFloat { ThemeManager.iconSize(forFontSize: headerFontSize, ratio: 1.08, minimum: 13) }
+    private var standaloneIconSize: CGFloat { ThemeManager.iconSize(forFontSize: headerFontSize, ratio: 1.15, minimum: 14) }
+    private var headerChevronSize: CGFloat { ThemeManager.iconSize(forFontSize: headerFontSize, ratio: 0.85, minimum: 10) }
+    private var headerCapsuleHeight: CGFloat { isCompact ? 28 : 30 }
+
     private var leftControls: some View {
         HStack(spacing: 5) {
             if !isFullScreen {
@@ -769,6 +772,8 @@ struct FloatingTopHeaderBarView: View {
 
             FloatingCapsuleIconButton(
                 icon: "sidebar.left",
+                iconSize: standaloneIconSize,
+                size: headerCapsuleHeight,
                 isActive: workspace.isSidebarVisible,
                 accentColor: workspace.isSidebarVisible ? ZedTheme.function : nil,
                 helpText: L10n("header.sidebar.help")
@@ -780,8 +785,8 @@ struct FloatingTopHeaderBarView: View {
                 HStack(spacing: 2) {
                     FloatingCapsuleIconButton(
                         icon: "chevron.left",
-                        iconSize: 10,
-                        size: 24,
+                        iconSize: headerIconSize,
+                        size: 28,
                         isDisabled: !navHistory.canGoBack,
                         showSurface: false,
                         helpText: L10n("menu.go.back") + " (⌃-)"
@@ -790,8 +795,8 @@ struct FloatingTopHeaderBarView: View {
                     }
                     FloatingCapsuleIconButton(
                         icon: "chevron.right",
-                        iconSize: 10,
-                        size: 24,
+                        iconSize: headerIconSize,
+                        size: 28,
                         isDisabled: !navHistory.canGoForward,
                         showSurface: false,
                         helpText: L10n("menu.go.forward") + " (⌃⇧-)"
@@ -804,7 +809,9 @@ struct FloatingTopHeaderBarView: View {
     }
 
     private var dynamicCapsule: some View {
-        HStack(spacing: 5) {
+        let metaFont = themeManager.uiMetaFontSize
+        let diagIconSize = ThemeManager.iconSize(forFontSize: metaFont, ratio: 1.12, minimum: 12)
+        return HStack(spacing: 6) {
             // Project Selector
             DynamicCapsuleSegmentButton(
                 isActive: workspace.activeOverlay == .projectSwitcher,
@@ -816,12 +823,12 @@ struct FloatingTopHeaderBarView: View {
                     workspace.openFolderPanel()
                 }
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 5.5) {
                     Image(systemName: workspace.hasWorkspaceOpen ? "folder.fill" : "folder.badge.plus")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: headerIconSize, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                     Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("menu.file.openFolder"))
-                        .font(themeManager.uiSwiftUIFont(size: 12, weight: .semibold))
+                        .font(themeManager.uiSwiftUIFont(size: headerFontSize, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -831,7 +838,7 @@ struct FloatingTopHeaderBarView: View {
             // Contextual Git Info
             if workspace.hasWorkspaceOpen && workspace.isGitRepository {
                 Text("/")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: headerFontSize))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.65))
 
                 if shouldShowWorktreeSelector && !isCompact {
@@ -841,11 +848,11 @@ struct FloatingTopHeaderBarView: View {
                     ) {
                         workspace.toggleOverlay(.worktreeSwitcher)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Image(systemName: "arrow.up.right.and.arrow.down.left")
-                                .font(.system(size: 9.5, weight: .medium))
+                                .font(.system(size: max(12, headerIconSize - 1), weight: .medium))
                             Text(workspace.currentWorktreeName)
-                                .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                                .font(themeManager.uiSwiftUIFont(size: headerFontSize - 0.5, weight: .medium))
                                 .lineLimit(1)
                         }
                         .foregroundColor(Color(nsColor: workspace.activeOverlay == .worktreeSwitcher ? ZedTheme.primaryText : ZedTheme.secondaryText))
@@ -858,12 +865,12 @@ struct FloatingTopHeaderBarView: View {
                 ) {
                     workspace.toggleOverlay(.branchSwitcher)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 4.5) {
                         Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: headerIconSize, weight: .medium))
                             .foregroundColor(Color(nsColor: ZedTheme.function).opacity(0.95))
                         Text(workspace.gitBranch)
-                            .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                            .font(themeManager.uiSwiftUIFont(size: headerFontSize - 0.5, weight: .medium))
                             .foregroundColor(Color(nsColor: ZedTheme.primaryText).opacity(0.88))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -882,9 +889,9 @@ struct FloatingTopHeaderBarView: View {
                                 Text("↓\(workspace.gitBehindCount)")
                             }
                         }
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .font(.system(size: max(10.5, metaFont - 0.5), weight: .semibold, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 6.5)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color(nsColor: IslandGlassPalette.accentSoftFill)))
                     }
@@ -898,26 +905,26 @@ struct FloatingTopHeaderBarView: View {
                 Button {
                     workspace.showBottomPanel(.problems)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 4.5) {
                         if workspace.totalErrorCount > 0 {
-                            HStack(spacing: 2) {
+                            HStack(spacing: 2.5) {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 9))
+                                    .font(.system(size: diagIconSize))
                                 Text("\(workspace.totalErrorCount)")
                             }
                             .foregroundColor(Color(nsColor: NSColor(hex: 0xE06C75)))
                         }
                         if workspace.totalWarningCount > 0 {
-                            HStack(spacing: 2) {
+                            HStack(spacing: 2.5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 9))
+                                    .font(.system(size: diagIconSize))
                                 Text("\(workspace.totalWarningCount)")
                             }
                             .foregroundColor(Color(nsColor: NSColor(hex: 0xE5C07B)))
                         }
                     }
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .padding(.horizontal, 5)
+                    .font(.system(size: max(10.5, metaFont - 0.5), weight: .medium, design: .monospaced))
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color(nsColor: IslandGlassPalette.softPillFill)))
                 }
@@ -927,7 +934,7 @@ struct FloatingTopHeaderBarView: View {
 
             Rectangle()
                 .fill(Color(nsColor: IslandGlassPalette.rimStroke))
-                .frame(width: 1, height: 13)
+                .frame(width: 1, height: 14)
                 .padding(.horizontal, 2)
 
             // Quick Open (⌘P)
@@ -938,7 +945,7 @@ struct FloatingTopHeaderBarView: View {
                 workspace.toggleOverlay(.quickOpen)
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: headerIconSize, weight: .medium))
                     .foregroundColor(Color(nsColor: workspace.activeOverlay == .quickOpen ? ZedTheme.function : ZedTheme.secondaryText))
             }
 
@@ -947,9 +954,9 @@ struct FloatingTopHeaderBarView: View {
                 workspace.toggleOverlay(.commandPalette)
             } label: {
                 Text("⌘⇧P")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: max(10.5, metaFont - 0.5), weight: .medium, design: .monospaced))
                     .foregroundColor(Color(nsColor: workspace.activeOverlay == .commandPalette ? ZedTheme.function : ZedTheme.secondaryText))
-                    .padding(.horizontal, 6.5)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
                     .background(
                         Capsule().fill(
@@ -962,8 +969,8 @@ struct FloatingTopHeaderBarView: View {
             .buttonStyle(.plain)
             .help(L10n("commandPalette.help"))
         }
-        .padding(.horizontal, 8)
-        .frame(height: isCompact ? 26 : 28)
+        .padding(.horizontal, 9)
+        .frame(height: headerCapsuleHeight)
         .background(
             Capsule()
                 .fill(Color(nsColor: IslandGlassPalette.capsuleFill))
@@ -1029,9 +1036,9 @@ struct FloatingTopHeaderBarView: View {
                         }
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: headerChevronSize, weight: .bold))
                             .foregroundColor(Color(nsColor: isTaskMenuHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
-                            .frame(width: 18, height: 22)
+                            .frame(width: 20, height: 24)
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -1042,8 +1049,8 @@ struct FloatingTopHeaderBarView: View {
                     if taskRunner.isRunning {
                         FloatingCapsuleIconButton(
                             icon: "stop.fill",
-                            iconSize: 9.5,
-                            size: 22,
+                            iconSize: headerIconSize - 1,
+                            size: 26,
                             isActive: true,
                             accentColor: ZedTheme.attribute,
                             showSurface: false,
@@ -1054,8 +1061,8 @@ struct FloatingTopHeaderBarView: View {
                     } else {
                         FloatingCapsuleIconButton(
                             icon: "play.fill",
-                            iconSize: 9.5,
-                            size: 22,
+                            iconSize: headerIconSize - 1,
+                            size: 26,
                             showSurface: false,
                             helpText: L10n("runner.runHelp")
                         ) {
@@ -1066,8 +1073,8 @@ struct FloatingTopHeaderBarView: View {
                     if taskRunner.detectedTasks.contains(where: { $0.kind == .test }) {
                         FloatingCapsuleIconButton(
                             icon: "checkmark.diamond",
-                            iconSize: 10,
-                            size: 22,
+                            iconSize: headerIconSize,
+                            size: 26,
                             showSurface: false,
                             helpText: L10n("runner.testHelp")
                         ) {
@@ -1075,8 +1082,8 @@ struct FloatingTopHeaderBarView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 4)
-                .frame(height: 27)
+                .padding(.horizontal, 5)
+                .frame(height: headerCapsuleHeight)
                 .background(Capsule().fill(Color(nsColor: IslandGlassPalette.capsuleFill)))
                 .overlay(Capsule().stroke(Color(nsColor: IslandGlassPalette.rimStroke), lineWidth: 1))
             }
@@ -1085,6 +1092,8 @@ struct FloatingTopHeaderBarView: View {
             FloatingActionCapsuleButton(
                 icon: "terminal",
                 title: isCompact ? nil : L10n("floating.terminal"),
+                fontSize: headerFontSize,
+                height: headerCapsuleHeight,
                 isActive: workspace.isTerminalVisible,
                 activeColor: ZedTheme.function,
                 helpText: L10n("header.terminal.help")
@@ -1097,13 +1106,17 @@ struct FloatingTopHeaderBarView: View {
                 FloatingAICommitCapsuleButton(
                     workspace: workspace,
                     gitDraft: workspace.gitDraft,
-                    showTitle: !isCompact
+                    showTitle: !isCompact,
+                    fontSize: headerFontSize,
+                    height: headerCapsuleHeight
                 )
             }
 
             // Settings Button
             FloatingCapsuleIconButton(
                 icon: "gearshape",
+                iconSize: standaloneIconSize,
+                size: headerCapsuleHeight,
                 isActive: workspace.activeOverlay == .settings,
                 accentColor: workspace.activeOverlay == .settings ? ZedTheme.function : nil,
                 helpText: L10n("header.settings.help")
@@ -1118,34 +1131,37 @@ private struct FloatingAICommitCapsuleButton: View {
     @ObservedObject var workspace: WorkspaceState
     let gitDraft: GitDraftState
     let showTitle: Bool
+    var fontSize: CGFloat = 12.5
+    var height: CGFloat = 30
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         let isGenerating = gitDraft.isGeneratingCommitMessage
+        let iconSize = ThemeManager.iconSize(forFontSize: fontSize, ratio: 1.08, minimum: 13)
         Button {
             workspace.triggerAICommitDraftFromHeader()
         } label: {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 5) {
                 if isGenerating {
                     ProgressView()
-                        .scaleEffect(0.45)
-                        .frame(width: 11, height: 11)
+                        .scaleEffect(0.5)
+                        .frame(width: iconSize, height: iconSize)
                 } else {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: iconSize, weight: .medium))
                         .foregroundColor(Color(nsColor: IslandGlassPalette.aiAccentTint))
                 }
                 if showTitle {
                     Text(L10n("floating.aiCommit"))
-                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: fontSize - 0.5, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, showTitle ? 9.5 : 7.5)
-            .frame(height: 27)
+            .padding(.horizontal, showTitle ? 10.5 : 8)
+            .frame(height: height)
             .background(
                 Capsule().fill(
                     Color(nsColor: isHovered && !isGenerating
@@ -1172,6 +1188,8 @@ private struct FloatingAICommitCapsuleButton: View {
 private struct FloatingActionCapsuleButton: View {
     let icon: String
     let title: String?
+    var fontSize: CGFloat = 12.5
+    var height: CGFloat = 30
     var isActive: Bool = false
     var activeColor: NSColor? = nil
     let helpText: String
@@ -1182,6 +1200,7 @@ private struct FloatingActionCapsuleButton: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let iconSize = ThemeManager.iconSize(forFontSize: fontSize, ratio: 1.08, minimum: 13)
         let iconColor: NSColor = isActive
             ? (activeColor ?? ZedTheme.primaryText)
             : (isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText)
@@ -1194,19 +1213,19 @@ private struct FloatingActionCapsuleButton: View {
             : IslandGlassPalette.rimStroke
 
         Button(action: action) {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: iconSize, weight: .medium))
                     .foregroundColor(Color(nsColor: iconColor))
                 if let title {
                     Text(title)
-                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: fontSize - 0.5, weight: .medium))
                         .foregroundColor(Color(nsColor: labelColor))
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, title == nil ? 7.5 : 9.5)
-            .frame(height: 27)
+            .padding(.horizontal, title == nil ? 8 : 10.5)
+            .frame(height: height)
             .background(Capsule().fill(Color(nsColor: bg)))
             .overlay(Capsule().stroke(Color(nsColor: stroke), lineWidth: 1))
             .contentShape(Capsule())
@@ -1220,7 +1239,7 @@ private struct FloatingActionCapsuleButton: View {
 
 private struct FloatingCapsuleIconButton: View {
     let icon: String
-    var iconSize: CGFloat = 11
+    var iconSize: CGFloat = 13
     var size: CGFloat = 27
     var isActive: Bool = false
     var isDisabled: Bool = false
@@ -1347,6 +1366,8 @@ struct FloatingSidebarHeaderView: View {
         showBadge: Bool
     ) -> some View {
         let isActive = workspace.sidebarMode == mode
+        let segFont = themeManager.uiCompactFontSize
+        let segIcon = ThemeManager.iconSize(forFontSize: segFont, ratio: 1.08, minimum: 12)
         return Button {
             workspace.sidebarMode = mode
             if mode == .git {
@@ -1355,11 +1376,11 @@ struct FloatingSidebarHeaderView: View {
                 workspace.searchFocusNonce &+= 1
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 4.5) {
                 Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: segIcon, weight: .medium))
                 Text(title)
-                    .font(themeManager.uiSwiftUIFont(size: 11, weight: isActive ? .semibold : .medium))
+                    .font(themeManager.uiSwiftUIFont(size: segFont, weight: isActive ? .semibold : .medium))
                     .lineLimit(1)
                 if showBadge {
                     Circle()
@@ -1419,21 +1440,23 @@ struct FloatingSidebarFooterView: View {
             } label: {
                 let hasErrors = workspace.totalErrorCount > 0
                 let hasWarnings = workspace.totalWarningCount > 0
-                HStack(spacing: 5) {
-                    HStack(spacing: 2) {
+                let metaFont = themeManager.uiMetaFontSize
+                let metaIcon = ThemeManager.iconSize(forFontSize: metaFont, ratio: 1.08, minimum: 12)
+                HStack(spacing: 6) {
+                    HStack(spacing: 2.5) {
                         Image(systemName: "xmark.circle")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: metaIcon))
                             .foregroundColor(Color(nsColor: hasErrors ? NSColor(hex: 0xE06C75) : ZedTheme.mutedText))
                         Text("\(workspace.totalErrorCount)")
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: metaFont, design: .monospaced))
                             .foregroundColor(Color(nsColor: hasErrors ? ZedTheme.primaryText : ZedTheme.mutedText))
                     }
-                    HStack(spacing: 2) {
+                    HStack(spacing: 2.5) {
                         Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: metaIcon))
                             .foregroundColor(Color(nsColor: hasWarnings ? NSColor(hex: 0xE5C07B) : ZedTheme.mutedText))
                         Text("\(workspace.totalWarningCount)")
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: metaFont, design: .monospaced))
                             .foregroundColor(Color(nsColor: hasWarnings ? ZedTheme.primaryText : ZedTheme.mutedText))
                     }
                 }
@@ -1506,7 +1529,7 @@ struct FloatingEditorTabHUDView: View {
                 HStack(spacing: 4) {
                     if tab.isLargeFileMode {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 8.5))
+                            .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.0, minimum: 11)))
                             .foregroundColor(Color(nsColor: ZedTheme.typeName))
                             .help(L10n("statusbar.largeFileMode.help"))
                     }

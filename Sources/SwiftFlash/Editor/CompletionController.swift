@@ -763,7 +763,7 @@ struct CompletionPopupView: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: item.kind.iconName)
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundColor(Color(nsColor: NSColor(hex: item.kind.badgeColorHex)))
                                         .frame(width: 16, height: 16)
                                         .background(Color(nsColor: NSColor(hex: item.kind.badgeColorHex)).opacity(0.14))
