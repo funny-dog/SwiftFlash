@@ -1258,16 +1258,16 @@ final class ThemeManager: ObservableObject {
         }
 
         let savedSize = defaults.double(forKey: Keys.editorFontSize)
-        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 16.0
+        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 14.0
 
         let savedTerminalSize = defaults.double(forKey: Keys.terminalFontSize)
-        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 15.0
+        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 13.0
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
-        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.48
+        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.38
 
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
-        self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 14.0
+        self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 13.0
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
         if let savedAutoSave = defaults.string(forKey: Keys.autoSaveMode),
@@ -1344,7 +1344,7 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetFontSize() {
-        editorFontSize = 16.0
+        editorFontSize = 14.0
     }
 
     func increaseTerminalFontSize() {
@@ -1356,6 +1356,6 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetTerminalFontSize() {
-        terminalFontSize = 15.0
+        terminalFontSize = 13.0
     }
 }

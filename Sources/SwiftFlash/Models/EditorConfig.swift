@@ -11,9 +11,9 @@ struct EditingPreferences: Codable, Equatable {
     var detectIndent = true
     var crlf = false
     var trim = false
-    var finalNewline = false
+    var finalNewline = true
     var editorConfig = true
-    var followFile = false
+    var followFile = true
     var showHidden = true
     var excluded = ""
 
