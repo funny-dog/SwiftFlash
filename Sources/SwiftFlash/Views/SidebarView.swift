@@ -48,22 +48,26 @@ struct SidebarView: View {
                 FloatingSidebarFooterView(workspace: workspace)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .sidebar) : ZedTheme.sidebarBackground)
-        )
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.sidebarBackground))
     }
 
     private var explorerSection: some View {
         let currentPath = activeFilePath
         let actions = treeActions
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         return VStack(spacing: 0) {
             // Project Toolbar (minimal header, no duplicate project switcher)
             HStack(spacing: 4) {
-                Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("sidebar.explorer.title"))
-                    .font(themeManager.uiSwiftUIFont(size: 11, weight: .semibold))
-                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                    .lineLimit(1)
+                Text(
+                    isFloating
+                        ? L10n("sidebar.explorer.title").uppercased()
+                        : (workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("sidebar.explorer.title"))
+                )
+                .font(themeManager.uiSwiftUIFont(size: isFloating ? 10 : 11, weight: .semibold))
+                .foregroundColor(Color(nsColor: isFloating ? ZedTheme.mutedText : ZedTheme.secondaryText))
+                .lineLimit(1)
 
                 Spacer()
 
@@ -116,7 +120,9 @@ struct SidebarView: View {
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 4)
-                        .background(Color(nsColor: ZedTheme.background))
+                        .background(
+                            Color(nsColor: isFloating ? IslandGlassPalette.softPillFill : ZedTheme.background)
+                        )
                         .cornerRadius(4)
                         .overlay(
                             RoundedRectangle(cornerRadius: 4)

@@ -39,12 +39,24 @@ struct ZedGitPanelView: View {
             // 1. Top Tabs: Changes | History
             HStack(spacing: 0) {
                 panelTabButton(.changes)
-                ChromeHairline(axis: .vertical)
+                if themeManager.windowLayoutStyle == .floatingIslands {
+                    Rectangle()
+                        .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                        .frame(width: 1)
+                } else {
+                    ChromeHairline(axis: .vertical)
+                }
                 panelTabButton(.history)
             }
             .frame(height: 30)
             .overlay(alignment: .bottom) {
-                ChromeHairline()
+                if themeManager.windowLayoutStyle == .floatingIslands {
+                    Rectangle()
+                        .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                        .frame(height: 1)
+                } else {
+                    ChromeHairline()
+                }
             }
 
             if !workspace.isGitRepository {
@@ -63,6 +75,8 @@ struct ZedGitPanelView: View {
                 lastCommitBar
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .onAppear {
             workspace.refreshGitMetadata()
         }
@@ -127,7 +141,7 @@ struct ZedGitPanelView: View {
     // MARK: Changes Toolbar & List
 
     private var changesToolbar: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Menu {
                 ForEach(GitChangeFilter.allCases, id: \.self) { filter in
                     Button {
@@ -147,16 +161,17 @@ struct ZedGitPanelView: View {
                         .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .truncationMode(.tail)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .fixedSize()
                 }
                 .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .fixedSize()
+            .layoutPriority(0)
 
             ChromeGhostIconButton(
                 icon: "plusminus",
@@ -167,7 +182,7 @@ struct ZedGitPanelView: View {
                 workspace.openGitDiffInEditor()
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
             Menu {
                 Button(L10n("git.action.refreshStatus")) {
@@ -225,8 +240,9 @@ struct ZedGitPanelView: View {
                     .disabled(workspace.gitChanges.isEmpty)
                 }
             )
+            .layoutPriority(1)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }
 
@@ -489,7 +505,7 @@ struct ZedGitPanelView: View {
         .padding(.vertical, 6)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
+                .fill(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border))
                 .frame(height: 1)
         }
     }

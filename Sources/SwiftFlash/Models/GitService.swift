@@ -787,7 +787,7 @@ extension WorkspaceState {
         }
     }
 
-    func refreshGitMetadata(includeDetails: Bool? = nil) {
+    func refreshGitMetadata(includeDetails: Bool? = nil, completion: (@MainActor @Sendable () -> Void)? = nil) {
         gitMetadataTask?.cancel()
         let root = rootURL.standardized
         let shouldFetchDetails = includeDetails
@@ -819,6 +819,7 @@ extension WorkspaceState {
                     self.gitAheadCount = 0
                     self.gitBehindCount = 0
                     self.onGitDiffUpdated?()
+                    completion?()
                     return
                 }
                 self.isGitRepository = true
@@ -843,7 +844,49 @@ extension WorkspaceState {
                     }
                 }
                 self.onGitDiffUpdated?()
+                completion?()
             }
+        }
+    }
+
+    func ensureGitPanelVisible() {
+        gitPanelTab = .changes
+        if let onEnsureSidebarModeAction {
+            onEnsureSidebarModeAction(.git)
+        } else {
+            sidebarMode = .git
+            isSidebarVisible = true
+            refreshGitMetadata()
+        }
+    }
+
+    func triggerAICommitDraftFromHeader() {
+        gitPanelTab = .changes
+        if let onEnsureSidebarModeAction {
+            onEnsureSidebarModeAction(.git)
+        } else {
+            sidebarMode = .git
+            isSidebarVisible = true
+        }
+        guard !gitDraft.isGeneratingCommitMessage else { return }
+        let draftEmpty = gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !gitChanges.isEmpty {
+            refreshGitMetadata(includeDetails: true)
+            if draftEmpty {
+                generateDraftCommitMessage()
+            }
+            return
+        }
+        let expectedRoot = rootURL.standardized.path
+        refreshGitMetadata(includeDetails: true) { [weak self] in
+            guard let self,
+                  self.rootURL.standardized.path == expectedRoot,
+                  !self.gitDraft.isGeneratingCommitMessage,
+                  !self.gitChanges.isEmpty,
+                  self.gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return
+            }
+            self.generateDraftCommitMessage()
         }
     }
 

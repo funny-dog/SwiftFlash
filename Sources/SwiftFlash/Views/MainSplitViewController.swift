@@ -18,16 +18,13 @@ final class WorkspaceOverlayContainerView<Content: View>: NSHostingView<Content>
 // MARK: - Vertical Split (Editor Top + Terminal Bottom)
 
 @MainActor
-final class EditorTerminalSplitController: NSSplitViewController {
+final class EditorTerminalSplitController: NSViewController {
     let workspace: WorkspaceState
     let terminalManager: TerminalTabManager
-    private var editorWrapper: IslandWrapperViewController!
-    private var terminalWrapper: IslandWrapperViewController!
-    private var terminalSplitItem: NSSplitViewItem!
+    private(set) var splitContainer: IslandSplitContainerView!
+    private(set) var editorWrapper: IslandWrapperViewController!
+    private(set) var terminalWrapper: IslandWrapperViewController!
     private var terminalVisibleCancellable: AnyCancellable?
-    private var floatingSplitView: FloatingAwareSplitView {
-        splitView as! FloatingAwareSplitView
-    }
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -40,24 +37,10 @@ final class EditorTerminalSplitController: NSSplitViewController {
     }
 
     override func loadView() {
-        let customSplit = FloatingAwareSplitView()
-        customSplit.wantsLayer = true
-        customSplit.layer?.backgroundColor = NSColor.clear.cgColor
-        self.splitView = customSplit
-        self.view = customSplit
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        splitView.isVertical = false
-        splitView.dividerStyle = .thin
-
         let editorVC = NSHostingController(rootView: EditorWorkspaceView(workspace: workspace))
         editorVC.safeAreaRegions = []
         editorWrapper = IslandWrapperViewController(kind: .editor, wrapping: editorVC)
-        let editorItem = NSSplitViewItem(viewController: editorWrapper)
-        editorItem.minimumThickness = 220
-        editorItem.holdingPriority = NSLayoutConstraint.Priority(200)
+        addChild(editorWrapper)
 
         let terminalVC = NSHostingController(
             rootView: BottomPanelView(
@@ -68,47 +51,52 @@ final class EditorTerminalSplitController: NSSplitViewController {
         )
         terminalVC.safeAreaRegions = []
         terminalWrapper = IslandWrapperViewController(kind: .terminal, wrapping: terminalVC)
-        terminalSplitItem = NSSplitViewItem(viewController: terminalWrapper)
-        terminalSplitItem.canCollapse = true
-        terminalSplitItem.minimumThickness = 140
-        terminalSplitItem.maximumThickness = 460
-        terminalSplitItem.holdingPriority = NSLayoutConstraint.Priority(260)
-        terminalSplitItem.isCollapsed = !workspace.isTerminalVisible
+        addChild(terminalWrapper)
 
-        addSplitViewItem(editorItem)
-        addSplitViewItem(terminalSplitItem)
+        splitContainer = IslandSplitContainerView(
+            axis: .vertical,
+            firstView: editorWrapper.view,
+            secondView: terminalWrapper.view
+        )
+        splitContainer.firstMinThickness = 220
+        splitContainer.secondMinThickness = 140
+        splitContainer.secondMaxThickness = 460
+        splitContainer.secondPreferredThickness = 210
+        splitContainer.isSecondCollapsed = !workspace.isTerminalVisible
+        splitContainer.onCollapseStateChanged = { [weak self] in
+            guard let self else { return }
+            let visible = !self.splitContainer.isSecondCollapsed
+            if self.workspace.isTerminalVisible != visible {
+                self.workspace.isTerminalVisible = visible
+            }
+        }
+        self.view = splitContainer
+    }
 
+    override func viewDidLoad() {
+        super.viewDidLoad()
         terminalVisibleCancellable = workspace.$isTerminalVisible
             .receive(on: DispatchQueue.main)
             .sink { [weak self] visible in
-                guard let self, let item = self.terminalSplitItem else { return }
+                guard let self, let split = self.splitContainer else { return }
                 let shouldCollapse = !visible
-                if item.isCollapsed != shouldCollapse {
-                    item.isCollapsed = shouldCollapse
+                if split.isSecondCollapsed != shouldCollapse {
+                    split.isSecondCollapsed = shouldCollapse
                 }
             }
     }
 
     func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
-        floatingSplitView.isFloatingMode = isFloating
-        floatingSplitView.floatingSpacing = metrics.islandSpacing
+        splitContainer?.isFloatingMode = isFloating
+        splitContainer?.floatingSpacing = metrics.islandSpacing
+        splitContainer?.refreshDividerAppearance()
         editorWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
         terminalWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
     }
 
-    override func splitViewDidResizeSubviews(_ notification: Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        guard let terminalSplitItem else { return }
-        let visible = !terminalSplitItem.isCollapsed
-        if workspace.isTerminalVisible != visible {
-            workspace.isTerminalVisible = visible
-        }
-    }
-
     func toggleTerminal() {
-        let shouldCollapse = !terminalSplitItem.isCollapsed
-        terminalSplitItem.animator().isCollapsed = shouldCollapse
-        workspace.isTerminalVisible = !shouldCollapse
+        let shouldCollapse = !splitContainer.isSecondCollapsed
+        splitContainer.isSecondCollapsed = shouldCollapse
         if shouldCollapse {
             workspace.onFocusEditorRequested?()
         }
@@ -116,9 +104,8 @@ final class EditorTerminalSplitController: NSSplitViewController {
 
     func showBottomPanel(tab: BottomPanelTab) {
         workspace.bottomPanelTab = tab
-        if terminalSplitItem.isCollapsed {
-            terminalSplitItem.animator().isCollapsed = false
-            workspace.isTerminalVisible = true
+        if splitContainer.isSecondCollapsed {
+            splitContainer.isSecondCollapsed = false
         }
     }
 
@@ -135,16 +122,12 @@ final class EditorTerminalSplitController: NSSplitViewController {
 // MARK: - Horizontal Split (Sidebar Left + Editor/Terminal Right)
 
 @MainActor
-final class MainSplitViewController: NSSplitViewController {
+final class MainSplitViewController: NSViewController {
     let workspace: WorkspaceState
-    private var sidebarWrapper: IslandWrapperViewController!
-    private var sidebarItem: NSSplitViewItem!
-    private var rightSplitController: EditorTerminalSplitController!
-    private var hasAppliedInitialLayout = false
+    private(set) var splitContainer: IslandSplitContainerView!
+    private(set) var sidebarWrapper: IslandWrapperViewController!
+    private(set) var rightSplitController: EditorTerminalSplitController!
     private var sidebarVisibleCancellable: AnyCancellable?
-    private var floatingSplitView: FloatingAwareSplitView {
-        splitView as! FloatingAwareSplitView
-    }
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -156,41 +139,45 @@ final class MainSplitViewController: NSSplitViewController {
     }
 
     override func loadView() {
-        let customSplit = FloatingAwareSplitView()
-        customSplit.wantsLayer = true
-        customSplit.layer?.backgroundColor = NSColor.clear.cgColor
-        self.splitView = customSplit
-        self.view = customSplit
+        let sidebarVC = NSHostingController(rootView: SidebarView(workspace: workspace))
+        sidebarVC.safeAreaRegions = []
+        sidebarWrapper = IslandWrapperViewController(kind: .sidebar, wrapping: sidebarVC)
+        addChild(sidebarWrapper)
+
+        rightSplitController = EditorTerminalSplitController(workspace: workspace)
+        addChild(rightSplitController)
+
+        splitContainer = IslandSplitContainerView(
+            axis: .horizontal,
+            firstView: sidebarWrapper.view,
+            secondView: rightSplitController.view
+        )
+        splitContainer.firstMinThickness = 200
+        splitContainer.firstMaxThickness = 440
+        splitContainer.secondMinThickness = 420
+        splitContainer.firstPreferredThickness = 244
+        splitContainer.isFirstCollapsed = !workspace.isSidebarVisible
+        splitContainer.onCollapseStateChanged = { [weak self] in
+            guard let self else { return }
+            let visible = !self.splitContainer.isFirstCollapsed
+            if self.workspace.isSidebarVisible != visible {
+                self.workspace.isSidebarVisible = visible
+            }
+        }
+        self.view = splitContainer
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-
-        let sidebarVC = NSHostingController(rootView: SidebarView(workspace: workspace))
-        sidebarVC.safeAreaRegions = []
-        sidebarWrapper = IslandWrapperViewController(kind: .sidebar, wrapping: sidebarVC)
-        sidebarItem = NSSplitViewItem(viewController: sidebarWrapper)
-        sidebarItem.canCollapse = true
-        sidebarItem.minimumThickness = 200
-        sidebarItem.maximumThickness = 440
-        sidebarItem.holdingPriority = NSLayoutConstraint.Priority(260)
-        sidebarItem.isCollapsed = !workspace.isSidebarVisible
-
-        rightSplitController = EditorTerminalSplitController(workspace: workspace)
-        let rightItem = NSSplitViewItem(viewController: rightSplitController)
-        rightItem.minimumThickness = 420
-        rightItem.holdingPriority = NSLayoutConstraint.Priority(200)
-
-        addSplitViewItem(sidebarItem)
-        addSplitViewItem(rightItem)
 
         workspace.onToggleSidebarAction = { [weak self] in
             self?.toggleSidebar()
         }
         workspace.onSelectSidebarModeAction = { [weak self] mode in
             self?.selectOrToggleSidebar(mode: mode)
+        }
+        workspace.onEnsureSidebarModeAction = { [weak self] mode in
+            self?.ensureSidebarVisible(mode: mode)
         }
         workspace.onToggleTerminalAction = { [weak self] in
             self?.toggleTerminal()
@@ -205,68 +192,35 @@ final class MainSplitViewController: NSSplitViewController {
         sidebarVisibleCancellable = workspace.$isSidebarVisible
             .receive(on: DispatchQueue.main)
             .sink { [weak self] visible in
-                guard let self, let item = self.sidebarItem else { return }
+                guard let self, let split = self.splitContainer else { return }
                 let shouldCollapse = !visible
-                if item.isCollapsed != shouldCollapse {
-                    item.isCollapsed = shouldCollapse
+                if split.isFirstCollapsed != shouldCollapse {
+                    split.isFirstCollapsed = shouldCollapse
                 }
             }
     }
 
-    override func viewDidAppear() {
-        super.viewDidAppear()
-        guard !hasAppliedInitialLayout else { return }
-        hasAppliedInitialLayout = true
-        if splitView.arrangedSubviews.count > 1 {
-            splitView.setPosition(244, ofDividerAt: 0)
-        }
-        if rightSplitController.splitView.arrangedSubviews.count > 1 {
-            let totalH = rightSplitController.view.bounds.height
-            if totalH > 360 {
-                rightSplitController.splitView.setPosition(totalH - 210, ofDividerAt: 0)
-            }
-        }
-    }
-
-    override func splitViewDidResizeSubviews(_ notification: Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        guard let sidebarItem else { return }
-        let visible = !sidebarItem.isCollapsed
-        if workspace.isSidebarVisible != visible {
-            workspace.isSidebarVisible = visible
-        }
-    }
-
     func toggleSidebar() {
-        let shouldCollapse = !sidebarItem.isCollapsed
-        sidebarItem.animator().isCollapsed = shouldCollapse
-        workspace.isSidebarVisible = !shouldCollapse
+        splitContainer.isFirstCollapsed = !splitContainer.isFirstCollapsed
     }
 
     func ensureSidebarVisible(mode: SidebarMode) {
         workspace.sidebarMode = mode
-        if sidebarItem.isCollapsed {
-            sidebarItem.animator().isCollapsed = false
-            workspace.isSidebarVisible = true
+        if splitContainer.isFirstCollapsed {
+            splitContainer.isFirstCollapsed = false
         }
         if mode == .git {
             workspace.refreshGitMetadata()
+        } else if mode == .search {
+            workspace.searchFocusNonce &+= 1
         }
     }
 
     func selectOrToggleSidebar(mode: SidebarMode) {
-        if !sidebarItem.isCollapsed && workspace.sidebarMode == mode {
-            sidebarItem.animator().isCollapsed = true
-            workspace.isSidebarVisible = false
+        if !splitContainer.isFirstCollapsed && workspace.sidebarMode == mode {
+            splitContainer.isFirstCollapsed = true
         } else {
-            workspace.sidebarMode = mode
-            if sidebarItem.isCollapsed {
-                sidebarItem.animator().isCollapsed = false
-                workspace.isSidebarVisible = true
-            }
-            if mode == .git {
-                workspace.refreshGitMetadata()
-            }
+            ensureSidebarVisible(mode: mode)
         }
     }
 
@@ -275,8 +229,9 @@ final class MainSplitViewController: NSSplitViewController {
     }
 
     func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
-        floatingSplitView.isFloatingMode = isFloating
-        floatingSplitView.floatingSpacing = metrics.islandSpacing
+        splitContainer?.isFloatingMode = isFloating
+        splitContainer?.floatingSpacing = metrics.islandSpacing
+        splitContainer?.refreshDividerAppearance()
         sidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
         rightSplitController?.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
     }
@@ -286,12 +241,13 @@ final class MainSplitViewController: NSSplitViewController {
     }
 }
 
-// MARK: - Root Window Content Controller (Header + SplitView + Overlays)
+// MARK: - Root Window Content Controller (Header + SplitContainer + Overlays)
 
 @MainActor
 final class RootIDEViewController: NSViewController {
     let workspace: WorkspaceState
     let mainSplitController: MainSplitViewController
+    let floatingChromeState = FloatingChromeState()
     private var visualEffectView: NSVisualEffectView!
     private var backdropTintView: NSView!
     private var topHeaderView: NSHostingView<ZedTopHeaderBarView>!
@@ -334,6 +290,7 @@ final class RootIDEViewController: NSViewController {
     override func loadView() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 1320, height: 840))
         container.wantsLayer = true
+        container.layer?.masksToBounds = false
         container.layer?.backgroundColor = ZedTheme.background.cgColor
         self.view = container
     }
@@ -355,6 +312,7 @@ final class RootIDEViewController: NSViewController {
 
         topHeaderView = NSHostingView(rootView: ZedTopHeaderBarView(workspace: workspace))
         topHeaderView.safeAreaRegions = []
+        topHeaderView.sizingOptions = []
         topHeaderView.translatesAutoresizingMaskIntoConstraints = false
         topHeaderView.clipsToBounds = true
         view.addSubview(topHeaderView)
@@ -363,15 +321,20 @@ final class RootIDEViewController: NSViewController {
         floatingHeaderView = NSHostingView(
             rootView: FloatingTopHeaderBarView(
                 workspace: workspace,
+                chromeState: floatingChromeState,
                 isCompact: initialMetrics.isCompact,
+                isFullScreen: initialMetrics.isFullScreen,
                 headerHeight: initialMetrics.headerHeight,
-                horizontalPadding: initialMetrics.outerPadding
+                horizontalPadding: initialMetrics.outerPadding,
+                controlsOffsetY: initialMetrics.headerControlsOffsetY
             )
         )
         floatingHeaderView.safeAreaRegions = []
+        floatingHeaderView.sizingOptions = []
         floatingHeaderView.translatesAutoresizingMaskIntoConstraints = false
         floatingHeaderView.wantsLayer = true
         floatingHeaderView.layer?.backgroundColor = NSColor.clear.cgColor
+        floatingHeaderView.layer?.masksToBounds = false
         view.addSubview(floatingHeaderView)
 
         addChild(mainSplitController)
@@ -381,14 +344,16 @@ final class RootIDEViewController: NSViewController {
 
         statusBarView = NSHostingView(rootView: StatusBarView(workspace: workspace))
         statusBarView.safeAreaRegions = []
+        statusBarView.sizingOptions = []
         statusBarView.translatesAutoresizingMaskIntoConstraints = false
         statusBarView.clipsToBounds = true
         view.addSubview(statusBarView)
 
         overlayContainer = WorkspaceOverlayContainerView(
-            rootView: WorkspaceOverlayHostView(workspace: workspace)
+            rootView: WorkspaceOverlayHostView(workspace: workspace, floatingChromeState: floatingChromeState)
         )
         overlayContainer.safeAreaRegions = []
+        overlayContainer.sizingOptions = []
         overlayContainer.workspace = workspace
         overlayContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(overlayContainer)
@@ -493,6 +458,9 @@ final class RootIDEViewController: NSViewController {
         lastAppliedIsFloating = isFloating
         lastAppliedMetrics = metrics
 
+        floatingChromeState.headerHeight = metrics.headerHeight
+        floatingChromeState.isFullScreen = metrics.isFullScreen
+
         visualEffectView.isHidden = !isFloating
         backdropTintView.isHidden = !isFloating
         if isFloating {
@@ -511,9 +479,12 @@ final class RootIDEViewController: NSViewController {
         if isFloating {
             floatingHeaderView.rootView = FloatingTopHeaderBarView(
                 workspace: workspace,
+                chromeState: floatingChromeState,
                 isCompact: metrics.isCompact,
+                isFullScreen: metrics.isFullScreen,
                 headerHeight: metrics.headerHeight,
-                horizontalPadding: metrics.outerPadding
+                horizontalPadding: metrics.outerPadding,
+                controlsOffsetY: metrics.headerControlsOffsetY
             )
         }
 
@@ -521,10 +492,9 @@ final class RootIDEViewController: NSViewController {
         statusBarHeightConstraint.constant = isFloating ? 0 : 26
 
         if isFloating {
-            let topGap: CGFloat = metrics.isCompact ? 3 : 4
             splitLeadingConstraint.constant = metrics.outerPadding
             splitTrailingConstraint.constant = -metrics.outerPadding
-            splitTopConstraint.constant = metrics.headerHeight + topGap
+            splitTopConstraint.constant = metrics.headerHeight
             splitBottomConstraint.constant = -metrics.outerPadding
         } else {
             splitLeadingConstraint.constant = 0

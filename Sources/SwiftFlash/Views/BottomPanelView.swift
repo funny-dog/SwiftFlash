@@ -35,9 +35,7 @@ struct BottomPanelView: View {
                 referencesBody
             }
         }
-        .background(
-            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .terminal) : ZedTheme.sidebarBackground)
-        )
+        .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.sidebarBackground))
     }
 
     private var panelHeader: some View {
@@ -83,6 +81,8 @@ struct BottomPanelView: View {
                     Text(activeTerm.currentDirectory.lastPathComponent)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.trailing, 4)
                 }
 
@@ -100,6 +100,8 @@ struct BottomPanelView: View {
                     Text(taskRunner.activeTaskName)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 if taskRunner.isRunning {
                     ProgressView()
@@ -385,6 +387,8 @@ private struct BottomPanelTabPillButton: View {
                     .font(.system(size: 10, weight: .medium))
                 Text(title)
                     .font(themeManager.uiSwiftUIFont(size: 11, weight: isActive ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))

@@ -334,6 +334,7 @@ final class WorkspaceState: ObservableObject {
     // Window / Chrome actions
     var onToggleSidebarAction: (() -> Void)?
     var onSelectSidebarModeAction: ((SidebarMode) -> Void)?
+    var onEnsureSidebarModeAction: ((SidebarMode) -> Void)?
     var onToggleTerminalAction: (() -> Void)?
     var onShowBottomPanelAction: ((BottomPanelTab) -> Void)?
     var onNewTerminalTabAction: (() -> Void)?

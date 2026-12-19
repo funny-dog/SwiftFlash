@@ -296,6 +296,7 @@ struct ZedTopHeaderBarView: View {
 struct WorkspaceOverlayHostView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject var floatingChromeState: FloatingChromeState
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
@@ -355,30 +356,44 @@ struct WorkspaceOverlayHostView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
-        return ZStack(alignment: isFloating ? .top : .topLeading) {
-            Color.black.opacity(0.001)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    workspace.dismissOverlay()
-                }
+        let innerContent = content()
+        return GeometryReader { geo in
+            let safeTop = isFloating ? floatingChromeState.headerHeight + 2 : 39
+            let resolvedWidth = min(width, max(240, geo.size.width - 16))
+            let targetCenterX = floatingChromeState.capsuleMidX ?? (geo.size.width / 2)
+            let clampedLeading = min(max(8, targetCenterX - resolvedWidth / 2), max(8, geo.size.width - resolvedWidth - 8))
+            ZStack(alignment: .topLeading) {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        workspace.dismissOverlay()
+                    }
 
-            content()
-                .frame(width: width)
-                .background(
-                    Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .editor) : ZedTheme.sidebarBackground)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous)
-                        .stroke(
-                            Color(nsColor: isFloating ? IslandGlassPalette.rimStroke : ZedTheme.border.withAlphaComponent(0.8)),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: .black.opacity(ZedTheme.isDark ? 0.45 : 0.18), radius: 18, y: 8)
-                .padding(.top, isFloating ? FloatingLayoutMetrics.defaultHeaderHeight + 2 : 39)
-                .padding(.leading, isFloating ? 0 : leadingPadding)
+                innerContent
+                    .frame(width: resolvedWidth)
+                    .background {
+                        if isFloating {
+                            ZStack {
+                                FloatingBackdropBlurView(material: .popover, blendingMode: .withinWindow)
+                                Color(nsColor: IslandGlassPalette.popoverTint)
+                            }
+                        } else {
+                            Color(nsColor: ZedTheme.sidebarBackground)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous)
+                            .stroke(
+                                Color(nsColor: isFloating ? IslandGlassPalette.rimStroke : ZedTheme.border.withAlphaComponent(0.8)),
+                                lineWidth: 1
+                            )
+                    )
+                    .shadow(color: .black.opacity(ZedTheme.isDark ? 0.45 : 0.18), radius: 18, y: 8)
+                    .padding(.top, safeTop)
+                    .padding(.leading, isFloating ? clampedLeading : leadingPadding)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isFloating ? .top : .topLeading)
     }
 }

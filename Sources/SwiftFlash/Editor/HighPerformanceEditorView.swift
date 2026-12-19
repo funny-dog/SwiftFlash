@@ -572,6 +572,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
         wantsLayer = true
         clipsToBounds = true
+        layer?.isOpaque = !isFloating
         layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
 
         textView.edgeInsets = HorizontalEdgeInsets(left: 12, right: 24)
@@ -586,11 +587,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = !isFloating
+        scrollView.contentView.drawsBackground = !isFloating
         scrollView.backgroundColor = isFloating ? .clear : ZedTheme.background
         scrollView.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 20, right: 0)
         scrollView.documentView = textView
 
         gutterView.translatesAutoresizingMaskIntoConstraints = false
+        gutterView.wantsLayer = true
+        gutterView.layer?.isOpaque = !isFloating
+        gutterView.layer?.backgroundColor = NSColor.clear.cgColor
         gutterView.textView = textView
         gutterView.scrollView = scrollView
 
@@ -935,9 +940,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let newLineHeight = ThemeManager.shared.lineHeightMultiplier
         let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
 
+        layer?.isOpaque = !isFloating
         layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
         scrollView.drawsBackground = !isFloating
+        scrollView.contentView.drawsBackground = !isFloating
         scrollView.backgroundColor = isFloating ? .clear : ZedTheme.background
+        gutterView.layer?.isOpaque = !isFloating
+        gutterView.layer?.backgroundColor = NSColor.clear.cgColor
         gutterView.needsDisplay = true
 
         textView.typingAttributes = [

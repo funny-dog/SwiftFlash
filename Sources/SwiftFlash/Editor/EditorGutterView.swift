@@ -185,9 +185,7 @@ final class EditorGutterView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
         let context = NSGraphicsContext.current?.cgContext
-        if isFloating {
-            context?.clear(dirtyRect)
-        } else {
+        if !isFloating {
             ZedTheme.gutterBackground.setFill()
             dirtyRect.fill()
         }

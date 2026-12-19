@@ -234,7 +234,7 @@ struct MarkdownPreviewView: View {
                 handleLinkOpen(url)
             })
         }
-        .background(Color(nsColor: ZedTheme.background))
+        .background(themeManager.windowLayoutStyle == .floatingIslands ? Color.clear : Color(nsColor: ZedTheme.background))
         .onAppear {
             parseInitial(tab.content)
         }
@@ -305,9 +305,15 @@ struct MarkdownPreviewView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 24)
-        .background(Color(nsColor: ZedTheme.tabBarBackground))
+        .background(themeManager.windowLayoutStyle == .floatingIslands ? Color.clear : Color(nsColor: ZedTheme.tabBarBackground))
         .overlay(alignment: .bottom) {
-            ChromeHairline(opacity: 0.45)
+            if themeManager.windowLayoutStyle == .floatingIslands {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline(opacity: 0.45)
+            }
         }
     }
 

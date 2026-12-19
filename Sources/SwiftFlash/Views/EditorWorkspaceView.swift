@@ -40,9 +40,7 @@ struct EditorWorkspaceView: View {
                 welcomeEmptyState
             }
         }
-        .background(
-            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .editor) : ZedTheme.background)
-        )
+        .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.background))
     }
 
     // MARK: - Primary Tab Bar

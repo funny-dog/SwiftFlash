@@ -79,12 +79,16 @@ struct GlobalSearchView: View {
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 5)
-                    .background(Color(nsColor: ZedTheme.background))
+                    .background(
+                        Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.softPillFill : ZedTheme.background)
+                    )
                     .cornerRadius(6)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .stroke(
-                                Color(nsColor: searchState.searchRegexError != nil ? ZedTheme.attribute : ZedTheme.border),
+                                Color(nsColor: searchState.searchRegexError != nil
+                                      ? ZedTheme.attribute
+                                      : (themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border)),
                                 lineWidth: 1
                             )
                     )
@@ -101,11 +105,16 @@ struct GlobalSearchView: View {
                             .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 5)
-                            .background(Color(nsColor: ZedTheme.background))
+                            .background(
+                                Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.softPillFill : ZedTheme.background)
+                            )
                             .cornerRadius(6)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                                    .stroke(
+                                        Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border),
+                                        lineWidth: 1
+                                    )
                             )
 
                         Button {
@@ -157,7 +166,10 @@ struct GlobalSearchView: View {
                         )
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.background)))
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.softPillFill : ZedTheme.background))
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -204,7 +216,7 @@ struct GlobalSearchView: View {
             .padding(10)
 
             Divider()
-                .overlay(Color(nsColor: ZedTheme.border))
+                .overlay(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border))
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
@@ -302,11 +314,11 @@ struct GlobalSearchView: View {
                 .padding(.vertical, 2.5)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(Color(nsColor: active ? ZedTheme.pillBackground : ZedTheme.background))
+                        .fill(Color(nsColor: active ? ZedTheme.pillBackground : (themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.softPillFill : ZedTheme.background)))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
-                        .stroke(Color(nsColor: active ? ZedTheme.cursor.withAlphaComponent(0.7) : ZedTheme.border), lineWidth: 1)
+                        .stroke(Color(nsColor: active ? ZedTheme.cursor.withAlphaComponent(0.7) : (themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border)), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
@@ -320,11 +332,13 @@ struct GlobalSearchView: View {
             .foregroundColor(Color(nsColor: ZedTheme.primaryText))
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
-            .background(Color(nsColor: ZedTheme.background))
+            .background(
+                Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.softPillFill : ZedTheme.background)
+            )
             .cornerRadius(5)
             .overlay(
                 RoundedRectangle(cornerRadius: 5)
-                    .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                    .stroke(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border), lineWidth: 1)
             )
             .onSubmit {
                 workspace.performGlobalSearch(debounceMs: 0)

@@ -7,32 +7,48 @@ import SwiftUI
 
 struct FloatingLayoutMetrics: Equatable, Sendable {
     let isCompact: Bool
+    let isFullScreen: Bool
     let outerPadding: CGFloat
     let islandSpacing: CGFloat
     let headerHeight: CGFloat
     let cornerRadius: CGFloat
+
+    /// Vertical shift so controls align cleanly with macOS traffic lights (midY = 16pt from top in windowed mode).
+    var headerControlsOffsetY: CGFloat {
+        if isFullScreen { return 0 }
+        return isCompact ? -2 : -4
+    }
 
     static func resolve(for size: CGSize, isFullScreen: Bool) -> FloatingLayoutMetrics {
         let compact = isFullScreen || size.width < 1040 || size.height < 640
         if compact {
             return FloatingLayoutMetrics(
                 isCompact: true,
+                isFullScreen: isFullScreen,
                 outerPadding: 6,
                 islandSpacing: 6,
-                headerHeight: 38,
+                headerHeight: 36,
                 cornerRadius: 11
             )
         }
         return FloatingLayoutMetrics(
             isCompact: false,
+            isFullScreen: false,
             outerPadding: 10,
             islandSpacing: 10,
-            headerHeight: 42,
+            headerHeight: 40,
             cornerRadius: 14
         )
     }
 
-    static let defaultHeaderHeight: CGFloat = 42
+    static let defaultHeaderHeight: CGFloat = 40
+}
+
+@MainActor
+final class FloatingChromeState: ObservableObject {
+    @Published var headerHeight: CGFloat = FloatingLayoutMetrics.defaultHeaderHeight
+    @Published var isFullScreen: Bool = false
+    @Published var capsuleMidX: CGFloat? = nil
 }
 
 // MARK: - Floating Islands Glass Palette (Theme-Aware Dark & Light)
@@ -51,41 +67,51 @@ enum IslandGlassPalette {
 
     static var backdropTint: NSColor {
         if ZedTheme.isDark {
-            return ZedTheme.tabBarBackground.withAlphaComponent(0.38)
+            return ZedTheme.tabBarBackground.withAlphaComponent(0.36)
         }
-        return ZedTheme.tabBarBackground.withAlphaComponent(0.28)
+        return ZedTheme.tabBarBackground.withAlphaComponent(0.24)
     }
 
     static func surfaceColor(for kind: IslandSurfaceKind) -> NSColor {
         switch kind {
         case .sidebar:
-            return ZedTheme.sidebarBackground.withAlphaComponent(ZedTheme.isDark ? 0.62 : 0.68)
+            return ZedTheme.sidebarBackground.withAlphaComponent(ZedTheme.isDark ? 0.68 : 0.72)
         case .editor:
             return ZedTheme.background.withAlphaComponent(ZedTheme.isDark ? 0.90 : 0.93)
         case .terminal:
-            return ZedTheme.sidebarBackground.withAlphaComponent(ZedTheme.isDark ? 0.78 : 0.82)
+            return ZedTheme.sidebarBackground.withAlphaComponent(ZedTheme.isDark ? 0.82 : 0.86)
         }
+    }
+
+    static var popoverTint: NSColor {
+        ZedTheme.sidebarBackground.withAlphaComponent(ZedTheme.isDark ? 0.76 : 0.84)
     }
 
     static var capsuleFill: NSColor {
         if ZedTheme.isDark {
-            return ZedTheme.activeTabBackground.withAlphaComponent(0.62)
+            return ZedTheme.activeTabBackground.withAlphaComponent(0.78)
         }
-        return ZedTheme.background.withAlphaComponent(0.72)
+        return ZedTheme.background.withAlphaComponent(0.84)
+    }
+
+    static var activeCapsuleFill: NSColor {
+        let base = ZedTheme.isDark ? ZedTheme.activeTabBackground : ZedTheme.background
+        let blended = base.blended(withFraction: ZedTheme.isDark ? 0.24 : 0.14, of: ZedTheme.function) ?? base
+        return blended.withAlphaComponent(ZedTheme.isDark ? 0.84 : 0.90)
     }
 
     static var softPillFill: NSColor {
         if ZedTheme.isDark {
             return NSColor.white.withAlphaComponent(0.08)
         }
-        return NSColor.black.withAlphaComponent(0.05)
+        return NSColor.black.withAlphaComponent(0.055)
     }
 
     static var softPillHoverFill: NSColor {
         if ZedTheme.isDark {
-            return NSColor.white.withAlphaComponent(0.14)
+            return NSColor.white.withAlphaComponent(0.15)
         }
-        return NSColor.black.withAlphaComponent(0.09)
+        return NSColor.black.withAlphaComponent(0.10)
     }
 
     static var rimStroke: NSColor {
@@ -97,9 +123,9 @@ enum IslandGlassPalette {
 
     static var innerHighlight: NSColor {
         if ZedTheme.isDark {
-            return NSColor.white.withAlphaComponent(0.20)
+            return NSColor.white.withAlphaComponent(0.22)
         }
-        return NSColor.white.withAlphaComponent(0.82)
+        return NSColor.white.withAlphaComponent(0.85)
     }
 
     static var hairlineSeparator: NSColor {
@@ -110,7 +136,7 @@ enum IslandGlassPalette {
     }
 
     static var accentSoftFill: NSColor {
-        ZedTheme.cursor.withAlphaComponent(ZedTheme.isDark ? 0.22 : 0.14)
+        ZedTheme.cursor.withAlphaComponent(ZedTheme.isDark ? 0.26 : 0.16)
     }
 
     static var aiAccentTint: NSColor {
@@ -118,28 +144,50 @@ enum IslandGlassPalette {
     }
 
     static var aiAccentSoftFill: NSColor {
-        ZedTheme.typeName.withAlphaComponent(ZedTheme.isDark ? 0.18 : 0.14)
+        ZedTheme.typeName.withAlphaComponent(ZedTheme.isDark ? 0.22 : 0.16)
     }
 
     static var shadowColor: NSColor {
-        NSColor.black.withAlphaComponent(ZedTheme.isDark ? 0.42 : 0.14)
+        NSColor.black.withAlphaComponent(ZedTheme.isDark ? 0.42 : 0.16)
     }
 
     static var activeTabCapsuleFill: NSColor {
         if ZedTheme.isDark {
-            return NSColor.white.withAlphaComponent(0.11)
+            return NSColor.white.withAlphaComponent(0.12)
         }
-        return ZedTheme.background.withAlphaComponent(0.92)
+        return ZedTheme.background.withAlphaComponent(0.94)
     }
 }
 
-// MARK: - AppKit Floating Island Wrapper (Clips AppKit Editor/PTY + Unclipped Shadow)
+// MARK: - Reusable Frosted Blur View for Popovers/Dropdowns
+
+struct FloatingBackdropBlurView: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .popover
+    var blendingMode: NSVisualEffectView.BlendingMode = .withinWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.isEmphasized = true
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = .active
+    }
+}
+
+// MARK: - AppKit Floating Island Wrapper (Continuous Surface + Clip + Rim + Shadow)
 
 @MainActor
 private final class IslandRimOverlayView: NSView {
-    private let borderLayer = CAShapeLayer()
+    private let borderLayer = CALayer()
     private let highlightLayer = CAGradientLayer()
-    private let highlightMask = CAShapeLayer()
+    private let highlightMask = CALayer()
     var cornerRadius: CGFloat = 14 {
         didSet { needsLayout = true }
     }
@@ -149,15 +197,19 @@ private final class IslandRimOverlayView: NSView {
         wantsLayer = true
         layer?.masksToBounds = false
 
-        borderLayer.fillColor = nil
-        borderLayer.lineWidth = 1.0
+        borderLayer.backgroundColor = nil
+        borderLayer.borderWidth = 1.0
+        borderLayer.cornerCurve = .continuous
         layer?.addSublayer(borderLayer)
 
         highlightLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
         highlightLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
         highlightLayer.locations = [0.0, 0.28, 1.0]
-        highlightMask.fillColor = nil
-        highlightMask.lineWidth = 1.0
+
+        highlightMask.backgroundColor = nil
+        highlightMask.borderWidth = 1.0
+        highlightMask.borderColor = NSColor.white.cgColor
+        highlightMask.cornerCurve = .continuous
         highlightLayer.mask = highlightMask
         layer?.addSublayer(highlightLayer)
     }
@@ -171,7 +223,7 @@ private final class IslandRimOverlayView: NSView {
     }
 
     func updatePalette() {
-        borderLayer.strokeColor = IslandGlassPalette.rimStroke.cgColor
+        borderLayer.borderColor = IslandGlassPalette.rimStroke.cgColor
         highlightLayer.colors = [
             IslandGlassPalette.innerHighlight.cgColor,
             IslandGlassPalette.rimStroke.withAlphaComponent(0.08).cgColor,
@@ -181,27 +233,18 @@ private final class IslandRimOverlayView: NSView {
 
     override func layout() {
         super.layout()
-        guard bounds.width > 1, bounds.height > 1 else { return }
+        guard bounds.width > 2, bounds.height > 2 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let path = CGPath(
-            roundedRect: insetRect,
-            cornerWidth: max(0, cornerRadius - 0.5),
-            cornerHeight: max(0, cornerRadius - 0.5),
-            transform: nil
-        )
         borderLayer.frame = bounds
-        borderLayer.path = path
+        borderLayer.cornerRadius = cornerRadius
+        borderLayer.cornerCurve = .continuous
 
         highlightLayer.frame = bounds
-        highlightMask.frame = bounds
-        highlightMask.path = CGPath(
-            roundedRect: bounds.insetBy(dx: 1.0, dy: 1.0),
-            cornerWidth: max(0, cornerRadius - 1.0),
-            cornerHeight: max(0, cornerRadius - 1.0),
-            transform: nil
-        )
+        let innerRect = bounds.insetBy(dx: 1.0, dy: 1.0)
+        highlightMask.frame = innerRect
+        highlightMask.cornerRadius = max(0, cornerRadius - 1.0)
+        highlightMask.cornerCurve = .continuous
         CATransaction.commit()
     }
 }
@@ -219,6 +262,7 @@ final class IslandHostContainerView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
+        layer?.cornerCurve = .continuous
         layer?.backgroundColor = NSColor.clear.cgColor
 
         clipView.translatesAutoresizingMaskIntoConstraints = false
@@ -264,44 +308,36 @@ final class IslandHostContainerView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if isFloating {
+            let surface = IslandGlassPalette.surfaceColor(for: kind)
+            layer?.cornerRadius = cornerRadius
+            layer?.cornerCurve = .continuous
+            layer?.backgroundColor = surface.cgColor
+            layer?.masksToBounds = false
+            layer?.shadowColor = IslandGlassPalette.shadowColor.cgColor
+            layer?.shadowOpacity = 1.0
+            layer?.shadowRadius = ZedTheme.isDark ? 6 : 5
+            layer?.shadowOffset = CGSize(width: 0, height: -1.5)
+            layer?.shadowPath = nil
+
             clipView.layer?.cornerRadius = cornerRadius
             clipView.layer?.cornerCurve = .continuous
+            clipView.layer?.backgroundColor = NSColor.clear.cgColor
+
             rimView.cornerRadius = cornerRadius
             rimView.updatePalette()
             rimView.isHidden = false
             rimView.needsLayout = true
-
-            layer?.shadowColor = IslandGlassPalette.shadowColor.cgColor
-            layer?.shadowOpacity = 1.0
-            layer?.shadowRadius = ZedTheme.isDark ? 9 : 7
-            layer?.shadowOffset = CGSize(width: 0, height: -2)
         } else {
-            clipView.layer?.cornerRadius = 0
-            rimView.isHidden = true
+            layer?.cornerRadius = 0
+            layer?.backgroundColor = NSColor.clear.cgColor
             layer?.shadowOpacity = 0
             layer?.shadowPath = nil
+
+            clipView.layer?.cornerRadius = 0
+            clipView.layer?.backgroundColor = NSColor.clear.cgColor
+            rimView.isHidden = true
         }
         CATransaction.commit()
-        updateShadowPath()
-    }
-
-    override func layout() {
-        super.layout()
-        updateShadowPath()
-    }
-
-    private func updateShadowPath() {
-        guard isFloating, bounds.width > 1, bounds.height > 1 else {
-            layer?.shadowPath = nil
-            return
-        }
-        let path = CGPath(
-            roundedRect: bounds,
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
-        layer?.shadowPath = path
     }
 }
 
@@ -309,7 +345,7 @@ final class IslandHostContainerView: NSView {
 final class IslandWrapperViewController: NSViewController {
     let wrappedController: NSViewController
     let kind: IslandSurfaceKind
-    private var containerView: IslandHostContainerView!
+    private(set) var containerView: IslandHostContainerView!
 
     init(kind: IslandSurfaceKind, wrapping controller: NSViewController) {
         self.kind = kind
@@ -333,45 +369,252 @@ final class IslandWrapperViewController: NSViewController {
     }
 }
 
-// MARK: - Split View with Transparent Draggable Island Gap
+// MARK: - Unclipped Draggable Split Container (Real 10px / 6px Gaps & Unclipped Shadows)
 
 @MainActor
-final class FloatingAwareSplitView: NSSplitView {
+final class IslandDividerHandleView: NSView {
+    let isVerticalSplit: Bool // true = left|right divider, false = top|bottom divider
+    var isFloatingMode: Bool = false {
+        didSet { updateDividerColor() }
+    }
+    var onDragDelta: ((CGFloat) -> Void)?
+    var onDragBegan: (() -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    private var dragStartLocation: NSPoint?
+
+    init(isVerticalSplit: Bool) {
+        self.isVerticalSplit = isVerticalSplit
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        updateDividerColor()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateDividerColor() {
+        layer?.backgroundColor = (isFloatingMode ? NSColor.clear : ZedTheme.border).cgColor
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        let hitRect = bounds.insetBy(
+            dx: isVerticalSplit ? -2 : 0,
+            dy: isVerticalSplit ? 0 : -2
+        )
+        addCursorRect(hitRect, cursor: isVerticalSplit ? .resizeLeftRight : .resizeUpDown)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStartLocation = event.locationInWindow
+        onDragBegan?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStartLocation else { return }
+        let current = event.locationInWindow
+        let delta = isVerticalSplit ? (current.x - start.x) : (current.y - start.y)
+        onDragDelta?(delta)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartLocation = nil
+        onDragEnded?()
+    }
+}
+
+@MainActor
+final class IslandSplitContainerView: NSView {
+    enum Axis {
+        case horizontal // firstView = left (fixed/draggable), secondView = right (flex)
+        case vertical   // firstView = top (flex), secondView = bottom (fixed/draggable)
+    }
+
+    let axis: Axis
+    let firstView: NSView
+    let secondView: NSView
+    let dividerView: IslandDividerHandleView
+
     var isFloatingMode: Bool = false {
         didSet {
             if oldValue != isFloatingMode {
-                wantsLayer = true
-                layer?.backgroundColor = NSColor.clear.cgColor
-                layer?.masksToBounds = !isFloatingMode
-                adjustSubviews()
-                needsDisplay = true
+                dividerView.isFloatingMode = isFloatingMode
+                needsLayout = true
+                layoutSubtreeIfNeeded()
+                window?.invalidateCursorRects(for: dividerView)
             }
         }
     }
 
     var floatingSpacing: CGFloat = 10 {
         didSet {
-            if oldValue != floatingSpacing && isFloatingMode {
-                adjustSubviews()
-                needsDisplay = true
+            if oldValue != floatingSpacing {
+                needsLayout = true
+                if isFloatingMode {
+                    layoutSubtreeIfNeeded()
+                    window?.invalidateCursorRects(for: dividerView)
+                }
             }
         }
     }
 
-    override var dividerThickness: CGFloat {
+    var isFirstCollapsed: Bool = false {
+        didSet {
+            guard axis == .horizontal, oldValue != isFirstCollapsed else { return }
+            firstView.isHidden = isFirstCollapsed
+            dividerView.isHidden = isFirstCollapsed
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+            onCollapseStateChanged?()
+        }
+    }
+
+    var isSecondCollapsed: Bool = false {
+        didSet {
+            guard axis == .vertical, oldValue != isSecondCollapsed else { return }
+            secondView.isHidden = isSecondCollapsed
+            dividerView.isHidden = isSecondCollapsed
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+            onCollapseStateChanged?()
+        }
+    }
+
+    var firstMinThickness: CGFloat = 200
+    var firstMaxThickness: CGFloat = 440
+    var secondMinThickness: CGFloat = 140
+    var secondMaxThickness: CGFloat = 460
+    var firstPreferredThickness: CGFloat = 244 {
+        didSet { needsLayout = true }
+    }
+    var secondPreferredThickness: CGFloat = 210 {
+        didSet { needsLayout = true }
+    }
+
+    var onCollapseStateChanged: (() -> Void)?
+    private var dragStartThickness: CGFloat = 0
+
+    var dividerThickness: CGFloat {
         isFloatingMode ? floatingSpacing : 1
     }
 
-    override var dividerColor: NSColor {
+    var dividerColor: NSColor {
         isFloatingMode ? .clear : ZedTheme.border
     }
 
-    override func drawDivider(in rect: NSRect) {
-        if isFloatingMode {
-            return
+    init(axis: Axis, firstView: NSView, secondView: NSView) {
+        self.axis = axis
+        self.firstView = firstView
+        self.secondView = secondView
+        self.dividerView = IslandDividerHandleView(isVerticalSplit: axis == .horizontal)
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        addSubview(firstView)
+        addSubview(secondView)
+        addSubview(dividerView)
+
+        dividerView.onDragBegan = { [weak self] in
+            guard let self else { return }
+            self.dragStartThickness = self.axis == .horizontal ? self.firstView.frame.width : self.secondView.frame.height
         }
-        ZedTheme.border.setFill()
-        rect.fill()
+        dividerView.onDragDelta = { [weak self] delta in
+            guard let self else { return }
+            switch self.axis {
+            case .horizontal:
+                let maxAllowed = min(self.firstMaxThickness, max(self.firstMinThickness, self.bounds.width - self.dividerThickness - self.secondMinThickness))
+                let next = min(max(self.dragStartThickness + delta, self.firstMinThickness), maxAllowed)
+                self.firstPreferredThickness = round(next)
+                self.layoutSubtreeIfNeeded()
+            case .vertical:
+                // Dragging divider UP (positive delta in non-flipped AppKit coords) increases bottom panel height.
+                let maxAllowed = min(self.secondMaxThickness, max(self.secondMinThickness, self.bounds.height - self.dividerThickness - self.firstMinThickness))
+                let next = min(max(self.dragStartThickness + delta, self.secondMinThickness), maxAllowed)
+                self.secondPreferredThickness = round(next)
+                self.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
+        let gap = dividerThickness
+        switch axis {
+        case .horizontal:
+            if isFirstCollapsed {
+                firstView.isHidden = true
+                dividerView.isHidden = true
+                secondView.frame = bounds
+            } else {
+                firstView.isHidden = false
+                dividerView.isHidden = false
+                let maxFirst = max(firstMinThickness, w - gap - secondMinThickness)
+                let clampedFirst = min(max(firstPreferredThickness, firstMinThickness), min(firstMaxThickness, maxFirst))
+                let firstW = min(clampedFirst, max(0, w - gap))
+                firstView.frame = NSRect(x: 0, y: 0, width: firstW, height: h)
+                dividerView.frame = NSRect(x: firstW, y: 0, width: gap, height: h)
+                secondView.frame = NSRect(x: firstW + gap, y: 0, width: max(0, w - firstW - gap), height: h)
+            }
+        case .vertical:
+            if isSecondCollapsed {
+                secondView.isHidden = true
+                dividerView.isHidden = true
+                firstView.frame = bounds
+            } else {
+                secondView.isHidden = false
+                dividerView.isHidden = false
+                let maxSecond = max(secondMinThickness, h - gap - firstMinThickness)
+                let clampedSecond = min(max(secondPreferredThickness, secondMinThickness), min(secondMaxThickness, maxSecond))
+                let secondH = min(clampedSecond, max(0, h - gap))
+                // AppKit default non-flipped coordinates: y = 0 is bottom.
+                secondView.frame = NSRect(x: 0, y: 0, width: w, height: secondH)
+                dividerView.frame = NSRect(x: 0, y: secondH, width: w, height: gap)
+                firstView.frame = NSRect(x: 0, y: secondH + gap, width: w, height: max(0, h - secondH - gap))
+            }
+        }
+        window?.invalidateCursorRects(for: dividerView)
+    }
+
+    func refreshDividerAppearance() {
+        dividerView.updateDividerColor()
+    }
+}
+
+// MARK: - Preference Keys for Dynamic Header Measurement
+
+private struct LeftControlsWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct RightControlsWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct CapsuleMidXKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
     }
 }
 
@@ -382,24 +625,35 @@ struct FloatingTopHeaderBarView: View {
     @ObservedObject private var taskRunner: TaskRunnerState
     @ObservedObject private var navHistory: NavigationHistory
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject var chromeState: FloatingChromeState
     let isCompact: Bool
+    let isFullScreen: Bool
     let headerHeight: CGFloat
     let horizontalPadding: CGFloat
+    let controlsOffsetY: CGFloat
 
     @State private var isTaskMenuHovered = false
+    @State private var measuredLeftWidth: CGFloat = 156
+    @State private var measuredRightWidth: CGFloat = 296
 
     init(
         workspace: WorkspaceState,
+        chromeState: FloatingChromeState,
         isCompact: Bool,
+        isFullScreen: Bool,
         headerHeight: CGFloat,
-        horizontalPadding: CGFloat
+        horizontalPadding: CGFloat,
+        controlsOffsetY: CGFloat
     ) {
         self.workspace = workspace
+        self.chromeState = chromeState
         self.taskRunner = workspace.taskRunner
         self.navHistory = workspace.navigationHistory
         self.isCompact = isCompact
+        self.isFullScreen = isFullScreen
         self.headerHeight = headerHeight
         self.horizontalPadding = horizontalPadding
+        self.controlsOffsetY = controlsOffsetY
     }
 
     private var shouldShowWorktreeSelector: Bool {
@@ -410,7 +664,8 @@ struct FloatingTopHeaderBarView: View {
         let _ = themeManager.activeThemeCacheKey
         let _ = themeManager.windowLayoutStyle
         GeometryReader { geo in
-            let canCenterSymmetrically = geo.size.width >= 1180 && !isCompact
+            let sideClearance = max(measuredLeftWidth, measuredRightWidth) + horizontalPadding + 12
+            let canCenterSymmetrically = !isCompact && geo.size.width >= sideClearance * 2 + 280
             ZStack {
                 Color.clear
                 TitlebarWindowDragArea()
@@ -418,28 +673,87 @@ struct FloatingTopHeaderBarView: View {
                 if canCenterSymmetrically {
                     HStack(spacing: 8) {
                         leftControls
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: LeftControlsWidthKey.self, value: proxy.size.width)
+                                }
+                            )
                         Spacer(minLength: 8)
                         rightControls
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: RightControlsWidthKey.self, value: proxy.size.width)
+                                }
+                            )
                     }
                     .padding(.horizontal, horizontalPadding)
+                    .offset(y: controlsOffsetY)
 
                     dynamicCapsule
-                        .padding(.horizontal, 286)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: CapsuleMidXKey.self,
+                                    value: proxy.frame(in: .named("FloatingHeaderSpace")).midX
+                                )
+                            }
+                        )
+                        .padding(.horizontal, sideClearance)
+                        .offset(y: controlsOffsetY)
                 } else {
                     HStack(spacing: 8) {
                         leftControls
                             .layoutPriority(1)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: LeftControlsWidthKey.self, value: proxy.size.width)
+                                }
+                            )
                         Spacer(minLength: 4)
                         dynamicCapsule
                             .layoutPriority(0)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: CapsuleMidXKey.self,
+                                        value: proxy.frame(in: .named("FloatingHeaderSpace")).midX
+                                    )
+                                }
+                            )
                         Spacer(minLength: 4)
                         rightControls
                             .layoutPriority(1)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: RightControlsWidthKey.self, value: proxy.size.width)
+                                }
+                            )
                     }
                     .padding(.horizontal, horizontalPadding)
+                    .offset(y: controlsOffsetY)
                 }
             }
+            .coordinateSpace(name: "FloatingHeaderSpace")
             .frame(width: geo.size.width, height: headerHeight)
+            .onPreferenceChange(LeftControlsWidthKey.self) { value in
+                if value > 0, abs(value - measuredLeftWidth) > 0.5 {
+                    measuredLeftWidth = value
+                }
+            }
+            .onPreferenceChange(RightControlsWidthKey.self) { value in
+                if value > 0, abs(value - measuredRightWidth) > 0.5 {
+                    measuredRightWidth = value
+                }
+            }
+            .onPreferenceChange(CapsuleMidXKey.self) { midX in
+                guard midX > 0 else { return }
+                if let current = chromeState.capsuleMidX, abs(current - midX) <= 0.5 {
+                    return
+                }
+                DispatchQueue.main.async {
+                    chromeState.capsuleMidX = midX
+                }
+            }
         }
         .frame(height: headerHeight)
         .ignoresSafeArea()
@@ -447,9 +761,11 @@ struct FloatingTopHeaderBarView: View {
 
     private var leftControls: some View {
         HStack(spacing: 5) {
-            // Reserve space for native macOS traffic lights sitting directly on the glass backdrop
-            Color.clear
-                .frame(width: max(62, 72 - horizontalPadding), height: 1)
+            if !isFullScreen {
+                // Reserve space for native macOS traffic lights sitting directly on the glass backdrop
+                Color.clear
+                    .frame(width: max(66, 78 - horizontalPadding), height: 1)
+            }
 
             FloatingCapsuleIconButton(
                 icon: "sidebar.left",
@@ -545,10 +861,10 @@ struct FloatingTopHeaderBarView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(Color(nsColor: ZedTheme.function).opacity(0.9))
+                            .foregroundColor(Color(nsColor: ZedTheme.function).opacity(0.95))
                         Text(workspace.gitBranch)
                             .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
-                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText).opacity(0.88))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -556,7 +872,7 @@ struct FloatingTopHeaderBarView: View {
 
                 if workspace.gitAheadCount > 0 || workspace.gitBehindCount > 0 {
                     Button {
-                        workspace.onSelectSidebarModeAction?(.git)
+                        workspace.ensureGitPanelVisible()
                     } label: {
                         HStack(spacing: 3) {
                             if workspace.gitAheadCount > 0 {
@@ -630,26 +946,24 @@ struct FloatingTopHeaderBarView: View {
             Button {
                 workspace.toggleOverlay(.commandPalette)
             } label: {
-                HStack(spacing: 3) {
-                    Text("⌘⇧P")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                }
-                .foregroundColor(Color(nsColor: workspace.activeOverlay == .commandPalette ? ZedTheme.function : ZedTheme.secondaryText))
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 2.5)
-                .background(
-                    Capsule().fill(
-                        Color(nsColor: workspace.activeOverlay == .commandPalette
-                            ? IslandGlassPalette.accentSoftFill
-                            : IslandGlassPalette.softPillFill)
+                Text("⌘⇧P")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color(nsColor: workspace.activeOverlay == .commandPalette ? ZedTheme.function : ZedTheme.secondaryText))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule().fill(
+                            Color(nsColor: workspace.activeOverlay == .commandPalette
+                                ? IslandGlassPalette.accentSoftFill
+                                : IslandGlassPalette.softPillFill)
+                        )
                     )
-                )
             }
             .buttonStyle(.plain)
             .help(L10n("commandPalette.help"))
         }
         .padding(.horizontal, 8)
-        .frame(height: isCompact ? 26 : 29)
+        .frame(height: isCompact ? 26 : 28)
         .background(
             Capsule()
                 .fill(Color(nsColor: IslandGlassPalette.capsuleFill))
@@ -669,9 +983,9 @@ struct FloatingTopHeaderBarView: View {
                 )
         )
         .shadow(
-            color: Color(nsColor: IslandGlassPalette.shadowColor).opacity(0.65),
-            radius: 7,
-            y: 2
+            color: Color(nsColor: IslandGlassPalette.shadowColor).opacity(0.6),
+            radius: 5,
+            y: 1.5
         )
     }
 
@@ -716,7 +1030,7 @@ struct FloatingTopHeaderBarView: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .bold))
-                            .foregroundColor(Color(nsColor: isTaskMenuHovered ? ZedTheme.primaryText : ZedTheme.mutedText))
+                            .foregroundColor(Color(nsColor: isTaskMenuHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
                             .frame(width: 18, height: 22)
                     }
                     .menuStyle(.borderlessButton)
@@ -811,18 +1125,7 @@ private struct FloatingAICommitCapsuleButton: View {
         let _ = themeManager.activeThemeCacheKey
         let isGenerating = gitDraft.isGeneratingCommitMessage
         Button {
-            workspace.sidebarMode = .git
-            workspace.gitPanelTab = .changes
-            if !workspace.isSidebarVisible {
-                workspace.onSelectSidebarModeAction?(.git)
-            } else {
-                workspace.refreshGitMetadata()
-            }
-            if !isGenerating,
-               !workspace.gitChanges.isEmpty,
-               gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                workspace.generateDraftCommitMessage()
-            }
+            workspace.triggerAICommitDraftFromHeader()
         } label: {
             HStack(spacing: 4.5) {
                 if isGenerating {
@@ -832,32 +1135,34 @@ private struct FloatingAICommitCapsuleButton: View {
                 } else {
                     Image(systemName: "sparkles")
                         .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: IslandGlassPalette.aiAccentTint))
                 }
                 if showTitle {
                     Text(L10n("floating.aiCommit"))
                         .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                         .lineLimit(1)
                 }
             }
-            .foregroundColor(Color(nsColor: IslandGlassPalette.aiAccentTint))
             .padding(.horizontal, showTitle ? 9.5 : 7.5)
             .frame(height: 27)
             .background(
                 Capsule().fill(
-                    Color(nsColor: isHovered
-                        ? IslandGlassPalette.aiAccentSoftFill.withAlphaComponent(ZedTheme.isDark ? 0.28 : 0.22)
+                    Color(nsColor: isHovered && !isGenerating
+                        ? ((ZedTheme.isDark ? ZedTheme.activeTabBackground : ZedTheme.background).blended(withFraction: 0.20, of: IslandGlassPalette.aiAccentTint)?.withAlphaComponent(ZedTheme.isDark ? 0.84 : 0.90) ?? IslandGlassPalette.capsuleFill)
                         : IslandGlassPalette.capsuleFill)
                 )
             )
             .overlay(
                 Capsule().stroke(
-                    Color(nsColor: IslandGlassPalette.aiAccentTint.withAlphaComponent(isHovered ? 0.45 : 0.24)),
+                    Color(nsColor: IslandGlassPalette.aiAccentTint.withAlphaComponent(isHovered || isGenerating ? 0.55 : 0.34)),
                     lineWidth: 1
                 )
             )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .disabled(isGenerating)
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: isHovered)
         .help(L10n("floating.aiCommitHelp"))
@@ -877,27 +1182,29 @@ private struct FloatingActionCapsuleButton: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
-        let fg: NSColor = isActive
+        let iconColor: NSColor = isActive
             ? (activeColor ?? ZedTheme.primaryText)
             : (isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText)
+        let labelColor: NSColor = isActive || isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText
         let bg: NSColor = isActive
-            ? IslandGlassPalette.accentSoftFill
-            : (isHovered ? IslandGlassPalette.softPillHoverFill : IslandGlassPalette.capsuleFill)
+            ? IslandGlassPalette.activeCapsuleFill
+            : (isHovered ? (IslandGlassPalette.capsuleFill.blended(withFraction: 0.14, of: ZedTheme.primaryText)?.withAlphaComponent(ZedTheme.isDark ? 0.84 : 0.90) ?? IslandGlassPalette.capsuleFill) : IslandGlassPalette.capsuleFill)
         let stroke: NSColor = isActive
-            ? (activeColor ?? ZedTheme.cursor).withAlphaComponent(0.38)
+            ? (activeColor ?? ZedTheme.cursor).withAlphaComponent(0.55)
             : IslandGlassPalette.rimStroke
 
         Button(action: action) {
             HStack(spacing: 4.5) {
                 Image(systemName: icon)
                     .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(Color(nsColor: iconColor))
                 if let title {
                     Text(title)
                         .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: labelColor))
                         .lineLimit(1)
                 }
             }
-            .foregroundColor(Color(nsColor: fg))
             .padding(.horizontal, title == nil ? 7.5 : 9.5)
             .frame(height: 27)
             .background(Capsule().fill(Color(nsColor: bg)))
@@ -928,15 +1235,15 @@ private struct FloatingCapsuleIconButton: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         let fg: NSColor = {
-            if isDisabled { return ZedTheme.mutedText.withAlphaComponent(0.38) }
+            if isDisabled { return ZedTheme.mutedText.withAlphaComponent(0.55) }
             if isActive { return accentColor ?? ZedTheme.primaryText }
             if isHovered { return ZedTheme.primaryText }
             return ZedTheme.secondaryText
         }()
         let bg: NSColor = {
-            if isDisabled { return showSurface ? IslandGlassPalette.capsuleFill.withAlphaComponent(0.5) : .clear }
-            if isActive { return IslandGlassPalette.accentSoftFill }
-            if isHovered { return IslandGlassPalette.softPillHoverFill }
+            if isDisabled { return showSurface ? IslandGlassPalette.capsuleFill.withAlphaComponent(0.6) : .clear }
+            if isActive { return IslandGlassPalette.activeCapsuleFill }
+            if isHovered { return showSurface ? ((ZedTheme.isDark ? ZedTheme.activeTabBackground : ZedTheme.background).blended(withFraction: 0.14, of: ZedTheme.primaryText)?.withAlphaComponent(ZedTheme.isDark ? 0.84 : 0.90) ?? IslandGlassPalette.capsuleFill) : IslandGlassPalette.softPillHoverFill }
             return showSurface ? IslandGlassPalette.capsuleFill : .clear
         }()
 
@@ -949,7 +1256,7 @@ private struct FloatingCapsuleIconButton: View {
                 .overlay(
                     Circle().stroke(
                         Color(nsColor: showSurface
-                            ? (isActive ? (accentColor ?? ZedTheme.cursor).withAlphaComponent(0.35) : IslandGlassPalette.rimStroke)
+                            ? (isActive ? (accentColor ?? ZedTheme.cursor).withAlphaComponent(0.55) : IslandGlassPalette.rimStroke)
                             : .clear),
                         lineWidth: 1
                     )

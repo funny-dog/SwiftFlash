@@ -1666,9 +1666,12 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
                 }
                 self.needsDisplay = true
             }
-        syncGridSizeToBounds()
-        let (cols, rows) = computedGridDimensions()
-        session.startIfNeeded(cols: cols, rows: rows)
+        DispatchQueue.main.async { [weak self, weak session] in
+            guard let self, let session, self.session === session else { return }
+            self.syncGridSizeToBounds()
+            let (cols, rows) = self.computedGridDimensions()
+            session.startIfNeeded(cols: cols, rows: rows)
+        }
         needsDisplay = true
     }
 
@@ -1701,7 +1704,13 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         guard bounds.width > 40, bounds.height > 30, let session else { return }
         let (cols, rows) = computedGridDimensions()
         if cols != session.emulator.cols || rows != session.emulator.rows {
-            session.resize(cols: cols, rows: rows)
+            DispatchQueue.main.async { [weak self, weak session] in
+                guard let self, let session, self.session === session else { return }
+                let (latestCols, latestRows) = self.computedGridDimensions()
+                if latestCols != session.emulator.cols || latestRows != session.emulator.rows {
+                    session.resize(cols: latestCols, rows: latestRows)
+                }
+            }
         }
     }
 
@@ -2028,9 +2037,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        if ThemeManager.shared.windowLayoutStyle == .floatingIslands {
-            ctx.clear(dirtyRect)
-        } else {
+        if ThemeManager.shared.windowLayoutStyle != .floatingIslands {
             let bgColor = ZedTheme.sidebarBackground
             bgColor.setFill()
             dirtyRect.fill()
