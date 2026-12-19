@@ -1454,6 +1454,8 @@ extension WorkspaceState {
         gitDraftGeneration &+= 1
         let expectedDraftGen = gitDraftGeneration
         let stagedOnly = !stagedItems.isEmpty
+        let commitStyle = CommitMessageSettingsStore.shared.commitStyle
+        let customPrompt = CommitMessageSettingsStore.shared.customPrompt
         let preferredLocale = LocalizationManager.shared.loadedLanguagePluginID.lowercased().contains("zh")
             ? "zh-CN"
             : "en"
@@ -1470,7 +1472,9 @@ extension WorkspaceState {
                 let generated = try await CommitMessageGenerator.generate(
                     config: config,
                     diffContext: diffContext,
-                    preferredLocale: preferredLocale
+                    preferredLocale: preferredLocale,
+                    style: commitStyle,
+                    customPrompt: customPrompt
                 )
                 await MainActor.run { [weak self] in
                     guard let self,

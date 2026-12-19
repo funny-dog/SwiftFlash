@@ -91,6 +91,13 @@ enum CommitMessageSourceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum CommitMessageStyle: String, CaseIterable, Identifiable, Sendable {
+    case concise
+    case detailed
+
+    var id: String { rawValue }
+}
+
 struct CommitMessageProfile: Codable, Equatable, Sendable {
     var apiURL: String
     var model: String
@@ -193,6 +200,8 @@ final class CommitMessageSettingsStore: ObservableObject {
     private enum Keys {
         static let activeSource = "swiftflash.commitAI.activeSource"
         static let profiles = "swiftflash.commitAI.profiles"
+        static let style = "swiftflash.commitAI.style"
+        static let customPrompt = "swiftflash.commitAI.customPrompt"
         // Legacy flat keys migrated once into `profiles`.
         static let legacyCustomAPIURL = "swiftflash.commitAI.customAPIURL"
         static let legacyCustomModel = "swiftflash.commitAI.customModel"
@@ -205,6 +214,18 @@ final class CommitMessageSettingsStore: ObservableObject {
     @Published private(set) var activeSource: CommitMessageSourceMode {
         didSet {
             userDefaults.set(activeSource.rawValue, forKey: Keys.activeSource)
+        }
+    }
+
+    @Published var commitStyle: CommitMessageStyle {
+        didSet {
+            userDefaults.set(commitStyle.rawValue, forKey: Keys.style)
+        }
+    }
+
+    @Published var customPrompt: String {
+        didSet {
+            userDefaults.set(customPrompt, forKey: Keys.customPrompt)
         }
     }
 
@@ -289,6 +310,9 @@ final class CommitMessageSettingsStore: ObservableObject {
 
         self.profiles = loadedProfiles
         self.activeSource = initialSource
+        self.commitStyle = userDefaults.string(forKey: Keys.style)
+            .flatMap(CommitMessageStyle.init(rawValue:)) ?? .concise
+        self.customPrompt = userDefaults.string(forKey: Keys.customPrompt) ?? ""
         if didMigrateLegacy {
             // `didSet` does not fire during `init`, so persist migrated state and clear legacy keys explicitly.
             userDefaults.set(initialSource.rawValue, forKey: Keys.activeSource)
@@ -947,10 +971,48 @@ enum CommitMessageGenerator {
         }
     }
 
+    static func defaultSystemPrompt(
+        for style: CommitMessageStyle,
+        preferredLocale: String
+    ) -> String {
+        let fallbackLanguage = preferredLocale.lowercased().hasPrefix("zh") ? "Simplified Chinese" : "English"
+        switch style {
+        case .concise:
+            return """
+            You write ultra-concise git commit subjects following Conventional Commits (e.g. feat:, fix:, refactor:, chore:, docs:, style:, test:).
+            Match the language style of the repository's recent commit subjects; if none exist, write in \(fallbackLanguage).
+            Output a single line only: no body, no bullet points, no file lists, and no trailing period.
+            Aim for under 50 characters in English (or ~24 Chinese characters); summarize the main intent, not implementation details.
+            Output only the commit message text with no Markdown code fences, surrounding quotes, or extra commentary.
+            """
+        case .detailed:
+            return """
+            You write concise, accurate git commit messages following Conventional Commits (e.g. feat:, fix:, refactor:, chore:, docs:, style:, test:).
+            Match the language style of the repository's recent commit subjects; if none exist, write in \(fallbackLanguage).
+            Keep the subject line under 72 characters. For multi-part changes, add a blank line followed by 2-4 brief bullet points.
+            Output only the commit message text with no Markdown code fences, surrounding quotes, or extra commentary.
+            """
+        }
+    }
+
+    static func resolveSystemPrompt(
+        style: CommitMessageStyle,
+        customPrompt: String,
+        preferredLocale: String
+    ) -> String {
+        let trimmed = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        return defaultSystemPrompt(for: style, preferredLocale: preferredLocale)
+    }
+
     static func generate(
         config: CommitMessageAIConfig,
         diffContext: String,
-        preferredLocale: String
+        preferredLocale: String,
+        style: CommitMessageStyle = .concise,
+        customPrompt: String = ""
     ) async throws -> String {
         guard let endpointURL = completionsEndpointURL(from: config.apiURL) else {
             throw CommitMessageGeneratorError.invalidEndpointURL
@@ -974,13 +1036,11 @@ enum CommitMessageGenerator {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let fallbackLanguage = preferredLocale.lowercased().hasPrefix("zh") ? "Simplified Chinese" : "English"
-        let systemPrompt = """
-        You write concise, accurate git commit messages following Conventional Commits (e.g. feat:, fix:, refactor:, chore:, docs:, style:, test:).
-        Match the language style of the repository's recent commit subjects; if none exist, write in \(fallbackLanguage).
-        Keep the subject line under 72 characters. For multi-part changes, add a blank line followed by 2-4 brief bullet points.
-        Output only the commit message text with no Markdown code fences, surrounding quotes, or extra commentary.
-        """
+        let systemPrompt = resolveSystemPrompt(
+            style: style,
+            customPrompt: customPrompt,
+            preferredLocale: preferredLocale
+        )
 
         let body: [String: Any] = [
             "model": config.model,

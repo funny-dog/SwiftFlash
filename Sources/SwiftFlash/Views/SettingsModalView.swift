@@ -1281,6 +1281,111 @@ struct ThemeAndFontSettingsModalView: View {
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     .padding(.horizontal, 4)
             }
+
+            commitAIPromptSection
+        }
+    }
+
+    private var commitAIPromptSection: some View {
+        let preferredLocale = LocalizationManager.shared.loadedLanguagePluginID.lowercased().contains("zh")
+            ? "zh-CN"
+            : "en"
+        let hasCustomPrompt = !commitSettings.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let trailingActions = AnyView(
+            HStack(spacing: 6) {
+                SettingsSmallActionButton(title: L10n("settings.commitAI.insertDefaultPrompt"), systemImage: nil) {
+                    commitSettings.customPrompt = CommitMessageGenerator.defaultSystemPrompt(
+                        for: commitSettings.commitStyle,
+                        preferredLocale: preferredLocale
+                    )
+                }
+                SettingsSmallActionButton(title: L10n("common.reset"), systemImage: nil) {
+                    commitSettings.customPrompt = ""
+                }
+                .disabled(!hasCustomPrompt && commitSettings.customPrompt.isEmpty)
+            }
+        )
+
+        return SettingsSection(L10n("settings.commitAI.promptSection"), trailing: trailingActions) {
+            SettingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Text(L10n("settings.commitAI.styleLabel"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .frame(width: 140, alignment: .leading)
+                        HStack(spacing: 6) {
+                            ForEach(CommitMessageStyle.allCases) { style in
+                                let label = style == .concise
+                                    ? L10n("settings.commitAI.styleConcise")
+                                    : L10n("settings.commitAI.styleDetailed")
+                                fontChip(title: label, isSelected: commitSettings.commitStyle == style) {
+                                    commitSettings.commitStyle = style
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                    Text(
+                        commitSettings.commitStyle == .concise
+                            ? L10n("settings.commitAI.styleConciseDesc")
+                            : L10n("settings.commitAI.styleDetailedDesc")
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .padding(.leading, 150)
+                }
+                .padding(16)
+
+                SettingsDivider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(L10n("settings.commitAI.customPrompt"))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        Spacer()
+                        Text(
+                            hasCustomPrompt
+                                ? L10n("settings.commitAI.customPromptActive")
+                                : L10n("settings.commitAI.customPromptDefault")
+                        )
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(Color(nsColor: hasCustomPrompt ? SettingsPalette.accentText : ZedTheme.mutedText))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule().fill(Color(nsColor: hasCustomPrompt ? SettingsPalette.selectionFill : SettingsPalette.hover))
+                        )
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $commitSettings.customPrompt)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            .scrollContentBackground(.hidden)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .frame(minHeight: 96, maxHeight: 140)
+                        if commitSettings.customPrompt.isEmpty {
+                            Text(L10n("settings.commitAI.customPromptPlaceholder"))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(nsColor: SettingsPalette.field)))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color(nsColor: SettingsPalette.fieldBorder), lineWidth: 1))
+
+                    Text(L10n("settings.commitAI.customPromptNote"))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                }
+                .padding(16)
+            }
         }
     }
 

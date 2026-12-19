@@ -284,4 +284,54 @@ final class CommitMessageGeneratorTests: XCTestCase {
         store.activeModel = ""
         XCTAssertNil(store.resolvedConfig())
     }
+
+    @MainActor
+    func testPromptStyleAndCustomPromptResolutionAndPersistence() {
+        let conciseZh = CommitMessageGenerator.defaultSystemPrompt(for: .concise, preferredLocale: "zh-CN")
+        let conciseEn = CommitMessageGenerator.defaultSystemPrompt(for: .concise, preferredLocale: "en")
+        let detailedEn = CommitMessageGenerator.defaultSystemPrompt(for: .detailed, preferredLocale: "en")
+
+        XCTAssertTrue(conciseZh.contains("Simplified Chinese"))
+        XCTAssertTrue(conciseZh.contains("single line only"))
+        XCTAssertTrue(conciseEn.contains("English"))
+        XCTAssertTrue(detailedEn.contains("2-4 brief bullet points"))
+
+        XCTAssertEqual(
+            CommitMessageGenerator.resolveSystemPrompt(style: .concise, customPrompt: "   \n  ", preferredLocale: "zh-CN"),
+            conciseZh
+        )
+        XCTAssertEqual(
+            CommitMessageGenerator.resolveSystemPrompt(style: .detailed, customPrompt: "", preferredLocale: "en"),
+            detailedEn
+        )
+        XCTAssertEqual(
+            CommitMessageGenerator.resolveSystemPrompt(
+                style: .concise,
+                customPrompt: "  Always output one Chinese sentence without prefix.  \n",
+                preferredLocale: "zh-CN"
+            ),
+            "Always output one Chinese sentence without prefix."
+        )
+
+        let suite = "swiftflash.tests.commitAI.prompt.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            return XCTFail("Failed to create isolated defaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = CommitMessageSettingsStore(userDefaults: defaults, usesSystemKeychain: false)
+        XCTAssertEqual(store.commitStyle, .concise)
+        XCTAssertEqual(store.customPrompt, "")
+
+        store.commitStyle = .detailed
+        store.customPrompt = "feat/fix only, max 20 chars"
+        store.selectSource(.deepSeek)
+        store.selectSource(.openAI)
+        XCTAssertEqual(store.commitStyle, .detailed)
+        XCTAssertEqual(store.customPrompt, "feat/fix only, max 20 chars")
+
+        let reloaded = CommitMessageSettingsStore(userDefaults: defaults, usesSystemKeychain: false)
+        XCTAssertEqual(reloaded.commitStyle, .detailed)
+        XCTAssertEqual(reloaded.customPrompt, "feat/fix only, max 20 chars")
+    }
 }
