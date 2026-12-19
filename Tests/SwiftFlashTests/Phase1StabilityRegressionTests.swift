@@ -17,7 +17,6 @@ final class Phase1StabilityRegressionTests: XCTestCase {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
         }
         createdSuites.removeAll()
-        try await super.tearDown()
     }
 
     private func makeTempDir(_ prefix: String) throws -> URL {
