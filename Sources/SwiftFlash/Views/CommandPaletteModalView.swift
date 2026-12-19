@@ -23,6 +23,7 @@ struct CommandPaletteModalView: View {
 
     private var allCommands: [PaletteCommand] {
         [
+            PaletteCommand(id: "file.compare", title: L10n("compare.title"), category: "File", shortcut: "", icon: "arrow.left.arrow.right", keywords: "compare files diff") { workspace.chooseFilesToCompare() },
             PaletteCommand(id: "file.open", title: L10n("file.open"), category: "File", shortcut: "⌘O", icon: "doc", keywords: "open files folder") { workspace.openFilesPanel() },
             PaletteCommand(id: "file.saveAs", title: L10n("file.saveAs"), category: "File", shortcut: "⌘⇧S", icon: "square.and.arrow.down", keywords: "save as") { workspace.saveAs() },
             PaletteCommand(id: "file.saveAll", title: L10n("file.saveAll"), category: "File", shortcut: "⌥⌘S", icon: "square.stack", keywords: "save all") { Task { await workspace.saveAll() } },

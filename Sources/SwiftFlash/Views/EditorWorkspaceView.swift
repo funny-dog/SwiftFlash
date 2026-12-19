@@ -127,6 +127,7 @@ struct EditorWorkspaceView: View {
                         if let url = tab.url {
                             Divider()
                             if tab.virtualKey == nil {
+                                CompareFileMenu(workspace: workspace, url: url)
                                 Button(L10n("history.title")) { workspace.showFileHistory(for: tab) }
                             }
                             Button(L10n("file.revert")) { workspace.revertFile(tab) }
@@ -717,5 +718,22 @@ private struct TabItemView: View {
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: isHovered)
         .onTapGesture(perform: onSelect)
+    }
+}
+
+struct CompareFileMenu: View {
+    let workspace: WorkspaceState
+    let url: URL
+
+    var body: some View {
+        Menu(L10n("compare.with")) {
+            Button(L10n("compare.pick")) { workspace.chooseFilesToCompare(first: url) }
+            Divider()
+            ForEach(workspace.openTabs) { tab in
+                if let other = tab.url, tab.virtualKey == nil, other != url {
+                    Button(workspace.tabLabel(tab)) { workspace.compareFiles(url, other) }
+                }
+            }
+        }
     }
 }

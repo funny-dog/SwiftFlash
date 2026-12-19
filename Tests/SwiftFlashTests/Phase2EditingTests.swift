@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import SwiftFlash
 
@@ -23,6 +24,138 @@ final class Phase2EditingTests: XCTestCase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    func testCompareFilesUsesUnsavedBuffersOutsideGit() async throws {
+        let left = try write("a/同名.txt", "original\n")
+        let right = try write("b/同名.txt", "disk\n")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: left)
+        ws.updateActiveTabContent("-- old\n")
+        ws.openFile(url: right)
+        ws.updateActiveTabContent("++ b/new\n")
+        await ws.compareFiles(left, right).value
+        let key = try XCTUnwrap(ws.focusedTab?.virtualKey)
+        let ctx = try XCTUnwrap(ws.gitWorkflow.diffSessionsByKey[key])
+        XCTAssertEqual(ctx.displayMode, .sideBySide)
+        XCTAssertEqual(ctx.origin, .files(left, right))
+        XCTAssertNil(ctx.parsed.relativePath)
+        XCTAssertEqual(ctx.parsed.rows.last?.oldText, "-- old")
+        XCTAssertEqual(ctx.parsed.rows.last?.newText, "++ b/new")
+        XCTAssertEqual(ws.openTabs.filter(\.isDirty).count, 2)
+        XCTAssertEqual(try String(contentsOf: left, encoding: .utf8), "original\n")
+        XCTAssertEqual(try String(contentsOf: right, encoding: .utf8), "disk\n")
+        ws.setDiffDisplayMode(key: key, mode: .unified)
+        await ws.compareFiles(left, right).value
+        XCTAssertEqual(ws.openTabs.count, 3)
+        XCTAssertEqual(ws.gitWorkflow.diffSessionsByKey[key]?.displayMode, .unified)
+    }
+
+    func testCompareDiskFilesDecodesTextAndHandlesWhitespaceAndBinary() async throws {
+        let left = try write("left.txt", "你好 A\n")
+        let right = try write("right.txt")
+        try "你好  A\n".write(to: right, atomically: true, encoding: .utf16)
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        await ws.compareFiles(left, right).value
+        let key = try XCTUnwrap(ws.focusedTab?.virtualKey)
+        XCTAssertEqual(ws.gitWorkflow.diffSessionsByKey[key]?.parsed.rows.last?.newText, "你好  A")
+        ws.reloadDiffSession(key: key, ignoreWhitespace: true)
+        await ws.gitWorkflow.comparisonTask?.value
+        XCTAssertEqual(ws.gitWorkflow.diffSessionsByKey[key]?.parsed.rawUnifiedDiff, "")
+        let binary = try write("binary", "a\u{0}b")
+        await ws.compareFiles(left, binary).value
+        XCTAssertEqual(ws.openTabs.count, 1)
+        XCTAssertEqual(ws.statusMessage, L10n("compare.failed"))
+    }
+
+    func testFileDiffCapsLongLinesAndKeepsUnifiedContent() async throws {
+        let line = String(repeating: "abc", count: 1600)
+        let left = try write("before", "first\r\n\(line)\r\n")
+        let right = try write("after", "first\r\nchanged\r\n")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        await ws.compareFiles(left, right).value
+        let parsed = try XCTUnwrap(ws.gitWorkflow.diffSessionsByKey.values.first?.parsed)
+        XCTAssertTrue(parsed.isTruncatedForPerformance)
+        XCTAssertTrue(parsed.rawUnifiedDiff.contains(line))
+        XCTAssertEqual(parsed.rows.last?.newLineNumber, 2)
+        XCTAssertTrue(parsed.rows.last?.oldText.hasSuffix("…") == true)
+    }
+
+    func testDiffColumnsScrollIndependentlyAndKeepRowsAligned() async throws {
+        let link = DiffScrollLink()
+        let rows = (0..<80).map { index in
+            GitSideBySideRow(id: index, oldLineNumber: index, oldText: String(repeating: "a", count: 100),
+                             oldKind: .deleted, newLineNumber: index, newText: String(repeating: "b", count: 150),
+                             newKind: .added)
+        }
+        let host = NSHostingView(rootView: HStack(spacing: 0) {
+            ForEach([true, false], id: \.self) { left in
+                DiffColumn(rows: rows, left: left, font: .system(size: 13, design: .monospaced),
+                           rowHeight: 20, link: link) { _ in }
+            }
+        })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 300),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        func scrolls(_ view: NSView) -> [NSScrollView] {
+            if let scroll = view as? NSScrollView { return [scroll] }
+            return view.subviews.flatMap { scrolls($0) }
+        }
+        for _ in 0..<4 {
+            host.layoutSubtreeIfNeeded()
+            await Task.yield()
+        }
+        let columns = scrolls(host)
+        XCTAssertEqual(columns.count, 2)
+        guard columns.count == 2 else { return }
+        for column in columns {
+            XCTAssertTrue(column.horizontalScroller?.isEnabled == true)
+            XCTAssertFalse(column.autohidesScrollers)
+            XCTAssertEqual(column.scrollerStyle, .legacy)
+        }
+        let left = columns[0].contentView, right = columns[1].contentView
+        left.scroll(to: NSPoint(x: 120, y: 150))
+        XCTAssertEqual(right.bounds.origin, NSPoint(x: 0, y: 150))
+        right.scroll(to: NSPoint(x: 70, y: 280))
+        XCTAssertEqual(left.bounds.origin, NSPoint(x: 120, y: 280))
+        link.scroll(to: 500)
+        XCTAssertEqual(left.bounds.origin, NSPoint(x: 120, y: 500))
+        XCTAssertEqual(right.bounds.origin, NSPoint(x: 70, y: 500))
+    }
+
+    func testSplitHorizontalScrollersAndWrap() throws {
+        let url = try write("long.txt", String(repeating: "wide ", count: 100))
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: url)
+        ws.toggleSplitEditor()
+        let left = HighPerformanceEditorContainerView(workspace: ws, pane: .primary)
+        let right = HighPerformanceEditorContainerView(workspace: ws, pane: .secondary)
+        defer { left.teardown(); right.teardown() }
+        for editor in [left, right] {
+            editor.frame = NSRect(x: 0, y: 0, width: 350, height: 240)
+            editor.layoutSubtreeIfNeeded()
+            editor.syncWithTab(ws.focusedTab)
+            editor.textView.layoutManager.layoutLines()
+            editor.textView.updateFrameIfNeeded()
+            XCTAssertTrue(editor.scrollView.hasHorizontalScroller)
+            XCTAssertEqual(editor.scrollView.scrollerStyle, .legacy)
+            XCTAssertGreaterThan(editor.textView.frame.width, editor.scrollView.contentSize.width)
+            editor.scrollView.reflectScrolledClipView(editor.scrollView.contentView)
+            XCTAssertTrue(editor.scrollView.horizontalScroller?.isEnabled == true)
+        }
+        left.scrollView.contentView.scroll(to: NSPoint(x: 40, y: 0))
+        XCTAssertGreaterThan(left.scrollView.documentVisibleRect.minX, 0)
+        XCTAssertEqual(right.scrollView.documentVisibleRect.minX, 0)
+        try write(".swiftflash/settings.json", #"{"wordWrap":true}"#)
+        ws.projectSettingsCache.invalidate()
+        left.syncWithTab(ws.activeTab)
+        XCTAssertFalse(left.scrollView.hasHorizontalScroller)
+        XCTAssertEqual(left.scrollView.documentVisibleRect.minX, 0)
     }
 
     func testSaveAsPreservesSourceAndRejectsOpenDestination() throws {

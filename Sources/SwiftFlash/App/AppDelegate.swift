@@ -626,6 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc private func openFilesAction(_ sender: Any?) { activeWorkspace?.openFilesPanel() }
+    @objc private func compareFilesAction(_ sender: Any?) { activeWorkspace?.chooseFilesToCompare() }
     @objc private func saveAsAction(_ sender: Any?) { activeWorkspace?.saveAs() }
     @objc private func saveAllAction(_ sender: Any?) {
         guard let ws = activeWorkspace else { return }
@@ -987,6 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         fileMenu.addItem(makeItem(L10n("menu.file.new"), action: #selector(newFileAction(_:)), key: "n"))
         fileMenu.addItem(makeItem(L10n("menu.file.newWindow"), action: #selector(newWindowAction(_:)), key: "N"))
         fileMenu.addItem(makeItem(L10n("file.open"), action: #selector(openFilesAction(_:)), key: "o"))
+        fileMenu.addItem(makeItem(L10n("compare.title"), action: #selector(compareFilesAction(_:)), key: ""))
         fileMenu.addItem(makeItem(L10n("menu.file.openFolder"), action: #selector(openFolderAction(_:)), key: ""))
         let recent = NSMenu(title: L10n("file.recent"))
         recent.delegate = self

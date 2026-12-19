@@ -443,7 +443,7 @@ extension WorkspaceState {
                 let ctx = GitDiffSessionContext(
                     key: key,
                     title: title,
-                    source: source,
+                    origin: .git(source),
                     displayMode: mode,
                     ignoreWhitespace: ignoreWhitespace,
                     parsed: parsed,
@@ -457,13 +457,13 @@ extension WorkspaceState {
 
     func reloadDiffSession(key: String, ignoreWhitespace: Bool) {
         guard let existing = gitWorkflow.diffSessionsByKey[key] else { return }
-        openStructuredDiffTab(
-            key: key,
-            title: existing.title,
-            source: existing.source,
-            ignoreWhitespace: ignoreWhitespace,
-            preferredMode: existing.displayMode
-        )
+        switch existing.origin {
+        case .git(let source):
+            openStructuredDiffTab(key: key, title: existing.title, source: source,
+                                  ignoreWhitespace: ignoreWhitespace, preferredMode: existing.displayMode)
+        case .files(let left, let right):
+            compareFiles(left, right, ignoreWhitespace: ignoreWhitespace, reloading: true)
+        }
     }
 
     func setDiffDisplayMode(key: String, mode: GitDiffDisplayMode) {
@@ -472,7 +472,12 @@ extension WorkspaceState {
         gitWorkflow.diffSessionsByKey[key] = existing
     }
 
-    func jumpToSourceFromDiffRow(_ row: GitSideBySideRow, in context: GitDiffSessionContext) {
+    func jumpToSourceFromDiffRow(_ row: GitSideBySideRow, in context: GitDiffSessionContext, left: Bool) {
+        if case .files(let before, let after) = context.origin {
+            guard let line = left ? row.oldLineNumber : row.newLineNumber else { return }
+            openFile(url: left ? before : after, atLine: line)
+            return
+        }
         guard let repoDir = verifiedGitRepoTopLevel(),
               let rel = context.parsed.relativePath else { return }
         let fileURL = repoDir.appendingPathComponent(rel).standardized

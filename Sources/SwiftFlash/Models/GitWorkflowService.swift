@@ -184,7 +184,12 @@ struct GitDiffSessionContext: Equatable, Sendable {
 
     let key: String
     let title: String
-    let source: Source
+    enum Origin: Equatable, Sendable {
+        case git(Source)
+        case files(URL, URL)
+    }
+
+    let origin: Origin
     var displayMode: GitDiffDisplayMode = .unified
     var ignoreWhitespace: Bool = false
     var parsed: GitParsedDiffDocument
@@ -356,6 +361,7 @@ final class GitWorkflowState {
     var expandedCommitHash: String? = nil
     var commitFilesByHash: [String: [GitCommitFileChange]] = [:]
 
+    @ObservationIgnored var comparisonTask: Task<Void, Never>?
     var diffSessionsByKey: [String: GitDiffSessionContext] = [:]
     var lastGitError: String? = nil
     var lastGitSuccess: String? = nil
@@ -370,6 +376,7 @@ final class GitWorkflowState {
         isLoadingHistory = false
         expandedCommitHash = nil
         commitFilesByHash = [:]
+        comparisonTask?.cancel()
         diffSessionsByKey = [:]
         lastGitError = nil
         lastGitSuccess = nil
@@ -592,8 +599,7 @@ extension GitService {
 
     static func parseSideBySideDiff(_ unifiedDiff: String, relativePath: String? = nil) -> GitParsedDiffDocument {
         let lines = unifiedDiff.components(separatedBy: "\n")
-        let isBinary = unifiedDiff.contains("GIT binary patch")
-            || lines.contains { $0.hasPrefix("Binary files ") && $0.hasSuffix(" differ") }
+        let isBinary = lines.contains { $0 == "GIT binary patch" || ($0.hasPrefix("Binary files ") && $0.hasSuffix(" differ")) }
         let isRenamed = lines.contains { $0.hasPrefix("rename from ") || $0.hasPrefix("rename to ") }
 
         if isBinary {
@@ -608,8 +614,8 @@ extension GitService {
             )
         }
 
-        let isTruncated = lines.count > maxStructuredDiffLines
-        let cappedLines = isTruncated ? Array(lines.prefix(maxStructuredDiffLines)) : lines
+        var isTruncated = lines.count > maxStructuredDiffLines || unifiedDiff.utf8.count > maxDiffOutputBytes
+        let cappedLines = lines.prefix(maxStructuredDiffLines)
         let headerRegex = try! NSRegularExpression(pattern: #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
 
         var rows: [GitSideBySideRow] = []
@@ -641,11 +647,21 @@ extension GitService {
         }
 
         var detectedPath = relativePath
-        for line in cappedLines {
-            if line.hasPrefix("+++ b/") && detectedPath == nil {
+        var inHunk = false
+        for raw in cappedLines {
+            let line: String
+            if raw.utf8.count > 4096 {
+                line = String(decoding: raw.utf8.prefix(4096), as: UTF8.self) + "…"
+                isTruncated = true
+            } else {
+                line = raw
+            }
+            if line.hasPrefix("diff --git ") { inHunk = false }
+            if !inHunk && line.hasPrefix("+++ b/") && detectedPath == nil {
                 detectedPath = unquoteGitPath(String(line.dropFirst(6)))
             }
             if line.hasPrefix("@@ ") {
+                inHunk = true
                 flushPending()
                 let ns = line as NSString
                 if let m = headerRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
@@ -663,7 +679,7 @@ extension GitService {
                     newKind: .header
                 ))
                 rowID += 1
-            } else if line.hasPrefix("diff --git ") || line.hasPrefix("--- ") || line.hasPrefix("+++ ")
+            } else if line.hasPrefix("diff --git ") || (!inHunk && (line.hasPrefix("--- ") || line.hasPrefix("+++ ")))
                         || line.hasPrefix("index ") || line.hasPrefix("new file ")
                         || line.hasPrefix("deleted file ") || line.hasPrefix("rename ")
                         || line.hasPrefix("similarity index ") {

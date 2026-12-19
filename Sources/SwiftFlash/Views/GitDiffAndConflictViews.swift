@@ -9,6 +9,7 @@ struct GitDiffViewerView: View {
     let pane: EditorPane
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var currentHunkIdx = 0
+    @State private var scrollLink = DiffScrollLink()
 
     private var context: GitDiffSessionContext? {
         guard let key = tab.virtualKey else { return nil }
@@ -22,7 +23,10 @@ struct GitDiffViewerView: View {
                 toolbar(for: ctx)
                 ChromeHairline()
 
-                if ctx.parsed.isBinary {
+                if ctx.parsed.rawUnifiedDiff.isEmpty {
+                    Text(L10n("compare.equal")).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if ctx.parsed.isBinary {
                     binaryPlaceholder
                 } else if ctx.displayMode == .sideBySide {
                     sideBySideBody(for: ctx)
@@ -32,6 +36,8 @@ struct GitDiffViewerView: View {
                         .clipped()
                 }
             }
+            .onChange(of: tab.contentVersion) { currentHunkIdx = 0 }
+            .onChange(of: ctx.key) { currentHunkIdx = 0 }
         } else {
             HighPerformanceEditorRepresentable(workspace: workspace, activeTab: tab, pane: pane)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -129,11 +135,11 @@ struct GitDiffViewerView: View {
     }
 
     private func scrollToHunkIfNeeded(_ ctx: GitDiffSessionContext) {
-        guard ctx.displayMode == .unified,
-              let lineIdx = GitService.parseUnifiedZeroDiff(ctx.parsed.rawUnifiedDiff)[safe: currentHunkIdx]?.newStart else {
-            return
-        }
-        workspace.handlers(for: pane)?.jumpToLocation?(max(1, lineIdx), 1)
+        guard ctx.displayMode == .unified else { return }
+        let lines = ctx.parsed.rawUnifiedDiff.components(separatedBy: "\n")
+        let hunks = lines.indices.filter { lines[$0].hasPrefix("@@ ") }
+        guard let line = hunks[safe: currentHunkIdx] else { return }
+        workspace.handlers(for: pane)?.jumpToLocation?(line + 1, 1)
     }
 
     private var binaryPlaceholder: some View {
@@ -149,78 +155,37 @@ struct GitDiffViewerView: View {
     }
 
     private func sideBySideBody(for ctx: GitDiffSessionContext) -> some View {
-        let codeFont = themeManager.editorSwiftUIFont(size: max(11, themeManager.editorFontSize - 0.5))
-        return ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(ctx.parsed.rows) { row in
-                        if row.oldKind == .header {
-                            Text(row.oldText)
-                                .font(codeFont)
-                                .foregroundColor(Color(nsColor: ZedTheme.function))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 3)
-                                .background(Color(nsColor: ZedTheme.activeTabBackground))
-                                .id(row.id)
-                        } else {
-                            HStack(spacing: 0) {
-                                diffCell(
-                                    lineNumber: row.oldLineNumber,
-                                    text: row.oldText,
-                                    kind: row.oldKind,
-                                    font: codeFont
-                                )
-                                Rectangle()
-                                    .fill(Color(nsColor: ZedTheme.border))
-                                    .frame(width: 1)
-                                diffCell(
-                                    lineNumber: row.newLineNumber,
-                                    text: row.newText,
-                                    kind: row.newKind,
-                                    font: codeFont
-                                )
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                workspace.jumpToSourceFromDiffRow(row, in: ctx)
-                            }
-                            .id(row.id)
-                        }
+        let font = themeManager.editorFont(size: max(11, themeManager.editorFontSize - 0.5))
+        let height = ceil(font.ascender - font.descender + font.leading) + 4
+        return HStack(spacing: 0) {
+            ForEach([true, false], id: \.self) { left in
+                VStack(spacing: 0) {
+                    if case .files(let before, let after) = ctx.origin { fileHeading(left ? before : after) }
+                    DiffColumn(rows: ctx.parsed.rows, left: left, font: Font(font), rowHeight: height, link: scrollLink) { row in
+                        workspace.jumpToSourceFromDiffRow(row, in: ctx, left: left)
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity)
+                if left { Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(width: 1) }
             }
-            .onChange(of: currentHunkIdx) { _, idx in
-                if let rowIdx = ctx.parsed.hunkRowIndices[safe: idx],
-                   let rowID = ctx.parsed.rows[safe: rowIdx]?.id {
-                    proxy.scrollTo(rowID, anchor: .top)
-                }
+        }
+        .id(tab.id)
+        .id(tab.contentVersion)
+        .onChange(of: currentHunkIdx) { _, idx in
+            if let row = ctx.parsed.hunkRowIndices[safe: idx] {
+                scrollLink.scroll(to: CGFloat(row) * height)
             }
         }
         .background(Color(nsColor: ZedTheme.background))
     }
 
-    private func diffCell(lineNumber: Int?, text: String, kind: GitDiffLineKind, font: Font) -> some View {
-        let bg: Color
-        switch kind {
-        case .added: bg = Color(nsColor: ZedTheme.string).opacity(0.14)
-        case .deleted: bg = Color(nsColor: ZedTheme.attribute).opacity(0.14)
-        case .empty: bg = Color(nsColor: ZedTheme.border).opacity(0.12)
-        default: bg = Color.clear
-        }
-        return HStack(spacing: 6) {
-            Text(lineNumber.map { "\($0)" } ?? "")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(Color(nsColor: ZedTheme.gutterText))
-                .frame(width: 38, alignment: .trailing)
-            Text(text.isEmpty ? " " : text)
-                .font(font)
-                .foregroundColor(Color(nsColor: ZedTheme.plainText))
-                .frame(minWidth: 380, maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1)
-        .background(bg)
+    private func fileHeading(_ url: URL) -> some View {
+        Text(verbatim: url.path)
+            .font(.system(size: 11, weight: .medium))
+            .lineLimit(1).truncationMode(.head)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading).help(url.path)
+            .background(Color(nsColor: ZedTheme.tabBarBackground))
     }
 
     private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {

@@ -478,6 +478,11 @@ private struct FileTreeNodeView: View {
                     Button(L10n("explorer.context.open")) {
                         actions.onOpen(item.url)
                     }
+                    if selection.count == 2, let other = selection.first(where: { $0 != item.url }), !other.hasDirectoryPath {
+                        Button(L10n("compare.title")) { actions.workspace.compareFiles(item.url, other) }
+                    } else {
+                        CompareFileMenu(workspace: actions.workspace, url: item.url)
+                    }
                     Divider()
                 }
 

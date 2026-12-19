@@ -24,6 +24,7 @@
 - ⚡ **CoreText 高性能编辑** —— 基于 `CodeEditTextView` 与 AppKit 原生渲染，支持语法高亮、行注释（`⌘/`）、多光标选词（`⌘D`）、行移动/复制/删除与低延迟大文件滚动。
 - 🧠 **LSP 代码智能与符号导航** —— 内置 6 种语言服务器探测与一键安装，支持自动补全、悬停类型/文档（`⌘K`）、跳转定义（`F12`）、查找引用（`⇧F12`）、代码格式化（`⌥⇧F` / 保存时自动格式化）与符号大纲（`⌘⇧O`）。可预览符号重命名和代码操作涉及的跨文件修改。
 - 🪟 **分屏编辑、多窗口与会话持久化** —— 左右分屏对照编辑（`⌘\`）、多独立窗口（`⌘⇧N`）、命令面板（`⌘⇧P`）、导航历史（`⌃-` / `⌃⇧-`），自动监听外部文件变更（FSEvents）并恢复标签页与光标位置。支持延时或失焦自动保存，异常退出后可将草稿恢复为独立副本。
+- **文件对比** —— 在「文件 → 对比文件」中选择两个文本文件，或右键标签页与其他文件对比。可切换并排和统一视图。已打开的文件使用当前窗口中的编辑内容，包括未保存的修改。
 - 🕘 **本地文件历史** —— 右键文件标签页或在命令面板中选择「本地文件历史」，可比较、恢复和撤销。首次编辑保留原文，普通编辑每 10 分钟最多记录一次，空闲时不记录。快照在本机以明文保存，跳过常见敏感路径与超过 5 MiB 的文件，每个路径最多 20 版，保留 30 天，总量上限 200 MiB。
 - 🗂 **多项目、Worktree 与分支切换** —— 顶部栏一键切换最近项目（`⌃⌘O`）、Git Worktree（`⌘⇧W`）与分支（`⌘⇧B`）。
 - 🔀 **内置 Git 面板与 Diff 视图** —— 查看变更（已暂存 / 未暂存 / 未跟踪）、行内 Gutter Diff 标记与 Hunk 暂存/撤销、提交历史、按领先/落后状态动态切换的远程操作按钮，以及多服务商 AI 提交信息生成（API Key 安全存储于 macOS Keychain）。
@@ -88,6 +89,7 @@ bash scripts/install-local.sh
 - ⚡ **CoreText High-Performance Editing** — Built natively with Swift, AppKit, and `CodeEditTextView` with syntax highlighting, line commenting (`⌘/`), multi-cursor selection (`⌘D`), and line editing actions.
 - 🧠 **LSP Intelligence & Symbol Outline** — Auto-detects and installs 6 language servers with completion, hover docs (`⌘K`), go-to-definition (`F12`), find references (`⇧F12`), formatting (`⌥⇧F` & Format on Save), and symbol outline (`⌘⇧O`). Preview cross-file edits from symbol renames and code actions.
 - 🪟 **Split Editor, Multi-Window & Session Persistence** — Side-by-side split editing (`⌘\`), multi-window support (`⌘⇧N`), Command Palette (`⌘⇧P`), navigation history (`⌃-` / `⌃⇧-`), FSEvents file watching, and persistent sessions. Auto-save after a delay or when focus changes. After an unexpected exit, recover drafts as separate copies.
+- **File comparison** — Choose File → Compare Files or use a tab’s Compare With menu. Switch between side-by-side and unified views. Open files include unsaved edits from the current window.
 - 🕘 **Local File History** — Use the tab context menu or Command Palette to compare and restore versions. You can undo a restore. The first edit captures the original text. Ordinary edits trigger at most one snapshot every 10 minutes, with none during idle time. Snapshots are stored locally in plain text. Common sensitive paths and files over 5 MiB are skipped. History keeps up to 20 versions per path for 30 days, capped at 200 MiB overall.
 - 🗂 **Project, Worktree & Branch Switchers** — Quickly jump between projects (`⌃⌘O`), Git worktrees (`⌘⇧W`), and branches (`⌘⇧B`) from the titlebar.
 - 🔀 **Integrated Git Panel & Diff Viewer** — Inspect staged/unstaged/untracked changes, inline gutter diff bars with hunk stage/revert, commit history, dynamic ahead/behind remote actions, and multi-provider AI commit message generation with macOS Keychain storage.

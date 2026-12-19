@@ -1120,6 +1120,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guides.needsDisplay = true
         let desiredWrap = workspace?.effectiveWordWrap ?? options.wrap
         let wrap = desiredWrap && !isLargeFileMode
+        let style: NSScroller.Style = workspace?.isSplitEditorActive == true && !wrap ? .legacy : NSScroller.preferredScrollerStyle
+        if scrollView.scrollerStyle != style { scrollView.scrollerStyle = style }
         guard textView.wrapLines != wrap else { return }
         textView.wrapLines = wrap
         scrollView.hasHorizontalScroller = !wrap

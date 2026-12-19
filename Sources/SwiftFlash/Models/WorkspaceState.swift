@@ -642,6 +642,7 @@ final class WorkspaceState: ObservableObject {
 
     func teardownResources() {
         isTornDown = true
+        gitWorkflow.comparisonTask?.cancel()
         cancelPendingOpens()
         searchState.replaceTask?.cancel()
         restoreTask?.cancel()
