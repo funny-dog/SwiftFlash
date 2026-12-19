@@ -61,6 +61,7 @@ struct ZedProjectSwitcherView: View {
                                 .buttonStyle(.plain)
                                 .font(.system(size: 10))
                                 .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                .cursor(.pointingHand)
                                 .padding(.trailing, 12)
                             }
                             ForEach(Array(recentMatches.enumerated()), id: \.element.path) { offset, url in
@@ -174,6 +175,7 @@ struct ZedProjectSwitcherView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .cursor(.pointingHand)
         .id(index)
         .onHover { hovering in
             if hovering {
@@ -220,6 +222,7 @@ struct ZedProjectSwitcherView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .cursor(.pointingHand)
     }
 
     private func selectHighlighted() {
@@ -286,6 +289,7 @@ struct ZedWorktreeSwitcherView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .cursor(.pointingHand)
                 }
                 .padding(18)
                 .frame(maxWidth: .infinity)
@@ -321,6 +325,7 @@ struct ZedWorktreeSwitcherView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .cursor(.pointingHand)
                                 .padding(.top, 4)
                             }
                         }
@@ -352,6 +357,7 @@ struct ZedWorktreeSwitcherView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .cursor(.pointingHand)
             }
         }
         .onChange(of: query) { _, _ in
@@ -433,6 +439,7 @@ struct ZedWorktreeSwitcherView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .cursor(.pointingHand)
         .id(index)
         .onHover { hovering in
             if hovering {
@@ -519,6 +526,7 @@ struct ZedBranchSwitcherView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .cursor(.pointingHand)
                 }
                 .padding(18)
                 .frame(maxWidth: .infinity)
@@ -580,6 +588,7 @@ struct ZedBranchSwitcherView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .cursor(.pointingHand)
                 }
             }
         }
@@ -669,6 +678,7 @@ struct ZedBranchSwitcherView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .cursor(.pointingHand)
         .id(index)
         .onHover { hovering in
             if hovering {

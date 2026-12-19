@@ -8,6 +8,15 @@ final class FlashTextView: TextView {
     var currentLanguage: CodeLanguage = .swift
     var customLineCommentPrefix: String?
     var indentStyle: IndentStyle = .spaces(4)
+    var shouldSuppressCursorRects: (() -> Bool)?
+
+    override func resetCursorRects() {
+        if shouldSuppressCursorRects?() == true {
+            discardCursorRects()
+            return
+        }
+        super.resetCursorRects()
+    }
 
     private let autoPairs: [Character: Character] = [
         "(": ")",

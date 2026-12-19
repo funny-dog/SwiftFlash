@@ -165,3 +165,73 @@ func switcherAbbreviatedPath(_ url: URL) -> String {
     }
     return path
 }
+
+// MARK: - Cursor Rect Helper
+
+private final class CursorRectNSView: NSView {
+    var cursor: NSCursor = .pointingHand {
+        didSet {
+            if oldValue !== cursor {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        let rect = bounds.intersection(visibleRect)
+        guard !rect.isEmpty else { return }
+        addCursorRect(rect, cursor: cursor)
+    }
+
+    override func layout() {
+        super.layout()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.invalidateCursorRects(for: self)
+    }
+}
+
+private struct CursorRectRepresentable: NSViewRepresentable {
+    let cursor: NSCursor
+
+    func makeNSView(context: Context) -> CursorRectNSView {
+        let view = CursorRectNSView()
+        view.cursor = cursor
+        return view
+    }
+
+    func updateNSView(_ nsView: CursorRectNSView, context: Context) {
+        nsView.cursor = cursor
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func cursor(_ cursor: NSCursor) -> some View {
+        if #available(macOS 15.0, *) {
+            if cursor === NSCursor.pointingHand {
+                self.pointerStyle(.link)
+            } else if cursor === NSCursor.arrow {
+                self.pointerStyle(.default)
+            } else {
+                overlay {
+                    CursorRectRepresentable(cursor: cursor)
+                        .allowsHitTesting(false)
+                }
+            }
+        } else {
+            overlay {
+                CursorRectRepresentable(cursor: cursor)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}

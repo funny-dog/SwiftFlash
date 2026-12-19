@@ -307,6 +307,7 @@ final class RootIDEViewController: NSViewController {
     private var lastAppliedMetrics: FloatingLayoutMetrics?
     private var lastAppliedIsFloating: Bool?
     private var themeCancellable: AnyCancellable?
+    private var overlayCancellable: AnyCancellable?
     private var windowObservers: [NSObjectProtocol] = []
 
     init(workspace: WorkspaceState) {
@@ -326,6 +327,8 @@ final class RootIDEViewController: NSViewController {
         windowObservers.removeAll()
         themeCancellable?.cancel()
         themeCancellable = nil
+        overlayCancellable?.cancel()
+        overlayCancellable = nil
     }
 
     override func loadView() {
@@ -457,6 +460,17 @@ final class RootIDEViewController: NSViewController {
         .sink { [weak self] _, _, _ in
             self?.applyLayoutAndAppearance(force: true)
         }
+
+        overlayCancellable = workspace.$activeOverlay
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.view.window?.resetCursorRects()
+                DispatchQueue.main.async { [weak self] in
+                    self?.view.window?.resetCursorRects()
+                }
+            }
     }
 
     override func viewDidAppear() {

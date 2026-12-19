@@ -1101,17 +1101,6 @@ struct FloatingTopHeaderBarView: View {
                 workspace.onToggleTerminalAction?()
             }
 
-            // AI Commit Capsule Button (contextual to Git repositories)
-            if workspace.hasWorkspaceOpen && workspace.isGitRepository {
-                FloatingAICommitCapsuleButton(
-                    workspace: workspace,
-                    gitDraft: workspace.gitDraft,
-                    showTitle: !isCompact,
-                    fontSize: headerFontSize,
-                    height: headerCapsuleHeight
-                )
-            }
-
             // Settings Button
             FloatingCapsuleIconButton(
                 icon: "gearshape",
@@ -1124,64 +1113,6 @@ struct FloatingTopHeaderBarView: View {
                 workspace.toggleOverlay(.settings)
             }
         }
-    }
-}
-
-private struct FloatingAICommitCapsuleButton: View {
-    @ObservedObject var workspace: WorkspaceState
-    let gitDraft: GitDraftState
-    let showTitle: Bool
-    var fontSize: CGFloat = 12.5
-    var height: CGFloat = 30
-    @ObservedObject private var themeManager = ThemeManager.shared
-    @State private var isHovered = false
-
-    var body: some View {
-        let _ = themeManager.activeThemeCacheKey
-        let isGenerating = gitDraft.isGeneratingCommitMessage
-        let iconSize = ThemeManager.iconSize(forFontSize: fontSize, ratio: 1.08, minimum: 13)
-        Button {
-            workspace.triggerAICommitDraftFromHeader()
-        } label: {
-            HStack(spacing: 5) {
-                if isGenerating {
-                    ProgressView()
-                        .scaleEffect(0.5)
-                        .frame(width: iconSize, height: iconSize)
-                } else {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: iconSize, weight: .medium))
-                        .foregroundColor(Color(nsColor: IslandGlassPalette.aiAccentTint))
-                }
-                if showTitle {
-                    Text(L10n("floating.aiCommit"))
-                        .font(themeManager.uiSwiftUIFont(size: fontSize - 0.5, weight: .medium))
-                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, showTitle ? 10.5 : 8)
-            .frame(height: height)
-            .background(
-                Capsule().fill(
-                    Color(nsColor: isHovered && !isGenerating
-                        ? ((ZedTheme.isDark ? ZedTheme.activeTabBackground : ZedTheme.background).blended(withFraction: 0.20, of: IslandGlassPalette.aiAccentTint)?.withAlphaComponent(ZedTheme.isDark ? 0.84 : 0.90) ?? IslandGlassPalette.capsuleFill)
-                        : IslandGlassPalette.capsuleFill)
-                )
-            )
-            .overlay(
-                Capsule().stroke(
-                    Color(nsColor: IslandGlassPalette.aiAccentTint.withAlphaComponent(isHovered || isGenerating ? 0.55 : 0.34)),
-                    lineWidth: 1
-                )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(isGenerating)
-        .onHover { isHovered = $0 }
-        .animation(.easeOut(duration: 0.12), value: isHovered)
-        .help(L10n("floating.aiCommitHelp"))
     }
 }
 

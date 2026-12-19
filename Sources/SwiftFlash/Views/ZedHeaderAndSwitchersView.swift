@@ -376,6 +376,7 @@ struct WorkspaceOverlayHostView: View {
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
+                    .cursor(.arrow)
                     .onTapGesture {
                         workspace.dismissOverlay()
                     }
@@ -383,14 +384,17 @@ struct WorkspaceOverlayHostView: View {
                 innerContent
                     .frame(width: resolvedWidth)
                     .background {
-                        if isFloating {
-                            ZStack {
-                                FloatingBackdropBlurView(material: .popover, blendingMode: .withinWindow)
-                                Color(nsColor: IslandGlassPalette.popoverTint)
+                        Group {
+                            if isFloating {
+                                ZStack {
+                                    FloatingBackdropBlurView(material: .popover, blendingMode: .withinWindow)
+                                    Color(nsColor: IslandGlassPalette.popoverTint)
+                                }
+                            } else {
+                                Color(nsColor: ZedTheme.sidebarBackground)
                             }
-                        } else {
-                            Color(nsColor: ZedTheme.sidebarBackground)
                         }
+                        .cursor(.arrow)
                     }
                     .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous))
                     .overlay(

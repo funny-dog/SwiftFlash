@@ -535,6 +535,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         )
         super.init(frame: .zero)
         self.textView.delegate = self
+        self.textView.shouldSuppressCursorRects = { [weak workspace] in
+            guard let workspace else { return false }
+            return workspace.activeOverlay != .none
+        }
         self.textView.layoutManager.attachments.delegate = self
         self.invisibleCharactersDelegate.isEnabled = ThemeManager.shared.showInvisibleCharacters
         self.textView.layoutManager.invisibleCharacterDelegate = self.invisibleCharactersDelegate

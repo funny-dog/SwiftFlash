@@ -689,13 +689,13 @@ struct ZedGitPanelView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    private var primaryRemoteAction: (action: String, title: String, icon: String, isEmphasized: Bool) {
+    private var primaryRemoteAction: (action: String, title: String, icon: String, variant: GitSplitPillVariant) {
         if workspace.gitAheadCount > 0 && workspace.gitBehindCount > 0 {
             return (
                 action: "pull",
                 title: "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))",
                 icon: "arrow.down",
-                isEmphasized: true
+                variant: .accent
             )
         }
         if workspace.gitAheadCount > 0 {
@@ -703,7 +703,7 @@ struct ZedGitPanelView: View {
                 action: "push",
                 title: "\(L10n("git.remote.push")) (\(workspace.gitAheadCount))",
                 icon: "arrow.up",
-                isEmphasized: true
+                variant: .success
             )
         }
         if workspace.gitBehindCount > 0 {
@@ -711,14 +711,14 @@ struct ZedGitPanelView: View {
                 action: "pull",
                 title: "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))",
                 icon: "arrow.down",
-                isEmphasized: true
+                variant: .accent
             )
         }
         return (
             action: "fetch",
             title: L10n("git.remote.fetch"),
             icon: "arrow.clockwise",
-            isEmphasized: false
+            variant: .standard
         )
     }
 
@@ -762,7 +762,7 @@ struct ZedGitPanelView: View {
                 title: remotePrimary.title,
                 leadingIcon: workspace.isGitOperationInProgress ? nil : remotePrimary.icon,
                 isLoading: workspace.isGitOperationInProgress,
-                isEmphasized: remotePrimary.isEmphasized,
+                variant: remotePrimary.variant,
                 primaryAction: {
                     workspace.performGitRemoteAction(remotePrimary.action)
                 },
@@ -842,30 +842,6 @@ struct ZedGitPanelView: View {
             .frame(height: isCommitExpanded ? 168 : 96)
 
             HStack(spacing: 8) {
-                Menu {
-                    ForEach(GitCommitActionMode.allCases, id: \.self) { mode in
-                        Button {
-                            gitDraft.commitActionMode = mode
-                        } label: {
-                            HStack {
-                                Text(mode.localizedTitle)
-                                if gitDraft.commitActionMode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                        .frame(width: 20, height: 20)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help(L10n("git.commit.optionsHelp"))
-
                 if gitDraft.isGeneratingCommitMessage {
                     ProgressView()
                         .scaleEffect(0.55)
@@ -886,6 +862,7 @@ struct ZedGitPanelView: View {
                 splitPillButton(
                     title: gitDraft.commitActionMode.localizedTitle,
                     isEmphasized: !gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    menuHelpText: L10n("git.commit.optionsHelp"),
                     primaryAction: {
                         workspace.commitGitChanges()
                     },
@@ -999,65 +976,211 @@ struct ZedGitPanelView: View {
         leadingIcon: String? = nil,
         isLoading: Bool = false,
         isEmphasized: Bool = false,
+        variant: GitSplitPillVariant? = nil,
+        menuHelpText: String? = nil,
         primaryAction: @escaping () -> Void,
         @ViewBuilder menuContent: () -> MenuItems
     ) -> some View {
+        GitSplitPillButton(
+            title: title,
+            leadingIcon: leadingIcon,
+            fontSize: compactSize,
+            isLoading: isLoading,
+            variant: variant ?? (isEmphasized ? .accent : .standard),
+            menuHelpText: menuHelpText,
+            primaryAction: primaryAction,
+            menuContent: menuContent()
+        )
+    }
+}
+
+private enum GitSplitPillVariant {
+    case standard
+    case accent
+    case success
+}
+
+private struct GitSplitPillButton<MenuItems: View>: View {
+    let title: String
+    let leadingIcon: String?
+    let fontSize: CGFloat
+    let isLoading: Bool
+    let variant: GitSplitPillVariant
+    let menuHelpText: String?
+    let primaryAction: () -> Void
+    let menuContent: MenuItems
+
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isPrimaryHovered = false
+    @State private var isMenuHovered = false
+
+    private var foregroundColor: Color {
+        switch variant {
+        case .standard:
+            return Color(nsColor: ZedTheme.primaryText)
+        case .accent:
+            return Color(nsColor: ZedTheme.pillText)
+        case .success:
+            return Color.white.opacity(ZedTheme.isDark ? 0.96 : 1.0)
+        }
+    }
+
+    private var chevronColor: Color {
+        switch variant {
+        case .standard:
+            return Color(nsColor: ZedTheme.secondaryText)
+        case .accent:
+            return Color(nsColor: ZedTheme.pillText)
+        case .success:
+            return Color.white.opacity(ZedTheme.isDark ? 0.88 : 0.94)
+        }
+    }
+
+    private var dividerColor: Color {
+        switch variant {
+        case .standard, .accent:
+            return Color(nsColor: ZedTheme.border)
+        case .success:
+            return Color.white.opacity(ZedTheme.isDark ? 0.22 : 0.26)
+        }
+    }
+
+    private var borderColor: Color {
+        switch variant {
+        case .standard, .accent:
+            return Color(nsColor: ZedTheme.border)
+        case .success:
+            return ZedTheme.isDark
+                ? Color.white.opacity(0.14)
+                : Color(red: 0.09, green: 0.41, blue: 0.19).opacity(0.75)
+        }
+    }
+
+    private var hoverOverlayColor: Color {
+        switch variant {
+        case .standard:
+            return Color(nsColor: ZedTheme.primaryText).opacity(ZedTheme.isDark ? 0.07 : 0.05)
+        case .accent:
+            return Color(nsColor: ZedTheme.pillText).opacity(ZedTheme.isDark ? 0.10 : 0.06)
+        case .success:
+            return ZedTheme.isDark
+                ? Color.white.opacity(0.11)
+                : Color.black.opacity(0.08)
+        }
+    }
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+
         HStack(spacing: 0) {
             Button(action: primaryAction) {
-                HStack(spacing: 4) {
+                HStack(spacing: 4.5) {
                     if isLoading {
                         ProgressView()
                             .scaleEffect(0.45)
                             .frame(width: 11, height: 11)
+                            .colorScheme(variant == .success ? .dark : (ZedTheme.isDark ? .dark : .light))
                     } else if let leadingIcon {
                         Image(systemName: leadingIcon)
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 11.5, weight: variant == .success ? .semibold : .medium))
                     }
                     Text(title)
-                        .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
+                        .font(themeManager.uiSwiftUIFont(size: fontSize, weight: variant == .success ? .semibold : .medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                .foregroundColor(
-                    Color(nsColor: isEmphasized ? ZedTheme.pillText : ZedTheme.primaryText)
-                )
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
+                .foregroundColor(foregroundColor)
+                .padding(.horizontal, variant == .success ? 8.5 : 7.5)
+                .padding(.vertical, 4)
+                .background(isPrimaryHovered && !isLoading ? hoverOverlayColor : Color.clear)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
             .fixedSize()
+            .onHover { isPrimaryHovered = $0 }
 
             Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
-                .frame(width: 1, height: 18)
+                .fill(dividerColor)
+                .frame(width: 1, height: variant == .success ? 15 : 17)
 
             Menu {
-                menuContent()
+                menuContent
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(
-                        Color(nsColor: isEmphasized ? ZedTheme.pillText : ZedTheme.secondaryText)
-                    )
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(chevronColor)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 5.5)
+                    .background(isMenuHovered && !isLoading ? hoverOverlayColor : Color.clear)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .disabled(isLoading)
             .fixedSize()
+            .onHover { isMenuHovered = $0 }
+            .help(menuHelpText ?? "")
         }
-        .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(Color(nsColor: isEmphasized ? ZedTheme.pillBackground : ZedTheme.hoverBackground).opacity(0.85))
-        )
+        .background(backgroundFill(shape: shape))
+        .clipShape(shape)
         .overlay(
-            RoundedRectangle(cornerRadius: 5)
-                .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+            shape.stroke(borderColor, lineWidth: 1)
         )
+        .overlay(alignment: .top) {
+            if variant == .success {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(ZedTheme.isDark ? 0.16 : 0.24), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        ),
+                        lineWidth: 1
+                    )
+                    .padding(0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .shadow(
+            color: variant == .success
+                ? (ZedTheme.isDark
+                    ? Color.black.opacity(0.28)
+                    : Color(red: 0.10, green: 0.42, blue: 0.20).opacity(0.20))
+                : Color.clear,
+            radius: variant == .success ? 2 : 0,
+            x: 0,
+            y: variant == .success ? 1 : 0
+        )
+        .animation(.easeOut(duration: 0.12), value: isPrimaryHovered)
+        .animation(.easeOut(duration: 0.12), value: isMenuHovered)
+    }
+
+    @ViewBuilder
+    private func backgroundFill(shape: RoundedRectangle) -> some View {
+        switch variant {
+        case .standard:
+            shape.fill(Color(nsColor: ZedTheme.hoverBackground).opacity(0.85))
+        case .accent:
+            shape.fill(Color(nsColor: ZedTheme.pillBackground).opacity(0.88))
+        case .success:
+            shape.fill(
+                LinearGradient(
+                    colors: ZedTheme.isDark
+                        ? [
+                            Color(red: 0.15, green: 0.56, blue: 0.24),
+                            Color(red: 0.13, green: 0.49, blue: 0.20)
+                        ]
+                        : [
+                            Color(red: 0.14, green: 0.55, blue: 0.25),
+                            Color(red: 0.11, green: 0.49, blue: 0.21)
+                        ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
     }
 }
 
