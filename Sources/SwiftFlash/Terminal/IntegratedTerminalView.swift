@@ -49,9 +49,13 @@ struct IntegratedTerminalView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color(nsColor: ZedTheme.sidebarBackground))
+                .background(
+                    themeManager.windowLayoutStyle == .floatingIslands
+                        ? Color.clear
+                        : Color(nsColor: ZedTheme.sidebarBackground)
+                )
                 .overlay(alignment: .bottom) {
-                    ChromeHairline(opacity: 0.5)
+                    ChromeHairline(opacity: themeManager.windowLayoutStyle == .floatingIslands ? 0.25 : 0.5)
                 }
             }
 
@@ -69,7 +73,11 @@ struct IntegratedTerminalView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: ZedTheme.sidebarBackground))
+                .background(
+                    themeManager.windowLayoutStyle == .floatingIslands
+                        ? Color.clear
+                        : Color(nsColor: ZedTheme.sidebarBackground)
+                )
             }
         }
         .onChange(of: workspace.rootURL) { _, newRoot in

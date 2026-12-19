@@ -774,7 +774,22 @@ final class LocalizationManager: ObservableObject {
         "settings.commitAI.keyBadgeLocal": "Local",
         "settings.commitAI.keyBadgeNone": "No Key",
         "settings.commitAI.sourceCustom": "Custom",
-        "settings.terminalFontSize": "Terminal Font Size"
+        "settings.terminalFontSize": "Terminal Font Size",
+        "settings.section.layout": "WINDOW LAYOUT",
+        "settings.layout.classic": "Classic",
+        "settings.layout.classicDesc": "Edge-to-edge panels with hairline dividers and full status bar",
+        "settings.layout.floatingIslands": "Floating Islands",
+        "settings.layout.floatingIslandsDesc": "Frosted glass canvas, rounded panels & Dynamic Capsule",
+        "floating.aiCommit": "AI Commit",
+        "floating.aiCommitHelp": "Open Git panel and generate a commit message draft",
+        "floating.terminal": "Terminal",
+        "floating.lspReady": "LSP",
+        "floating.filesCountFormat": "%d files",
+        "floating.editorMetaHelp": "Indent, Line Ending & Encoding",
+        "floating.aheadBehindHelp": "Ahead/behind remote commits — open Git panel",
+        "sidebar.tab.files": "Files",
+        "sidebar.tab.git": "Git",
+        "sidebar.tab.search": "Search"
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
@@ -1069,6 +1084,21 @@ final class LocalizationManager: ObservableObject {
         "settings.commitAI.keyBadgeLocal": "本地",
         "settings.commitAI.keyBadgeNone": "无密钥",
         "settings.commitAI.sourceCustom": "自定义",
-        "settings.terminalFontSize": "终端字号"
+        "settings.terminalFontSize": "终端字号",
+        "settings.section.layout": "窗口布局",
+        "settings.layout.classic": "经典三栏",
+        "settings.layout.classicDesc": "贴边三栏与发丝线分割，配完整底部状态栏",
+        "settings.layout.floatingIslands": "液态浮岛",
+        "settings.layout.floatingIslandsDesc": "半透明毛玻璃底布、圆角浮岛面板与顶部动态胶囊",
+        "floating.aiCommit": "AI 提交",
+        "floating.aiCommitHelp": "打开 Git 面板并生成提交信息草稿",
+        "floating.terminal": "终端",
+        "floating.lspReady": "LSP",
+        "floating.filesCountFormat": "%d 个文件",
+        "floating.editorMetaHelp": "缩进、换行符与编码",
+        "floating.aheadBehindHelp": "本地领先/落后提交数 — 打开 Git 面板",
+        "sidebar.tab.files": "文件",
+        "sidebar.tab.git": "Git",
+        "sidebar.tab.search": "搜索"
     ]
 }

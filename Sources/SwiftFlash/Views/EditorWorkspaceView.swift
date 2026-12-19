@@ -12,6 +12,7 @@ struct EditorWorkspaceView: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         VStack(spacing: 0) {
             tabBar
                 .layoutPriority(1)
@@ -39,21 +40,25 @@ struct EditorWorkspaceView: View {
                 welcomeEmptyState
             }
         }
-        .background(Color(nsColor: ZedTheme.background))
+        .background(
+            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .editor) : ZedTheme.background)
+        )
     }
 
     // MARK: - Primary Tab Bar
 
     private var tabBar: some View {
-        HStack(spacing: 0) {
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        return HStack(spacing: isFloating ? 6 : 0) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
+                HStack(spacing: isFloating ? 4 : 0) {
                     ForEach(workspace.openTabs) { tab in
                         let isActive = (!workspace.isSplitEditorActive && tab.id == workspace.activeTabID)
                             || (workspace.isSplitEditorActive && tab.id == workspace.focusedTabID)
                         TabItemView(
                             tab: tab,
                             isActive: isActive,
+                            isFloating: isFloating,
                             onSelect: {
                                 workspace.selectTab(id: tab.id)
                             },
@@ -96,10 +101,15 @@ struct EditorWorkspaceView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                .padding(.leading, isFloating ? 8 : 0)
             }
 
             if !workspace.openTabs.isEmpty {
-                HStack(spacing: 2) {
+                HStack(spacing: isFloating ? 4 : 2) {
+                    if isFloating {
+                        FloatingEditorTabHUDView(workspace: workspace)
+                    }
+
                     if let focused = workspace.focusedTab, focused.language == .markdown {
                         let isPreviewing = focused.isMarkdownPreview || workspace.hasOpenMarkdownPreview(for: focused)
                         ChromeGhostIconButton(
@@ -121,13 +131,19 @@ struct EditorWorkspaceView: View {
                         workspace.toggleSplitEditor()
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, isFloating ? 8 : 6)
             }
         }
-        .frame(height: 32)
-        .background(Color(nsColor: ZedTheme.tabBarBackground))
+        .frame(height: isFloating ? 38 : 32)
+        .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.tabBarBackground))
         .overlay(alignment: .bottom) {
-            ChromeHairline()
+            if isFloating {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline()
+            }
         }
     }
 
@@ -225,9 +241,13 @@ struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 24)
-        .background(Color(nsColor: isFocused ? ZedTheme.background : ZedTheme.tabBarBackground))
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? (isFocused ? Color(nsColor: IslandGlassPalette.softPillFill) : Color.clear)
+                : Color(nsColor: isFocused ? ZedTheme.background : ZedTheme.tabBarBackground)
+        )
         .overlay(alignment: .bottom) {
-            ChromeHairline(opacity: 0.45)
+            ChromeHairline(opacity: themeManager.windowLayoutStyle == .floatingIslands ? 0.25 : 0.45)
         }
         .onTapGesture {
             workspace.focusPane(pane)
@@ -314,9 +334,13 @@ struct EditorWorkspaceView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 22)
-        .background(Color(nsColor: ZedTheme.background))
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? Color.clear
+                : Color(nsColor: ZedTheme.background)
+        )
         .overlay(alignment: .bottom) {
-            ChromeHairline(opacity: 0.35)
+            ChromeHairline(opacity: themeManager.windowLayoutStyle == .floatingIslands ? 0.2 : 0.35)
         }
     }
 
@@ -498,6 +522,7 @@ private struct WelcomeRecentProjectRow: View {
 private struct TabItemView: View {
     let tab: EditorTab
     let isActive: Bool
+    var isFloating: Bool = false
     let onSelect: () -> Void
     let onClose: () -> Void
     @ObservedObject private var themeManager = ThemeManager.shared
@@ -530,29 +555,44 @@ private struct TabItemView: View {
             .buttonStyle(.plain)
             .frame(width: 14, height: 14)
         }
-        .padding(.horizontal, 11)
-        .frame(height: 32)
-        .background(
-            isActive
-                ? Color(nsColor: ZedTheme.background)
-                : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.55) : Color.clear)
-        )
+        .padding(.horizontal, isFloating ? 10 : 11)
+        .frame(height: isFloating ? 26 : 32)
+        .background {
+            if isFloating {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .fill(
+                        isActive
+                            ? Color(nsColor: IslandGlassPalette.activeTabCapsuleFill)
+                            : (isHovered ? Color(nsColor: IslandGlassPalette.softPillFill) : Color.clear)
+                    )
+            } else {
+                isActive
+                    ? Color(nsColor: ZedTheme.background)
+                    : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.55) : Color.clear)
+            }
+        }
+        .overlay {
+            if isFloating && isActive {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .stroke(Color(nsColor: IslandGlassPalette.rimStroke), lineWidth: 1)
+            }
+        }
         .overlay(alignment: .top) {
-            if isActive {
+            if !isFloating && isActive {
                 Rectangle()
                     .fill(Color(nsColor: ZedTheme.cursor).opacity(0.85))
                     .frame(height: 1.5)
             }
         }
         .overlay(alignment: .trailing) {
-            if !isActive {
+            if !isFloating && !isActive {
                 Rectangle()
                     .fill(Color(nsColor: ZedTheme.border).opacity(0.28))
                     .frame(width: 1)
                     .padding(.vertical, 8)
             }
         }
-        .contentShape(Rectangle())
+        .contentShape(isFloating ? AnyShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous)) : AnyShape(Rectangle()))
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: isHovered)
         .onTapGesture(perform: onSelect)

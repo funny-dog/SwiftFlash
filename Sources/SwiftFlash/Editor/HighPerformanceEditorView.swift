@@ -569,9 +569,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     private func setupUI() {
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
         wantsLayer = true
         clipsToBounds = true
-        layer?.backgroundColor = ZedTheme.background.cgColor
+        layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
 
         textView.edgeInsets = HorizontalEdgeInsets(left: 12, right: 24)
         textView.overscrollAmount = 0.35
@@ -584,8 +585,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = ZedTheme.background
+        scrollView.drawsBackground = !isFloating
+        scrollView.backgroundColor = isFloating ? .clear : ZedTheme.background
         scrollView.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 20, right: 0)
         scrollView.documentView = textView
 
@@ -895,12 +896,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         resourceBag.setKeyMonitor(monitor)
 
         let tm = ThemeManager.shared
-        Publishers.Merge5(
+        Publishers.Merge6(
             tm.$currentThemeID.dropFirst().map { _ in () },
             tm.$activeThemePluginID.dropFirst().map { _ in () },
             tm.$editorFontFamily.dropFirst().map { _ in () },
             tm.$editorFontSize.dropFirst().map { _ in () },
-            tm.$lineHeightMultiplier.dropFirst().map { _ in () }
+            tm.$lineHeightMultiplier.dropFirst().map { _ in () },
+            tm.$windowLayoutStyle.dropFirst().map { _ in () }
         )
         .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
         .sink { [weak self] _ in
@@ -931,9 +933,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func applyThemeAndFont() {
         let newFont = ThemeManager.shared.editorFont
         let newLineHeight = ThemeManager.shared.lineHeightMultiplier
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
 
-        layer?.backgroundColor = ZedTheme.background.cgColor
-        scrollView.backgroundColor = ZedTheme.background
+        layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
+        scrollView.drawsBackground = !isFloating
+        scrollView.backgroundColor = isFloating ? .clear : ZedTheme.background
+        gutterView.needsDisplay = true
 
         textView.typingAttributes = [
             .font: newFont,

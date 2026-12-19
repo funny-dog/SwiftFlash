@@ -39,9 +39,12 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
-        window.backgroundColor = ZedTheme.background
         window.minSize = NSSize(width: 820, height: 520)
         window.contentViewController = rootController
+        applyWindowSurfaceStyle(
+            isFloating: ThemeManager.shared.windowLayoutStyle == .floatingIslands,
+            backgroundColor: ZedTheme.background
+        )
         updateWindowTitle()
 
         let primarySignals = workspace.$rootURL
@@ -57,11 +60,31 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
                 self?.updateWindowTitle()
             }
 
-        themeCancellable = ThemeManager.shared.$currentThemeID
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.window.backgroundColor = ZedTheme.background
-            }
+        let tm = ThemeManager.shared
+        themeCancellable = Publishers.CombineLatest3(
+            tm.$currentThemeID,
+            tm.$activeThemePluginID,
+            tm.$windowLayoutStyle
+        )
+        .dropFirst()
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, newStyle in
+            self?.applyWindowSurfaceStyle(
+                isFloating: newStyle == .floatingIslands,
+                backgroundColor: ZedTheme.background
+            )
+        }
+    }
+
+    func applyWindowSurfaceStyle(isFloating: Bool, backgroundColor: NSColor) {
+        if isFloating {
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        } else {
+            window.isOpaque = true
+            window.backgroundColor = backgroundColor
+        }
+        window.invalidateShadow()
     }
 
     private static func resolveInitialWindowRect(cascadeFrom previousWindow: NSWindow?) -> NSRect {
@@ -130,6 +153,7 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         themeCancellable?.cancel()
         themeCancellable = nil
         persistWindowGeometry()
+        rootController.shutdownObservers()
         rootController.mainSplitController.shutdownTerminal()
         workspace.teardownResources()
     }
@@ -233,11 +257,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             restoreLastProjectIfNil: initialFolder == nil && remainingURLs.isEmpty
         )
 
-        themeCancellable = ThemeManager.shared.$currentThemeID
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.applyAppThemeAppearance()
-            }
+        let tm = ThemeManager.shared
+        themeCancellable = Publishers.CombineLatest3(
+            tm.$currentThemeID,
+            tm.$activeThemePluginID,
+            tm.$windowLayoutStyle
+        )
+        .dropFirst()
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _ in
+            self?.applyAppThemeAppearance()
+        }
 
         hasFinishedLaunching = true
 
@@ -323,9 +353,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func applyAppThemeAppearance() {
         let isDark = ThemeManager.shared.palette.isDark
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let bg = ZedTheme.background
         NSApp.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         for controller in windowControllers {
-            controller.window.backgroundColor = ZedTheme.background
+            controller.applyWindowSurfaceStyle(isFloating: isFloating, backgroundColor: bg)
         }
     }
 

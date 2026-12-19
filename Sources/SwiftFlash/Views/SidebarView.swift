@@ -25,18 +25,33 @@ struct SidebarView: View {
     }
 
     var body: some View {
-        Group {
-            switch workspace.sidebarMode {
-            case .explorer:
-                explorerSection
-            case .git:
-                ZedGitPanelView(workspace: workspace)
-            case .search:
-                GlobalSearchView(workspace: workspace)
+        let _ = themeManager.activeThemeCacheKey
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        VStack(spacing: 0) {
+            if isFloating {
+                FloatingSidebarHeaderView(workspace: workspace)
+            }
+
+            Group {
+                switch workspace.sidebarMode {
+                case .explorer:
+                    explorerSection
+                case .git:
+                    ZedGitPanelView(workspace: workspace)
+                case .search:
+                    GlobalSearchView(workspace: workspace)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isFloating {
+                FloatingSidebarFooterView(workspace: workspace)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: ZedTheme.sidebarBackground))
+        .background(
+            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .sidebar) : ZedTheme.sidebarBackground)
+        )
     }
 
     private var explorerSection: some View {
@@ -83,9 +98,15 @@ struct SidebarView: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, 8)
-            .frame(height: 32)
+            .frame(height: themeManager.windowLayoutStyle == .floatingIslands ? 28 : 32)
 
-            ChromeHairline()
+            if themeManager.windowLayoutStyle == .floatingIslands {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline()
+            }
 
             if isCreatingFile {
                 HStack(spacing: 6) {

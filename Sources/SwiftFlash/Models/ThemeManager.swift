@@ -4,6 +4,13 @@ import CoreText
 import Foundation
 import SwiftUI
 
+enum WindowLayoutStyle: String, CaseIterable, Identifiable, Sendable {
+    case classic = "classic"
+    case floatingIslands = "floatingIslands"
+
+    var id: String { rawValue }
+}
+
 // MARK: - Theme Identifiers
 
 enum ThemeID: String, CaseIterable, Identifiable, Sendable {
@@ -452,6 +459,7 @@ final class ThemeManager: ObservableObject {
         static let showInvisibleCharacters = "swiftflash.showInvisibleCharacters"
         static let showBreadcrumbs = "swiftflash.showBreadcrumbs"
         static let showPerformanceStats = "swiftflash.showPerformanceStats"
+        static let windowLayoutStyle = "swiftflash.windowLayoutStyle"
     }
 
     private static let preferredFontOrder = [
@@ -645,6 +653,12 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var windowLayoutStyle: WindowLayoutStyle {
+        didSet {
+            UserDefaults.standard.set(windowLayoutStyle.rawValue, forKey: Keys.windowLayoutStyle)
+        }
+    }
+
     private(set) var resolvedColors: ResolvedThemeColors
 
     /// Lazily enumerates preferred fonts (including Editorial Sans if available locally),
@@ -818,6 +832,12 @@ final class ThemeManager: ObservableObject {
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
         self.showBreadcrumbs = defaults.object(forKey: Keys.showBreadcrumbs) as? Bool ?? true
         self.showPerformanceStats = defaults.bool(forKey: Keys.showPerformanceStats)
+        if let savedLayout = defaults.string(forKey: Keys.windowLayoutStyle),
+           let parsedLayout = WindowLayoutStyle(rawValue: savedLayout) {
+            self.windowLayoutStyle = parsedLayout
+        } else {
+            self.windowLayoutStyle = .classic
+        }
         reloadInstalledThemePlugins()
     }
 

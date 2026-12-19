@@ -180,17 +180,23 @@ final class EditorGutterView: NSView {
     }
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { ThemeManager.shared.windowLayoutStyle != .floatingIslands }
 
     override func draw(_ dirtyRect: NSRect) {
-        ZedTheme.gutterBackground.setFill()
-        dirtyRect.fill()
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let context = NSGraphicsContext.current?.cgContext
+        if isFloating {
+            context?.clear(dirtyRect)
+        } else {
+            ZedTheme.gutterBackground.setFill()
+            dirtyRect.fill()
+        }
 
         // Right 1px divider
-        ZedTheme.border.setFill()
+        (isFloating ? ZedTheme.border.withAlphaComponent(0.32) : ZedTheme.border).setFill()
         NSRect(x: bounds.width - 1, y: dirtyRect.minY, width: 1, height: dirtyRect.height).fill()
 
         guard let textView, let layoutManager = textView.layoutManager else { return }
-        let context = NSGraphicsContext.current?.cgContext
         context?.saveGState()
 
         // Iterate only visible lines from CodeEditTextView's B-Tree LineStorage (O(log N + visible))

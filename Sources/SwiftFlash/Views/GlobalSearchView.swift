@@ -286,7 +286,11 @@ struct GlobalSearchView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(Color(nsColor: ZedTheme.tabBarBackground).opacity(0.65))
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? Color(nsColor: IslandGlassPalette.softPillFill)
+                : Color(nsColor: ZedTheme.tabBarBackground).opacity(0.65)
+        )
     }
 
     private func optionPill(_ label: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {

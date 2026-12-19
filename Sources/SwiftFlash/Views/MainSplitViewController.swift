@@ -21,8 +21,13 @@ final class WorkspaceOverlayContainerView<Content: View>: NSHostingView<Content>
 final class EditorTerminalSplitController: NSSplitViewController {
     let workspace: WorkspaceState
     let terminalManager: TerminalTabManager
+    private var editorWrapper: IslandWrapperViewController!
+    private var terminalWrapper: IslandWrapperViewController!
     private var terminalSplitItem: NSSplitViewItem!
     private var terminalVisibleCancellable: AnyCancellable?
+    private var floatingSplitView: FloatingAwareSplitView {
+        splitView as! FloatingAwareSplitView
+    }
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -34,6 +39,14 @@ final class EditorTerminalSplitController: NSSplitViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func loadView() {
+        let customSplit = FloatingAwareSplitView()
+        customSplit.wantsLayer = true
+        customSplit.layer?.backgroundColor = NSColor.clear.cgColor
+        self.splitView = customSplit
+        self.view = customSplit
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         splitView.isVertical = false
@@ -41,7 +54,8 @@ final class EditorTerminalSplitController: NSSplitViewController {
 
         let editorVC = NSHostingController(rootView: EditorWorkspaceView(workspace: workspace))
         editorVC.safeAreaRegions = []
-        let editorItem = NSSplitViewItem(viewController: editorVC)
+        editorWrapper = IslandWrapperViewController(kind: .editor, wrapping: editorVC)
+        let editorItem = NSSplitViewItem(viewController: editorWrapper)
         editorItem.minimumThickness = 220
         editorItem.holdingPriority = NSLayoutConstraint.Priority(200)
 
@@ -53,7 +67,8 @@ final class EditorTerminalSplitController: NSSplitViewController {
             )
         )
         terminalVC.safeAreaRegions = []
-        terminalSplitItem = NSSplitViewItem(viewController: terminalVC)
+        terminalWrapper = IslandWrapperViewController(kind: .terminal, wrapping: terminalVC)
+        terminalSplitItem = NSSplitViewItem(viewController: terminalWrapper)
         terminalSplitItem.canCollapse = true
         terminalSplitItem.minimumThickness = 140
         terminalSplitItem.maximumThickness = 460
@@ -72,6 +87,13 @@ final class EditorTerminalSplitController: NSSplitViewController {
                     item.isCollapsed = shouldCollapse
                 }
             }
+    }
+
+    func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
+        floatingSplitView.isFloatingMode = isFloating
+        floatingSplitView.floatingSpacing = metrics.islandSpacing
+        editorWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
+        terminalWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
     }
 
     override func splitViewDidResizeSubviews(_ notification: Notification) {
@@ -115,10 +137,14 @@ final class EditorTerminalSplitController: NSSplitViewController {
 @MainActor
 final class MainSplitViewController: NSSplitViewController {
     let workspace: WorkspaceState
+    private var sidebarWrapper: IslandWrapperViewController!
     private var sidebarItem: NSSplitViewItem!
     private var rightSplitController: EditorTerminalSplitController!
     private var hasAppliedInitialLayout = false
     private var sidebarVisibleCancellable: AnyCancellable?
+    private var floatingSplitView: FloatingAwareSplitView {
+        splitView as! FloatingAwareSplitView
+    }
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -129,6 +155,14 @@ final class MainSplitViewController: NSSplitViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func loadView() {
+        let customSplit = FloatingAwareSplitView()
+        customSplit.wantsLayer = true
+        customSplit.layer?.backgroundColor = NSColor.clear.cgColor
+        self.splitView = customSplit
+        self.view = customSplit
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         splitView.isVertical = true
@@ -136,7 +170,8 @@ final class MainSplitViewController: NSSplitViewController {
 
         let sidebarVC = NSHostingController(rootView: SidebarView(workspace: workspace))
         sidebarVC.safeAreaRegions = []
-        sidebarItem = NSSplitViewItem(viewController: sidebarVC)
+        sidebarWrapper = IslandWrapperViewController(kind: .sidebar, wrapping: sidebarVC)
+        sidebarItem = NSSplitViewItem(viewController: sidebarWrapper)
         sidebarItem.canCollapse = true
         sidebarItem.minimumThickness = 200
         sidebarItem.maximumThickness = 440
@@ -239,6 +274,13 @@ final class MainSplitViewController: NSSplitViewController {
         rightSplitController.toggleTerminal()
     }
 
+    func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
+        floatingSplitView.isFloatingMode = isFloating
+        floatingSplitView.floatingSpacing = metrics.islandSpacing
+        sidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
+        rightSplitController?.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
+    }
+
     func shutdownTerminal() {
         rightSplitController?.shutdownTerminal()
     }
@@ -250,10 +292,25 @@ final class MainSplitViewController: NSSplitViewController {
 final class RootIDEViewController: NSViewController {
     let workspace: WorkspaceState
     let mainSplitController: MainSplitViewController
+    private var visualEffectView: NSVisualEffectView!
+    private var backdropTintView: NSView!
     private var topHeaderView: NSHostingView<ZedTopHeaderBarView>!
+    private var floatingHeaderView: NSHostingView<FloatingTopHeaderBarView>!
     private var statusBarView: NSHostingView<StatusBarView>!
     private var overlayContainer: WorkspaceOverlayContainerView<WorkspaceOverlayHostView>!
+
+    private var classicHeaderHeightConstraint: NSLayoutConstraint!
+    private var floatingHeaderHeightConstraint: NSLayoutConstraint!
+    private var statusBarHeightConstraint: NSLayoutConstraint!
+    private var splitLeadingConstraint: NSLayoutConstraint!
+    private var splitTrailingConstraint: NSLayoutConstraint!
+    private var splitTopConstraint: NSLayoutConstraint!
+    private var splitBottomConstraint: NSLayoutConstraint!
+
+    private var lastAppliedMetrics: FloatingLayoutMetrics?
+    private var lastAppliedIsFloating: Bool?
     private var themeCancellable: AnyCancellable?
+    private var windowObservers: [NSObjectProtocol] = []
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -263,6 +320,15 @@ final class RootIDEViewController: NSViewController {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func shutdownObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers.removeAll()
+        themeCancellable?.cancel()
+        themeCancellable = nil
     }
 
     override func loadView() {
@@ -275,11 +341,38 @@ final class RootIDEViewController: NSViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
 
+        visualEffectView = NSVisualEffectView()
+        visualEffectView.blendingMode = .behindWindow
+        visualEffectView.material = .underWindowBackground
+        visualEffectView.state = .active
+        visualEffectView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(visualEffectView)
+
+        backdropTintView = NSView()
+        backdropTintView.wantsLayer = true
+        backdropTintView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(backdropTintView)
+
         topHeaderView = NSHostingView(rootView: ZedTopHeaderBarView(workspace: workspace))
         topHeaderView.safeAreaRegions = []
         topHeaderView.translatesAutoresizingMaskIntoConstraints = false
         topHeaderView.clipsToBounds = true
         view.addSubview(topHeaderView)
+
+        let initialMetrics = FloatingLayoutMetrics.resolve(for: view.bounds.size, isFullScreen: false)
+        floatingHeaderView = NSHostingView(
+            rootView: FloatingTopHeaderBarView(
+                workspace: workspace,
+                isCompact: initialMetrics.isCompact,
+                headerHeight: initialMetrics.headerHeight,
+                horizontalPadding: initialMetrics.outerPadding
+            )
+        )
+        floatingHeaderView.safeAreaRegions = []
+        floatingHeaderView.translatesAutoresizingMaskIntoConstraints = false
+        floatingHeaderView.wantsLayer = true
+        floatingHeaderView.layer?.backgroundColor = NSColor.clear.cgColor
+        view.addSubview(floatingHeaderView)
 
         addChild(mainSplitController)
         let splitView = mainSplitController.view
@@ -300,21 +393,44 @@ final class RootIDEViewController: NSViewController {
         overlayContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(overlayContainer)
 
+        classicHeaderHeightConstraint = topHeaderView.heightAnchor.constraint(equalToConstant: 38)
+        floatingHeaderHeightConstraint = floatingHeaderView.heightAnchor.constraint(equalToConstant: initialMetrics.headerHeight)
+        statusBarHeightConstraint = statusBarView.heightAnchor.constraint(equalToConstant: 26)
+        splitLeadingConstraint = splitView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        splitTrailingConstraint = splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        splitTopConstraint = splitView.topAnchor.constraint(equalTo: view.topAnchor, constant: 38)
+        splitBottomConstraint = splitView.bottomAnchor.constraint(equalTo: statusBarView.topAnchor)
+
         NSLayoutConstraint.activate([
+            visualEffectView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            visualEffectView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            visualEffectView.topAnchor.constraint(equalTo: view.topAnchor),
+            visualEffectView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            backdropTintView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropTintView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropTintView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropTintView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
             topHeaderView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topHeaderView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             topHeaderView.topAnchor.constraint(equalTo: view.topAnchor),
-            topHeaderView.heightAnchor.constraint(equalToConstant: 38),
+            classicHeaderHeightConstraint,
 
-            splitView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            splitView.topAnchor.constraint(equalTo: topHeaderView.bottomAnchor),
-            splitView.bottomAnchor.constraint(equalTo: statusBarView.topAnchor),
+            floatingHeaderView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            floatingHeaderView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            floatingHeaderView.topAnchor.constraint(equalTo: view.topAnchor),
+            floatingHeaderHeightConstraint,
+
+            splitLeadingConstraint,
+            splitTrailingConstraint,
+            splitTopConstraint,
+            splitBottomConstraint,
 
             statusBarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             statusBarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             statusBarView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            statusBarView.heightAnchor.constraint(equalToConstant: 26),
+            statusBarHeightConstraint,
 
             overlayContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -322,10 +438,101 @@ final class RootIDEViewController: NSViewController {
             overlayContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
-        // Use the emitted `newThemeID` directly because `@Published` fires on willSet.
-        themeCancellable = ThemeManager.shared.$currentThemeID.sink { [weak self] newThemeID in
-            let bg = NSColor(hex: ThemePalette.palette(for: newThemeID).backgroundHex)
-            self?.view.layer?.backgroundColor = bg.cgColor
+        applyLayoutAndAppearance(force: true)
+
+        let tm = ThemeManager.shared
+        themeCancellable = Publishers.CombineLatest3(
+            tm.$currentThemeID,
+            tm.$activeThemePluginID,
+            tm.$windowLayoutStyle
+        )
+        .dropFirst()
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _, _ in
+            self?.applyLayoutAndAppearance(force: true)
         }
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        installWindowObserversIfNeeded()
+        applyLayoutAndAppearance(force: true)
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard ThemeManager.shared.windowLayoutStyle == .floatingIslands else { return }
+        applyLayoutAndAppearance(force: false)
+    }
+
+    private func installWindowObserversIfNeeded() {
+        guard windowObservers.isEmpty, let window = view.window else { return }
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification
+        ]
+        for name in names {
+            let obs = nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.applyLayoutAndAppearance(force: true)
+                }
+            }
+            windowObservers.append(obs)
+        }
+    }
+
+    private func applyLayoutAndAppearance(force: Bool) {
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let isFullScreen = view.window?.styleMask.contains(.fullScreen) ?? false
+        let metrics = FloatingLayoutMetrics.resolve(for: view.bounds.size, isFullScreen: isFullScreen)
+
+        if !force, lastAppliedIsFloating == isFloating, lastAppliedMetrics == metrics {
+            return
+        }
+        lastAppliedIsFloating = isFloating
+        lastAppliedMetrics = metrics
+
+        visualEffectView.isHidden = !isFloating
+        backdropTintView.isHidden = !isFloating
+        if isFloating {
+            view.layer?.backgroundColor = NSColor.clear.cgColor
+            backdropTintView.layer?.backgroundColor = IslandGlassPalette.backdropTint.cgColor
+        } else {
+            view.layer?.backgroundColor = ZedTheme.background.cgColor
+            backdropTintView.layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        topHeaderView.isHidden = isFloating
+        classicHeaderHeightConstraint.constant = isFloating ? 0 : 38
+
+        floatingHeaderView.isHidden = !isFloating
+        floatingHeaderHeightConstraint.constant = isFloating ? metrics.headerHeight : 0
+        if isFloating {
+            floatingHeaderView.rootView = FloatingTopHeaderBarView(
+                workspace: workspace,
+                isCompact: metrics.isCompact,
+                headerHeight: metrics.headerHeight,
+                horizontalPadding: metrics.outerPadding
+            )
+        }
+
+        statusBarView.isHidden = isFloating
+        statusBarHeightConstraint.constant = isFloating ? 0 : 26
+
+        if isFloating {
+            let topGap: CGFloat = metrics.isCompact ? 3 : 4
+            splitLeadingConstraint.constant = metrics.outerPadding
+            splitTrailingConstraint.constant = -metrics.outerPadding
+            splitTopConstraint.constant = metrics.headerHeight + topGap
+            splitBottomConstraint.constant = -metrics.outerPadding
+        } else {
+            splitLeadingConstraint.constant = 0
+            splitTrailingConstraint.constant = 0
+            splitTopConstraint.constant = 38
+            splitBottomConstraint.constant = 0
+        }
+
+        mainSplitController.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
     }
 }

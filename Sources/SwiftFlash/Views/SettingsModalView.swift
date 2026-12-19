@@ -81,6 +81,10 @@ struct ThemeAndFontSettingsModalView: View {
 
                         Divider().overlay(Color(nsColor: ZedTheme.border))
 
+                        windowLayoutSection
+
+                        Divider().overlay(Color(nsColor: ZedTheme.border))
+
                         // Theme Selector Grid
                         VStack(alignment: .leading, spacing: 8) {
                             Text(L10n("settings.section.theme"))
@@ -395,6 +399,178 @@ struct ThemeAndFontSettingsModalView: View {
             if let escapeMonitor {
                 NSEvent.removeMonitor(escapeMonitor)
                 self.escapeMonitor = nil
+            }
+        }
+    }
+
+    // MARK: - Window Layout Style Section
+
+    private var windowLayoutSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L10n("settings.section.layout"))
+                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+
+            HStack(spacing: 10) {
+                layoutStyleCard(
+                    style: .classic,
+                    title: L10n("settings.layout.classic"),
+                    description: L10n("settings.layout.classicDesc")
+                )
+                layoutStyleCard(
+                    style: .floatingIslands,
+                    title: L10n("settings.layout.floatingIslands"),
+                    description: L10n("settings.layout.floatingIslandsDesc")
+                )
+            }
+        }
+    }
+
+    private func layoutStyleCard(
+        style: WindowLayoutStyle,
+        title: String,
+        description: String
+    ) -> some View {
+        let isSelected = themeManager.windowLayoutStyle == style
+        return Button {
+            themeManager.windowLayoutStyle = style
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                layoutMiniPreview(style: style)
+                    .frame(height: 58)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Color(nsColor: ZedTheme.border).opacity(0.65), lineWidth: 1)
+                    )
+
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(nsColor: isSelected ? ZedTheme.pillText : ZedTheme.primaryText))
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(nsColor: ZedTheme.cursor))
+                    }
+                }
+
+                Text(description)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color(nsColor: isSelected ? ZedTheme.pillBackground.withAlphaComponent(ZedTheme.isDark ? 0.55 : 0.72) : ZedTheme.background))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(
+                        Color(nsColor: isSelected ? ZedTheme.cursor : ZedTheme.border),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func layoutMiniPreview(style: WindowLayoutStyle) -> some View {
+        switch style {
+        case .classic:
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color(nsColor: ZedTheme.tabBarBackground))
+                    .frame(height: 9)
+                    .overlay(alignment: .leading) {
+                        HStack(spacing: 2) {
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFF5F57))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFEBC2E))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0x28C840))).frame(width: 3.5, height: 3.5)
+                        }
+                        .padding(.leading, 4)
+                    }
+                Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+                HStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color(nsColor: ZedTheme.sidebarBackground))
+                        .frame(width: 44)
+                    Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(width: 1)
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Color(nsColor: ZedTheme.background))
+                        Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+                        Rectangle()
+                            .fill(Color(nsColor: ZedTheme.sidebarBackground))
+                            .frame(height: 13)
+                    }
+                }
+                Rectangle().fill(Color(nsColor: ZedTheme.border)).frame(height: 1)
+                Rectangle()
+                    .fill(Color(nsColor: ZedTheme.statusBarBackground))
+                    .frame(height: 6)
+            }
+
+        case .floatingIslands:
+            ZStack {
+                LinearGradient(
+                    colors: ZedTheme.isDark
+                        ? [Color(nsColor: NSColor(hex: 0x263452)), Color(nsColor: NSColor(hex: 0x35294D)), Color(nsColor: NSColor(hex: 0x1D3B46))]
+                        : [Color(nsColor: NSColor(hex: 0xD8E6FB)), Color(nsColor: NSColor(hex: 0xEAE2FA)), Color(nsColor: NSColor(hex: 0xD5EFEA))],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        HStack(spacing: 2) {
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFF5F57))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFEBC2E))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0x28C840))).frame(width: 3.5, height: 3.5)
+                        }
+                        Spacer()
+                        Capsule()
+                            .fill(Color(nsColor: ZedTheme.activeTabBackground).opacity(0.85))
+                            .frame(width: 68, height: 7)
+                            .overlay(Capsule().stroke(Color.white.opacity(ZedTheme.isDark ? 0.25 : 0.7), lineWidth: 0.5))
+                        Spacer()
+                        Capsule()
+                            .fill(Color(nsColor: ZedTheme.activeTabBackground).opacity(0.75))
+                            .frame(width: 24, height: 6)
+                    }
+
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color(nsColor: ZedTheme.sidebarBackground).opacity(0.78))
+                            .frame(width: 44)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .stroke(Color.white.opacity(ZedTheme.isDark ? 0.18 : 0.65), lineWidth: 0.5)
+                            )
+
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(nsColor: ZedTheme.background).opacity(0.92))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .stroke(Color.white.opacity(ZedTheme.isDark ? 0.18 : 0.65), lineWidth: 0.5)
+                                )
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color(nsColor: ZedTheme.sidebarBackground).opacity(0.84))
+                                .frame(height: 12)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .stroke(Color.white.opacity(ZedTheme.isDark ? 0.18 : 0.65), lineWidth: 0.5)
+                                )
+                        }
+                    }
+                }
+                .padding(5)
             }
         }
     }

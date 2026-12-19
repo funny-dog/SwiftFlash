@@ -83,7 +83,9 @@ struct ZedGitPanelView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(
-                    Color(nsColor: isActive ? ZedTheme.activeTabBackground : ZedTheme.sidebarBackground)
+                    themeManager.windowLayoutStyle == .floatingIslands
+                        ? (isActive ? Color(nsColor: IslandGlassPalette.activeTabCapsuleFill) : Color.clear)
+                        : Color(nsColor: isActive ? ZedTheme.activeTabBackground : ZedTheme.sidebarBackground)
                 )
                 .contentShape(Rectangle())
         }
@@ -613,15 +615,19 @@ struct ZedGitPanelView: View {
             .padding(.bottom, 7)
             .padding(.top, 2)
         }
-        .background(Color(nsColor: ZedTheme.background))
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? Color(nsColor: IslandGlassPalette.softPillFill)
+                : Color(nsColor: ZedTheme.background)
+        )
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
+                .fill(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border))
                 .frame(height: 1)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color(nsColor: ZedTheme.border))
+                .fill(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border))
                 .frame(height: 1)
         }
     }
@@ -685,7 +691,11 @@ struct ZedGitPanelView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(Color(nsColor: ZedTheme.sidebarBackground))
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? Color.clear
+                : Color(nsColor: ZedTheme.sidebarBackground)
+        )
     }
 
     // MARK: Shared Split Pill Button

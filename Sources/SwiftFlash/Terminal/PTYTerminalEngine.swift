@@ -1604,6 +1604,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { ThemeManager.shared.windowLayoutStyle != .floatingIslands }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1625,6 +1626,15 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         tm.$activeThemePluginID
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.needsDisplay = true }
+            .store(in: &themeCancellables)
+        tm.$windowLayoutStyle
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.layer?.isOpaque = (ThemeManager.shared.windowLayoutStyle != .floatingIslands)
+                self.layer?.backgroundColor = NSColor.clear.cgColor
+                self.needsDisplay = true
+            }
             .store(in: &themeCancellables)
         tm.$editorFontFamily
             .receive(on: DispatchQueue.main)
@@ -2017,12 +2027,16 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     // MARK: - CoreText Rendering
 
     override func draw(_ dirtyRect: NSRect) {
-        let bgColor = ZedTheme.sidebarBackground
-        bgColor.setFill()
-        dirtyRect.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        if ThemeManager.shared.windowLayoutStyle == .floatingIslands {
+            ctx.clear(dirtyRect)
+        } else {
+            let bgColor = ZedTheme.sidebarBackground
+            bgColor.setFill()
+            dirtyRect.fill()
+        }
 
-        guard let emulator = session?.emulator,
-              let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard let emulator = session?.emulator else { return }
 
         let topCombinedRow = max(0, emulator.scrollback.count - scrollOffsetRows)
         let sel = normalizedSelection()

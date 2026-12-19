@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Window Drag Support for Full-Size Content Titlebar
 
-private struct TitlebarWindowDragArea: NSViewRepresentable {
+struct TitlebarWindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         DraggableTitlebarNSView()
     }
@@ -354,7 +354,8 @@ struct WorkspaceOverlayHostView: View {
         width: CGFloat,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        ZStack(alignment: .topLeading) {
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        return ZStack(alignment: isFloating ? .top : .topLeading) {
             Color.black.opacity(0.001)
                 .ignoresSafeArea()
                 .onTapGesture {
@@ -363,16 +364,21 @@ struct WorkspaceOverlayHostView: View {
 
             content()
                 .frame(width: width)
-                .background(Color(nsColor: ZedTheme.sidebarBackground))
-                .cornerRadius(10)
+                .background(
+                    Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .editor) : ZedTheme.sidebarBackground)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color(nsColor: ZedTheme.border).opacity(0.8), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous)
+                        .stroke(
+                            Color(nsColor: isFloating ? IslandGlassPalette.rimStroke : ZedTheme.border.withAlphaComponent(0.8)),
+                            lineWidth: 1
+                        )
                 )
                 .shadow(color: .black.opacity(ZedTheme.isDark ? 0.45 : 0.18), radius: 18, y: 8)
-                .padding(.top, 39)
-                .padding(.leading, leadingPadding)
+                .padding(.top, isFloating ? FloatingLayoutMetrics.defaultHeaderHeight + 2 : 39)
+                .padding(.leading, isFloating ? 0 : leadingPadding)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isFloating ? .top : .topLeading)
     }
 }

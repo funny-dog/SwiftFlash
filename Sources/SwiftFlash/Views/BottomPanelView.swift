@@ -20,6 +20,7 @@ struct BottomPanelView: View {
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         VStack(spacing: 0) {
             panelHeader
 
@@ -34,7 +35,9 @@ struct BottomPanelView: View {
                 referencesBody
             }
         }
-        .background(Color(nsColor: ZedTheme.sidebarBackground))
+        .background(
+            Color(nsColor: isFloating ? IslandGlassPalette.surfaceColor(for: .terminal) : ZedTheme.sidebarBackground)
+        )
     }
 
     private var panelHeader: some View {
@@ -136,14 +139,26 @@ struct BottomPanelView: View {
                 workspace.onToggleTerminalAction?()
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 28)
-        .background(Color(nsColor: ZedTheme.tabBarBackground))
+        .padding(.horizontal, themeManager.windowLayoutStyle == .floatingIslands ? 12 : 10)
+        .frame(height: themeManager.windowLayoutStyle == .floatingIslands ? 32 : 28)
+        .background(
+            themeManager.windowLayoutStyle == .floatingIslands
+                ? Color.clear
+                : Color(nsColor: ZedTheme.tabBarBackground)
+        )
         .overlay(alignment: .top) {
-            ChromeHairline()
+            if themeManager.windowLayoutStyle != .floatingIslands {
+                ChromeHairline()
+            }
         }
         .overlay(alignment: .bottom) {
-            ChromeHairline(opacity: 0.5)
+            if themeManager.windowLayoutStyle == .floatingIslands {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline(opacity: 0.5)
+            }
         }
     }
 
@@ -383,14 +398,20 @@ private struct BottomPanelTabPillButton: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 3.5)
             .background(
-                RoundedRectangle(cornerRadius: 5)
+                RoundedRectangle(cornerRadius: themeManager.windowLayoutStyle == .floatingIslands ? 7 : 5, style: .continuous)
                     .fill(
                         isActive
-                            ? Color(nsColor: ZedTheme.activeTabBackground)
-                            : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.65) : Color.clear)
+                            ? (themeManager.windowLayoutStyle == .floatingIslands
+                                ? Color(nsColor: IslandGlassPalette.activeTabCapsuleFill)
+                                : Color(nsColor: ZedTheme.activeTabBackground))
+                            : (isHovered
+                                ? (themeManager.windowLayoutStyle == .floatingIslands
+                                    ? Color(nsColor: IslandGlassPalette.softPillFill)
+                                    : Color(nsColor: ZedTheme.hoverBackground).opacity(0.65))
+                                : Color.clear)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 5))
+            .contentShape(RoundedRectangle(cornerRadius: themeManager.windowLayoutStyle == .floatingIslands ? 7 : 5, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
