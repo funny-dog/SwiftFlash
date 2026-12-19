@@ -118,6 +118,12 @@ struct StatusBarView: View {
 
             // Right: Active Editor Metadata (minimal & actionable)
             if let tab = workspace.focusedTab {
+                if tab.isMarkdownPreview {
+                    Text(L10n("editor.markdown.previewReadOnly"))
+                        .font(themeManager.uiSwiftUIFont(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .padding(.horizontal, 4)
+                } else {
                 ChromeGhostPillButton(helpText: L10n("menu.edit.goToLine")) {
                     workspace.presentGoToLine()
                 } label: {
@@ -216,6 +222,7 @@ struct StatusBarView: View {
                         .font(themeManager.uiSwiftUIFont(size: 11, weight: .medium))
                         .foregroundColor(Color(nsColor: tab.language.iconColor).opacity(0.9))
                         .padding(.horizontal, 4)
+                }
                 }
             }
         }

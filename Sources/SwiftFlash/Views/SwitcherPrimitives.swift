@@ -157,7 +157,10 @@ func switcherFuzzyMatches(query: String, candidate: String) -> Bool {
 func switcherAbbreviatedPath(_ url: URL) -> String {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     let path = url.path
-    if path.hasPrefix(home) {
+    if path == home {
+        return "~"
+    }
+    if path.hasPrefix(home + "/") {
         return "~" + path.dropFirst(home.count)
     }
     return path

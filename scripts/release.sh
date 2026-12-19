@@ -152,12 +152,18 @@ check_ci_state() {
   command -v gh >/dev/null 2>&1 || { echo "提示：未安装 gh，跳过远端 CI 状态检查"; return 0; }
   local origin_head
   origin_head="$(git rev-parse origin/main 2>/dev/null || true)"
-  local conclusion=""
+  local run_info=""
   if [ -n "$origin_head" ]; then
-    conclusion="$(gh run list --workflow CI --commit "$origin_head" --json conclusion -q '.[0].conclusion' 2>/dev/null || true)"
+    run_info="$(gh run list --workflow CI --commit "$origin_head" --json status,conclusion -q '.[0] | "\(.status // ""):\(.conclusion // "")"' 2>/dev/null || true)"
   fi
-  if [ -z "$conclusion" ]; then
-    conclusion="$(gh run list --workflow CI --limit 1 --json conclusion -q '.[0].conclusion' 2>/dev/null || true)"
+  if [ -z "$run_info" ] || [ "$run_info" = ":" ]; then
+    run_info="$(gh run list --workflow CI --limit 1 --json status,conclusion -q '.[0] | "\(.status // ""):\(.conclusion // "")"' 2>/dev/null || true)"
+  fi
+  local status="${run_info%%:*}"
+  local conclusion="${run_info#*:}"
+  if [ "$status" = "in_progress" ] || [ "$status" = "queued" ] || [ "$status" = "waiting" ]; then
+    echo "提示：远端 CI 当前状态为 ${status}，本地将执行完整 CI（发布时将等待目标提交的 CI 结果）"
+    return 0
   fi
   case "$conclusion" in
     success) echo "CI 状态：远端最近一次运行成功" ;;
@@ -357,14 +363,14 @@ wait_for_remote_ci() {
   local target_sha="$1"
   echo "等待远端针对提交 $target_sha 的 GitHub Actions CI 启动..."
   local run_id=""
-  for _ in {1..30}; do
+  for _ in {1..60}; do
     run_id="$(gh run list --workflow CI --commit "$target_sha" --json databaseId -q '.[0].databaseId' 2>/dev/null || true)"
     if [ -n "$run_id" ]; then
       break
     fi
     sleep 3
   done
-  [ -n "$run_id" ] || fail "未能在 90 秒内检测到针对提交 $target_sha 的 CI 运行记录"
+  [ -n "$run_id" ] || fail "未能在 180 秒内检测到针对提交 $target_sha 的 CI 运行记录"
   echo "远端 CI 正在运行 (Run ID: $run_id)，等待完成..."
   gh run watch "$run_id" --exit-status
   echo "远端 GitHub Actions CI 运行通过！"

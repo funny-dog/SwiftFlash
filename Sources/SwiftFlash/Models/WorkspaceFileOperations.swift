@@ -368,9 +368,29 @@ extension WorkspaceState {
               segments.allSatisfy({ $0 != "." && $0 != ".." }) else {
             return nil
         }
-        let normalizedBase = baseDir.standardizedFileURL
-        let candidate = normalizedBase.appendingPathComponent(trimmed).standardizedFileURL
-        guard candidate.path.hasPrefix(normalizedBase.path + "/") else {
+        let resolvedBase = baseDir.resolvingSymlinksInPath().standardizedFileURL
+        let basePrefix = resolvedBase.path == "/" ? "/" : resolvedBase.path + "/"
+        let candidate = resolvedBase.appendingPathComponent(trimmed).standardizedFileURL
+        guard candidate.path.hasPrefix(basePrefix) else {
+            return nil
+        }
+        // Resolve the deepest existing ancestor (and candidate itself if present) to block symlink escapes.
+        var probe = candidate
+        var trailing: [String] = []
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: probe.path) && probe.path != resolvedBase.path && probe.path != "/" {
+            trailing.append(probe.lastPathComponent)
+            probe = probe.deletingLastPathComponent()
+        }
+        let resolvedProbe = probe.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedProbe.path == resolvedBase.path || resolvedProbe.path.hasPrefix(basePrefix) else {
+            return nil
+        }
+        var finalURL = resolvedProbe
+        for part in trailing.reversed() {
+            finalURL.appendPathComponent(part)
+        }
+        guard finalURL.path.hasPrefix(basePrefix) else {
             return nil
         }
         return candidate
@@ -526,11 +546,23 @@ extension WorkspaceState {
 
     func promptDeleteItem(at url: URL, isDirectory: Bool) {
         let targetURL = url.standardized
+        let targetPath = targetURL.path
+        let affectedDirtyTabs = openTabs.filter { tab in
+            guard tab.isDirty, let tabPath = tab.url?.standardized.path else { return false }
+            if isDirectory {
+                return tabPath == targetPath || tabPath.hasPrefix(targetPath + "/")
+            }
+            return tabPath == targetPath
+        }
         let alert = NSAlert()
         alert.messageText = L10n("explorer.dialog.deleteTitle", targetURL.lastPathComponent)
-        alert.informativeText = isDirectory
-            ? L10n("explorer.dialog.deleteFolderMessage")
-            : L10n("explorer.dialog.deleteFileMessage")
+        if !affectedDirtyTabs.isEmpty {
+            alert.informativeText = L10n("alert.saveChanges.message")
+        } else {
+            alert.informativeText = isDirectory
+                ? L10n("explorer.dialog.deleteFolderMessage")
+                : L10n("explorer.dialog.deleteFileMessage")
+        }
         alert.alertStyle = .warning
         alert.addButton(withTitle: L10n("explorer.dialog.deleteConfirm"))
         alert.addButton(withTitle: L10n("common.cancel"))
@@ -734,7 +766,25 @@ extension WorkspaceState {
 
     func reopenTab(id tabID: UUID, withEncoding encoding: String.Encoding) {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
-              let url = openTabs[idx].url,
+              let url = openTabs[idx].url else { return }
+        if openTabs[idx].isDirty {
+            let decision = promptUnsavedDecision(
+                title: L10n("alert.saveChanges.titleFormat", openTabs[idx].title),
+                message: L10n("alert.saveChanges.message")
+            )
+            switch decision {
+            case .save:
+                guard saveTab(at: idx) else { return }
+            case .dontSave:
+                break
+            case .cancel:
+                return
+            }
+        }
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size <= Self.maxEditableFileSizeBytes,
               let data = try? Data(contentsOf: url) else { return }
 
         let decoded: String?
@@ -829,13 +879,22 @@ extension WorkspaceState {
         }
 
         guard let targetURL = tab.url else { return false }
+        if !wasNewFile && tab.hasExternalConflict {
+            let alert = NSAlert()
+            alert.messageText = L10n("alert.saveChanges.titleFormat", tab.title)
+            alert.informativeText = L10n("alert.saveChanges.message")
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: L10n("common.save"))
+            alert.addButton(withTitle: L10n("common.cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        }
+        guard let encoded = Self.encodeText(tab.content, encoding: tab.encoding) else {
+            statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+            return false
+        }
         do {
             let startTime = DispatchTime.now().uptimeNanoseconds
-            if let encoded = Self.encodeText(tab.content, encoding: tab.encoding) {
-                try encoded.write(to: targetURL, options: .atomic)
-            } else {
-                try tab.content.write(to: targetURL, atomically: true, encoding: .utf8)
-            }
+            try encoded.write(to: targetURL, options: .atomic)
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
             tab.replaceBufferAndMarkSaved(tab.content)
             openTabs[idx] = tab
@@ -918,10 +977,16 @@ extension WorkspaceState {
                     tab.url = chosen.standardized
                 }
                 guard let url = tab.url else { return false }
+                guard let encoded = Self.encodeText(tab.content, encoding: tab.encoding) else {
+                    statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+                    return false
+                }
                 do {
-                    try tab.content.write(to: url, atomically: true, encoding: .utf8)
+                    try encoded.write(to: url, options: .atomic)
                     tab.replaceBufferAndMarkSaved(tab.content)
                     snapshot.openTabs[idx] = tab
+                    // Persist each saved background tab immediately so later cancel/failure does not lose URLs.
+                    projectSessions[sessionKey] = snapshot
                 } catch {
                     statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
                     return false

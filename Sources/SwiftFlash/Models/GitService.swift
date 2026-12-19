@@ -108,7 +108,7 @@ enum GitService {
         )
         guard res.exitCode == 0 else { return nil }
         let parsed = parsePorcelainV2(res.stdout, repoTopLevel: topLevel)
-        let (ahead, behind) = resolveAheadBehind(for: parsed, in: topLevel)
+        // Keep light status refreshes truly single-process; full refreshes resolve ahead/behind fallback.
         return GitMetadataSnapshot(
             repoTopLevel: topLevel,
             branch: parsed.branch,
@@ -119,8 +119,8 @@ enum GitService {
             commitHistory: [],
             lastCommitShortHash: parsed.headOID == "(initial)" ? "" : String(parsed.headOID.prefix(7)),
             lastCommitSubject: "",
-            aheadCount: ahead,
-            behindCount: behind,
+            aheadCount: parsed.aheadCount,
+            behindCount: parsed.behindCount,
             includesDetails: false
         )
     }
@@ -393,7 +393,18 @@ enum GitService {
         return (parsed.aheadCount, parsed.behindCount)
     }
 
-    static func resolvePushArguments(for branch: String, in repoDir: URL) -> [String] {
+    static func resolveCurrentBranchName(in repoDir: URL) -> String? {
+        let res = runGit(
+            ["--no-optional-locks", "symbolic-ref", "--short", "-q", "HEAD"],
+            in: repoDir,
+            timeoutSeconds: 6
+        )
+        guard res.exitCode == 0 else { return nil }
+        let name = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    static func resolvePushArguments(for branch: String? = nil, in repoDir: URL) -> [String] {
         let upstreamRes = runGit(
             ["--no-optional-locks", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
             in: repoDir,
@@ -403,7 +414,8 @@ enum GitService {
            !upstreamRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return ["push"]
         }
-        guard !branch.isEmpty, branch != "HEAD" else {
+        // Prefer live symbolic-ref so detached HEAD hashes or stale UI state never get pushed with -u.
+        guard let resolvedBranch = resolveCurrentBranchName(in: repoDir) else {
             return ["push"]
         }
         let remotesRes = runGit(["--no-optional-locks", "remote"], in: repoDir, timeoutSeconds: 6)
@@ -414,10 +426,15 @@ enum GitService {
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        guard let targetRemote = remotes.contains("origin") ? "origin" : remotes.first else {
+        let targetRemote: String
+        if remotes.contains("origin") {
+            targetRemote = "origin"
+        } else if remotes.count == 1, let only = remotes.first {
+            targetRemote = only
+        } else {
             return ["push"]
         }
-        return ["push", "-u", targetRemote, branch]
+        return ["push", "-u", "--", targetRemote, resolvedBranch]
     }
 
     // MARK: - Gutter Unified-Zero Diff Hunks & Virtual Diff Jump
@@ -1251,7 +1268,7 @@ extension WorkspaceState {
     }
 
     func performGitRemoteAction(_ action: String) {
-        guard isGitRepository else { return }
+        guard isGitRepository, !isGitOperationInProgress else { return }
         let repoDir = gitRepoTopLevel ?? rootURL
         let expectedRoot = rootURL.standardized.path
         let normalized = action.lowercased()
@@ -1267,13 +1284,12 @@ extension WorkspaceState {
             return
         }
 
-        let currentBranch = gitBranch
         beginGitOperation()
         statusMessage = L10n("status.runningGitFormat", normalized)
 
         Task.detached(priority: .userInitiated) {
             let finalArgs = normalized == "push"
-                ? GitService.resolvePushArguments(for: currentBranch, in: repoDir)
+                ? GitService.resolvePushArguments(in: repoDir)
                 : args
             let res = GitService.runGit(finalArgs, in: repoDir, timeoutSeconds: 45)
             await MainActor.run { [weak self] in

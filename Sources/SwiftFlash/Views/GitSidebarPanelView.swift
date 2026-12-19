@@ -394,6 +394,14 @@ struct ZedGitPanelView: View {
     }
 
     private var primaryRemoteAction: (action: String, title: String, icon: String, isEmphasized: Bool) {
+        if workspace.gitAheadCount > 0 && workspace.gitBehindCount > 0 {
+            return (
+                action: "pull",
+                title: "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))",
+                icon: "arrow.down",
+                isEmphasized: true
+            )
+        }
         if workspace.gitAheadCount > 0 {
             return (
                 action: "push",
@@ -714,6 +722,7 @@ struct ZedGitPanelView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isLoading)
             .fixedSize()
 
             Rectangle()
@@ -734,6 +743,7 @@ struct ZedGitPanelView: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
+            .disabled(isLoading)
             .fixedSize()
         }
         .background(

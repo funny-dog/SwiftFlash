@@ -33,7 +33,7 @@ final class LocalizationManager: ObservableObject {
     }
 
     private nonisolated static let formatSpecifierRegex = try! NSRegularExpression(
-        pattern: #"%(?:%|(?:\d+\$)?[-+# 0]*(?:\d+)?(?:\.\d+)?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSpaAF])"#
+        pattern: #"%(?:%|(?:\d+\$)?[-+# 0]*(?:\d{1,3})?(?:\.\d{1,3})?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSpaAF])"#
     )
 
     /// The language plugin ID saved for the next launch (persisted immediately).
@@ -107,48 +107,75 @@ final class LocalizationManager: ObservableObject {
 
     struct ParsedFormatSpecifier: Equatable, Sendable {
         let position: Int?
+        let lengthModifier: String
         let conversion: String
     }
 
-    nonisolated static func parseFormatSpecifiers(from text: String) -> [ParsedFormatSpecifier] {
+    nonisolated static func parseFormatSpecifiers(from text: String) -> [ParsedFormatSpecifier]? {
         let ns = text as NSString
         let matches = formatSpecifierRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        return matches.compactMap { match in
+        // Reject any '%' that is not covered by a valid allowed specifier match (catches %*d, %n, %99999d, lone %).
+        var covered = Array(repeating: false, count: ns.length)
+        var parsed: [ParsedFormatSpecifier] = []
+        for match in matches {
+            let start = match.range.location
+            let end = start + match.range.length
+            for idx in start..<end where idx >= 0 && idx < covered.count {
+                covered[idx] = true
+            }
             let token = ns.substring(with: match.range)
-            if token == "%%" { return nil }
+            if token == "%%" { continue }
             guard let lastChar = token.last else { return nil }
             var position: Int?
             let afterPercent = token.dropFirst()
+            var rest = afterPercent[...]
             if let dollarIdx = afterPercent.firstIndex(of: "$") {
                 let digits = String(afterPercent[..<dollarIdx])
-                if let parsed = Int(digits) {
-                    position = parsed
+                if let p = Int(digits), p >= 1, p <= 32 {
+                    position = p
                 } else {
-                    position = -1
+                    return nil
+                }
+                rest = afterPercent[afterPercent.index(after: dollarIdx)...]
+            }
+            // Extract optional C length modifier directly preceding the conversion char.
+            let body = rest.dropLast()
+            var lengthModifier = ""
+            for mod in ["ll", "hh", "l", "h", "z", "t", "j"] {
+                if body.hasSuffix(mod) {
+                    lengthModifier = mod
+                    break
                 }
             }
-            return ParsedFormatSpecifier(position: position, conversion: String(lastChar))
+            parsed.append(ParsedFormatSpecifier(
+                position: position,
+                lengthModifier: lengthModifier,
+                conversion: String(lastChar)
+            ))
         }
-    }
-
-    nonisolated static func extractFormatSpecifiers(from text: String) -> [String] {
-        parseFormatSpecifiers(from: text).map(\.conversion)
+        // Any uncovered '%' (0x0025) means an unescaped or disallowed format sequence.
+        for idx in 0..<ns.length where ns.character(at: idx) == 0x0025 && !covered[idx] {
+            return nil
+        }
+        return parsed
     }
 
     nonisolated static func hasMatchingFormatSpecifiers(_ candidate: String, reference: String) -> Bool {
-        let refSpecs = parseFormatSpecifiers(from: reference)
-        let candSpecs = parseFormatSpecifiers(from: candidate)
+        guard let refSpecs = parseFormatSpecifiers(from: reference),
+              let candSpecs = parseFormatSpecifiers(from: candidate) else {
+            return false
+        }
 
         // Reject unescaped stray '%' or invalid positional specs
         guard candSpecs.count == refSpecs.count else { return false }
         if refSpecs.isEmpty { return true }
 
-        // Build expected type list by 1-based argument index from reference
+        // Build expected type+length signature list by 1-based argument index from reference
         var refTypes = Array(repeating: "", count: refSpecs.count)
         for (idx, spec) in refSpecs.enumerated() {
             let slot = (spec.position ?? (idx + 1)) - 1
             guard slot >= 0 && slot < refTypes.count else { return false }
-            refTypes[slot] = spec.conversion
+            refTypes[slot] = spec.lengthModifier + spec.conversion
         }
 
         let hasPositional = candSpecs.contains { $0.position != nil }
@@ -163,11 +190,11 @@ final class LocalizationManager: ObservableObject {
                     return false
                 }
                 guard seenPositions.insert(pos).inserted else { return false }
-                guard refTypes[pos - 1] == spec.conversion else { return false }
+                guard refTypes[pos - 1] == spec.lengthModifier + spec.conversion else { return false }
             }
             return true
         } else {
-            return candSpecs.map(\.conversion) == refTypes
+            return candSpecs.map { $0.lengthModifier + $0.conversion } == refTypes
         }
     }
 
@@ -492,6 +519,7 @@ final class LocalizationManager: ObservableObject {
         "alert.saveChanges.titleFormat": "Save changes to \"%@\"?",
         "alert.saveChanges.message": "Your changes will be lost if you don't save them.",
         "alert.unsavedQuit.titleFormat": "You have %d unsaved file(s). Save changes before quitting?",
+        "alert.unsavedFiles.titleFormat": "You have %d unsaved file(s). Save changes before continuing?",
         "alert.unsavedQuit.message": "Unsaved changes will be lost if you quit without saving.",
         "alert.unsavedQuit.saveAll": "Save All & Quit",
         "alert.unsavedQuit.quitWithoutSaving": "Quit Without Saving",
@@ -787,6 +815,7 @@ final class LocalizationManager: ObservableObject {
         "status.gitTimedOutFormat": "Git %@ 执行超时",
 
         "alert.unsavedQuit.titleFormat": "有 %d 个未保存的文件，退出前是否保存更改？",
+        "alert.unsavedFiles.titleFormat": "有 %d 个未保存的文件，继续前是否保存更改？",
         "alert.unsavedQuit.message": "如果不保存直接退出，未保存的修改将会丢失。",
         "alert.unsavedQuit.saveAll": "全部保存并退出",
         "alert.unsavedQuit.quitWithoutSaving": "不保存并退出",

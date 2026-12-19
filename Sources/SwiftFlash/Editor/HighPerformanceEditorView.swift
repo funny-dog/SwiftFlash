@@ -1102,6 +1102,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             gutterView.needsDisplay = true
             updateCursorStatus()
             highlightedRanges.removeAll()
+            foldableRanges = []
+            detectedSwiftTests = []
+            gutterView.foldableLineStarts = []
+            gutterView.runnableTestLines = []
             if !isLargeFileMode {
                 let nsContent = tab.content as NSString
                 lexicalCheckpoints = LexicalCheckpointTable.build(for: nsContent, language: tab.language)
@@ -1110,9 +1114,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 scheduleViewportHighlight(debounceMs: 0)
             } else {
                 lexicalCheckpoints = LexicalCheckpointTable()
-                foldableRanges = []
-                detectedSwiftTests = []
-                gutterView.foldableLineStarts = []
+                gutterView.foldedLineStarts = []
                 gutterView.runnableTestLines = []
                 gutterView.gitDiffLines = [:]
             }
@@ -1212,14 +1214,16 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     private func scheduleFoldableRangesRecompute(debounceMs: UInt64) {
         foldComputeTask?.cancel()
-        guard !isLargeFileMode else { return }
+        guard !isLargeFileMode, let expectedTabID = currentTabID else { return }
         foldComputeTask = Task { [weak self] in
             if debounceMs > 0 {
                 try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
             }
             guard !Task.isCancelled else { return }
             let snapshot: (text: String, language: CodeLanguage)? = await MainActor.run { [weak self] in
-                guard let self, let str = self.textView.textStorage?.string else { return nil }
+                guard let self, self.currentTabID == expectedTabID, let str = self.textView.textStorage?.string else {
+                    return nil
+                }
                 return (str, self.textView.currentLanguage)
             }
             guard let snapshot, !Task.isCancelled else { return }
@@ -1232,7 +1236,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.currentTabID == expectedTabID else { return }
                 self.foldableRanges = computed.0
                 self.detectedSwiftTests = computed.1
                 self.gutterView.foldableLineStarts = Set(computed.0.map(\.startLine))
@@ -1473,7 +1477,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     nonisolated func textView(_ textView: TextView, willReplaceContentsIn range: NSRange, with string: String) {
         MainActor.assumeIsolated {
-            guard !isProgrammaticUpdate else {
+            let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
+            let isMultiCursor = textView.selectionManager.textSelections.count > 1
+            // During multi-cursor edits or undo/redo, NSTextStorage batches changes inside beginEditing()
+            // and lineStorage is stale until endEditing(); fall back to full sync to prevent range drift.
+            guard !isProgrammaticUpdate, !isUndoOrRedo, !isMultiCursor else {
                 pendingIncrementalChange = nil
                 return
             }
@@ -2157,7 +2165,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let rev = hoverRevision
         lastHoverOffset = offset
 
-        guard let workspace,
+        guard !isLargeFileMode,
+              let workspace,
               let tab = displayedTab,
               let fileURL = tab.url,
               let pos = lspPosition(for: offset) else {
@@ -2277,7 +2286,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func goToDefinition(atOffset offset: Int) {
-        guard let workspace,
+        guard !isLargeFileMode,
+              let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
               let fileURL = tab.url,
               let pos = lspPosition(for: offset) else {
@@ -2299,7 +2309,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             )
             await MainActor.run {
                 guard let workspace else { return }
-                guard let first = locations.first, let targetURL = URL(string: first.uri) else {
+                guard let first = locations.first,
+                      let targetURL = URL(string: first.uri),
+                      targetURL.isFileURL else {
                     workspace.statusMessage = L10n("lsp.definition.notFound")
                     return
                 }
@@ -2315,7 +2327,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func findReferences(atOffset offset: Int) {
-        guard let workspace,
+        guard !isLargeFileMode,
+              let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
               let pos = lspPosition(for: offset) else {
             return
@@ -2383,7 +2396,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func triggerCodeActions() {
-        guard let workspace,
+        guard !isLargeFileMode,
+              let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
               let fileURL = tab.url,
               tab.virtualKey == nil else {
@@ -2444,15 +2458,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             ?? NSRect(x: textView.edgeInsets.left, y: scrollView.documentVisibleRect.origin.y + 12, width: 2, height: 18)
         let pointInSelf = textView.convert(NSPoint(x: anchorRect.minX, y: anchorRect.maxY), to: self)
         menu.popUp(positioning: nil, at: pointInSelf, in: self)
+        activeCodeActionMenuTargets.removeAll()
     }
 
     func triggerRenameSymbol() {
-        guard let workspace,
+        guard !isLargeFileMode,
+              let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
               let fileURL = tab.url,
               tab.virtualKey == nil else {
             return
         }
+        let expectedTabID = tab.id
         let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
         guard let pos = lspPosition(for: offset) else { return }
 
@@ -2485,9 +2502,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     initialName = fallbackName
                 }
 
-                guard let newName = self.promptRenameNewName(initialName: initialName),
+                guard self.currentTabID == expectedTabID,
+                      self.displayedTab?.content == content,
+                      let newName = self.promptRenameNewName(initialName: initialName),
                       !newName.isEmpty,
                       newName != initialName else {
+                    return
+                }
+                guard self.currentTabID == expectedTabID,
+                      self.displayedTab?.content == content else {
                     return
                 }
 

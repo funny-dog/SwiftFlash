@@ -992,6 +992,14 @@ final class LSPManager: ObservableObject {
         }
 
         await ensureStatusesScanned()
+        // Re-check after awaiting status scan to avoid TOCTOU double-spawning two servers.
+        if let existing = sessions[key], existing.isInitialized {
+            return existing
+        }
+        if let inFlight = startingTasks[key] {
+            return await inFlight.value
+        }
+
         let executablePath: String?
         if let known = status(for: def.id).executablePath {
             executablePath = known
@@ -1007,6 +1015,7 @@ final class LSPManager: ObservableObject {
 
         let startTask = Task<LSPServerConnection?, Never> { [weak self] in
             guard let self else { return nil }
+            var createdConn: LSPServerConnection?
             do {
                 let conn = try LSPServerConnection(
                     serverID: def.id,
@@ -1014,13 +1023,14 @@ final class LSPManager: ObservableObject {
                     arguments: def.arguments,
                     workspaceRoot: workspaceRoot
                 )
+                createdConn = conn
                 let normalizedRoot = workspaceRoot.standardized
                 self.sessionWorkspaceRoots[key] = normalizedRoot
-                conn.onDiagnostics = { [weak self] uriString, diagnostics in
+                conn.onDiagnostics = { [weak self, weak conn] uriString, diagnostics in
                     guard let fileURL = URL(string: uriString) else { return }
                     let stdURL = fileURL.standardized
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
+                    Task { @MainActor [weak self, weak conn] in
+                        guard let self, let conn, self.sessions[key] === conn else { return }
                         if diagnostics.isEmpty {
                             self.publishedDiagnosticURLsBySession[key]?.remove(stdURL)
                         } else {
@@ -1038,9 +1048,9 @@ final class LSPManager: ObservableObject {
                         )
                     }
                 }
-                conn.onApplyWorkspaceEdit = { [weak self] edit, label in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
+                conn.onApplyWorkspaceEdit = { [weak self, weak conn] edit, label in
+                    Task { @MainActor [weak self, weak conn] in
+                        guard let self, let conn, self.sessions[key] === conn else { return }
                         var userInfo: [String: Any] = [
                             "edit": edit,
                             "workspaceRoot": normalizedRoot
@@ -1055,9 +1065,9 @@ final class LSPManager: ObservableObject {
                         )
                     }
                 }
-                conn.onTerminated = { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
+                conn.onTerminated = { [weak self, weak conn] in
+                    Task { @MainActor [weak self, weak conn] in
+                        guard let self, let conn, self.sessions[key] === conn else { return }
                         self.clearDiagnostics(forSessionKey: key)
                         self.clearSessionState(forSessionKey: key)
                         self.activeServerIDs = Set(self.sessions.values.map(\.serverID))
@@ -1066,19 +1076,28 @@ final class LSPManager: ObservableObject {
                 try await conn.initialize()
                 guard !Task.isCancelled else {
                     conn.shutdownNow()
+                    if self.sessions[key] === nil {
+                        self.sessionWorkspaceRoots.removeValue(forKey: key)
+                    }
                     return nil
                 }
                 self.sessions[key] = conn
                 self.activeServerIDs.insert(def.id)
                 return conn
             } catch {
+                createdConn?.shutdownNow()
+                if self.sessions[key] === nil {
+                    self.sessionWorkspaceRoots.removeValue(forKey: key)
+                }
                 return nil
             }
         }
 
         startingTasks[key] = startTask
         let result = await startTask.value
-        startingTasks.removeValue(forKey: key)
+        if startingTasks[key] == startTask {
+            startingTasks.removeValue(forKey: key)
+        }
         return result
     }
 

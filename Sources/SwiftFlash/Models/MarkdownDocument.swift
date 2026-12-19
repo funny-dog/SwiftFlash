@@ -127,6 +127,36 @@ struct MarkdownDocument: Equatable, Sendable {
         }
 
         while idx < text.endIndex {
+            // Skip inline code spans (`...` or ``...``) so example image syntax is never rendered or fetched.
+            if text[idx] == "`" {
+                var tickCount = 0
+                var cursor = idx
+                while cursor < text.endIndex && text[cursor] == "`" {
+                    tickCount += 1
+                    cursor = text.index(after: cursor)
+                }
+                let fence = String(repeating: "`", count: tickCount)
+                var search = cursor
+                var closedEnd: String.Index?
+                while let range = text.range(of: fence, range: search..<text.endIndex) {
+                    let afterMatch = range.upperBound
+                    let prevIsTick = range.lowerBound > cursor && text[text.index(before: range.lowerBound)] == "`"
+                    let nextIsTick = afterMatch < text.endIndex && text[afterMatch] == "`"
+                    if !prevIsTick && !nextIsTick {
+                        closedEnd = afterMatch
+                        break
+                    }
+                    search = afterMatch
+                }
+                if let end = closedEnd {
+                    buffer.append(contentsOf: text[idx..<end])
+                    idx = end
+                } else {
+                    buffer.append(contentsOf: text[idx..<cursor])
+                    idx = cursor
+                }
+                continue
+            }
             if let parsed = parseImageToken(in: text, from: idx, id: nextID) {
                 flushBuffer()
                 segments.append(.image(parsed.item))
@@ -372,7 +402,7 @@ struct MarkdownDocument: Equatable, Sendable {
     }
 
     private static let htmlWrapperRegex = try! NSRegularExpression(
-        pattern: #"^</?(?:div|p|br|hr|center|details|summary)(?:\s+[^>]*)?\s*/?>$"#,
+        pattern: #"^</?(?:div|p|br|hr|center|details|summary)(?:\s+[^\s>][^>]*)?\s*/?>$"#,
         options: [.caseInsensitive]
     )
 
@@ -665,16 +695,41 @@ struct MarkdownDocument: Equatable, Sendable {
         from start: String.Index,
         id: Int
     ) -> (item: MarkdownImageItem, endIndex: String.Index)? {
-        let slice = text[start...]
-        guard slice.lowercased().hasPrefix("<img"),
-              slice.count > 4 else {
+        // Avoid allocating slice.lowercased() for the rest of the line on every `<` (O(n^2) fix).
+        var cursor = start
+        guard text[cursor] == "<" else { return nil }
+        let expected: [UInt8] = [0x69, 0x6D, 0x67] // "img"
+        for byte in expected {
+            cursor = text.index(after: cursor)
+            guard cursor < text.endIndex,
+                  let ascii = text[cursor].asciiValue else {
+                return nil
+            }
+            let lower = (ascii >= 0x41 && ascii <= 0x5A) ? (ascii + 32) : ascii
+            guard lower == byte else { return nil }
+        }
+        let afterName = text.index(after: cursor)
+        guard afterName < text.endIndex,
+              text[afterName].isWhitespace || text[afterName] == "/" || text[afterName] == ">" else {
             return nil
         }
-        let afterName = text.index(start, offsetBy: 4)
-        guard afterName < text.endIndex, text[afterName].isWhitespace || text[afterName] == "/" || text[afterName] == ">" else {
-            return nil
+        // Scan for closing `>` while respecting quoted attribute values.
+        var scan = afterName
+        var activeQuote: Character?
+        var closeAngle: String.Index?
+        while scan < text.endIndex {
+            let ch = text[scan]
+            if let q = activeQuote {
+                if ch == q { activeQuote = nil }
+            } else if ch == "\"" || ch == "'" {
+                activeQuote = ch
+            } else if ch == ">" {
+                closeAngle = scan
+                break
+            }
+            scan = text.index(after: scan)
         }
-        guard let closeAngle = slice.firstIndex(of: ">") else { return nil }
+        guard let closeAngle else { return nil }
         let tag = String(text[start...closeAngle])
         let nsTag = tag as NSString
         let fullRange = NSRange(location: 0, length: nsTag.length)

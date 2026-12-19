@@ -274,18 +274,92 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Networking
 
+    private nonisolated static let maxDownloadBytes = 20 * 1024 * 1024
+    private nonisolated static let maxExtractedFiles = 2_000
+    private nonisolated static let maxExtractedBytes = 50 * 1024 * 1024
+
+    private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        nonisolated func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if request.url?.scheme?.lowercased() == "https" {
+                completionHandler(request)
+            } else {
+                completionHandler(nil)
+            }
+        }
+    }
+
     private func downloadData(from url: URL) async throws -> Data {
         guard url.scheme?.lowercased() == "https" else {
             throw PluginError.invalidURL(url.absoluteString)
         }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        let delegate = HTTPSOnlyRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         if let http = response as? HTTPURLResponse {
             guard (200...299).contains(http.statusCode) else {
                 throw PluginError.httpStatus(http.statusCode, url.lastPathComponent)
             }
+            if http.expectedContentLength > Int64(Self.maxDownloadBytes) {
+                throw PluginError.invalidPluginPackage("Plugin archive exceeds size limit")
+            }
+        }
+        var data = Data()
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            data.append(byte)
+            if data.count > Self.maxDownloadBytes {
+                throw PluginError.invalidPluginPackage("Plugin archive exceeds size limit")
+            }
         }
         return data
+    }
+
+    private nonisolated static func validateZipArchiveBeforeExtraction(zipURL: URL) throws {
+        // Inspect archive entries using Python's stdlib zipfile to reject symlinks, traversal, and zip bombs before ditto writes to disk.
+        let script = """
+        import sys, zipfile
+        path, max_files, max_bytes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            if len(infos) > max_files:
+                print("Too many archive entries", file=sys.stderr)
+                sys.exit(2)
+            total = 0
+            for info in infos:
+                name = info.filename
+                if name.startswith("/") or "\\\\" in name or ".." in name.split("/"):
+                    print(f"Unsafe entry path: {name}", file=sys.stderr)
+                    sys.exit(3)
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    print(f"Symlink entry disallowed: {name}", file=sys.stderr)
+                    sys.exit(4)
+                total += info.file_size
+                if total > max_bytes:
+                    print("Archive uncompressed size exceeds limit", file=sys.stderr)
+                    sys.exit(5)
+        """
+        let res = ProcessRunner.run(
+            executablePath: "/usr/bin/python3",
+            arguments: ["-c", script, zipURL.path, "\(maxExtractedFiles)", "\(maxExtractedBytes)"],
+            timeoutSeconds: 15
+        )
+        guard res.exitCode == 0 else {
+            let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw PluginError.invalidPluginPackage(reason.isEmpty ? "Archive validation failed" : reason)
+        }
     }
 
     nonisolated static func validateNoEscapingSymlinks(in directory: URL) -> Bool {
@@ -323,6 +397,7 @@ final class PluginManager: ObservableObject {
 
         let zipURL = tempRoot.appendingPathComponent("plugin.zip")
         try data.write(to: zipURL)
+        try Self.validateZipArchiveBeforeExtraction(zipURL: zipURL)
 
         let extractDir = tempRoot.appendingPathComponent("extracted", isDirectory: true)
         try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)

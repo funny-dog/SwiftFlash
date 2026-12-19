@@ -158,7 +158,7 @@ struct SidebarView: View {
                                     activeFilePath: currentPath,
                                     uiFontSize: themeManager.uiFontSize,
                                     uiFontFamily: themeManager.uiFontFamily,
-                                    themeID: themeManager.currentThemeID,
+                                    themeCacheKey: themeManager.activeThemeCacheKey,
                                     depth: 0,
                                     actions: actions
                                 )
@@ -212,7 +212,7 @@ private struct FileTreeNodeView: View {
     let activeFilePath: String?
     let uiFontSize: CGFloat
     let uiFontFamily: String
-    let themeID: ThemeID
+    let themeCacheKey: String
     let depth: Int
     let actions: FileTreeActions
     @State private var isHovered = false
@@ -222,7 +222,7 @@ private struct FileTreeNodeView: View {
     }
 
     var body: some View {
-        let _ = themeID
+        let _ = themeCacheKey
         let _ = uiFontFamily
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
@@ -333,7 +333,7 @@ private struct FileTreeNodeView: View {
                         activeFilePath: activeFilePath,
                         uiFontSize: uiFontSize,
                         uiFontFamily: uiFontFamily,
-                        themeID: themeID,
+                        themeCacheKey: themeCacheKey,
                         depth: depth + 1,
                         actions: actions
                     )

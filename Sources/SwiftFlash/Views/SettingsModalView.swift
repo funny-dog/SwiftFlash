@@ -12,7 +12,6 @@ struct ThemeAndFontSettingsModalView: View {
     @State private var escapeMonitor: Any?
     @State private var pendingInstallEntry: RemotePluginEntry?
     @State private var isCloseHovered = false
-    @State private var isCommitAICustomExpanded = false
     @State private var apiKeyDraft = ""
     @State private var apiKeySaveFeedback: String? = nil
 
@@ -369,11 +368,14 @@ struct ThemeAndFontSettingsModalView: View {
         .shadow(color: .black.opacity(ZedTheme.isDark ? 0.55 : 0.22), radius: 26, y: 12)
         .onAppear {
             commitSettings.reloadZedConfig()
-            isCommitAICustomExpanded = true
             if pluginManager.remotePlugins.isEmpty && !pluginManager.isFetchingRegistry {
                 Task {
                     await pluginManager.fetchRemoteRegistry()
                 }
+            }
+            if let escapeMonitor {
+                NSEvent.removeMonitor(escapeMonitor)
+                self.escapeMonitor = nil
             }
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard let hostWindow = workspace.hostWindow,
@@ -415,6 +417,8 @@ struct ThemeAndFontSettingsModalView: View {
                 if activeSource.preset != nil {
                     Button {
                         commitSettings.resetActivePresetToDefault()
+                        apiKeyDraft = ""
+                        apiKeySaveFeedback = nil
                     } label: {
                         Text(L10n("common.reset"))
                             .font(.system(size: 11, weight: .medium))

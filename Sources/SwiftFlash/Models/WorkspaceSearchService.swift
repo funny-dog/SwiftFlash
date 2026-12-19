@@ -105,11 +105,6 @@ enum WorkspaceSearchEngine {
         return regex
     }
 
-    static func globMatches(pattern: String, string: String) -> Bool {
-        let regex = globToRegexPattern(pattern)
-        return string.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil
-    }
-
     /// Streams ripgrep output incrementally and terminates the `rg` child process immediately
     /// once `maxMatches` is reached or the parent `Task` is cancelled.
     static func searchWithRipgrepIfAvailable(
@@ -158,6 +153,7 @@ enum WorkspaceSearchEngine {
 
         let errHandle = errPipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
+            defer { try? errHandle.close() }
             _ = try? errHandle.readToEnd()
         }
 
@@ -191,11 +187,20 @@ enum WorkspaceSearchEngine {
             )
         }
 
+        let pid = process.processIdentifier
+        let timeoutWorkItem = DispatchWorkItem {
+            if process.isRunning {
+                ProcessRunner.terminateProcessTree(rootPID: pid)
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12.0, execute: timeoutWorkItem)
+        defer { timeoutWorkItem.cancel() }
+
         let outHandle = outPipe.fileHandleForReading
         while true {
             if Task.isCancelled || Date() > deadline {
                 stoppedEarly = true
-                ProcessRunner.terminateProcessTree(rootPID: process.processIdentifier)
+                ProcessRunner.terminateProcessTree(rootPID: pid)
                 break
             }
             let chunk = (try? outHandle.read(upToCount: 32_768)) ?? Data()
@@ -204,7 +209,7 @@ enum WorkspaceSearchEngine {
                 parseRGLine(line)
                 if matches.count >= maxMatches {
                     stoppedEarly = true
-                    ProcessRunner.terminateProcessTree(rootPID: process.processIdentifier)
+                    ProcessRunner.terminateProcessTree(rootPID: pid)
                     break
                 }
             }

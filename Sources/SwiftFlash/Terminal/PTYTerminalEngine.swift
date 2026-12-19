@@ -1153,20 +1153,20 @@ final class PTYProcessController: @unchecked Sendable {
             lock.lock()
             guard !isClosed, masterFD >= 0 else {
                 pendingWriteBuffer.removeAll(keepingCapacity: false)
-                let wSource = writeSource
-                let shouldSuspend = isWriteSourceResumed
-                if shouldSuspend { isWriteSourceResumed = false }
+                if isWriteSourceResumed {
+                    isWriteSourceResumed = false
+                    writeSource?.suspend()
+                }
                 lock.unlock()
-                if shouldSuspend { wSource?.suspend() }
                 return
             }
 
             guard !pendingWriteBuffer.isEmpty else {
-                let wSource = writeSource
-                let shouldSuspend = isWriteSourceResumed
-                if shouldSuspend { isWriteSourceResumed = false }
+                if isWriteSourceResumed {
+                    isWriteSourceResumed = false
+                    writeSource?.suspend()
+                }
                 lock.unlock()
-                if shouldSuspend { wSource?.suspend() }
                 return
             }
 
@@ -1196,20 +1196,18 @@ final class PTYProcessController: @unchecked Sendable {
                 lock.lock()
                 if !isClosed, let wSource = writeSource, !isWriteSourceResumed {
                     isWriteSourceResumed = true
-                    lock.unlock()
                     wSource.resume()
-                } else {
-                    lock.unlock()
                 }
+                lock.unlock()
                 return
             } else {
                 lock.lock()
                 pendingWriteBuffer.removeAll(keepingCapacity: false)
-                let wSource = writeSource
-                let shouldSuspend = isWriteSourceResumed
-                if shouldSuspend { isWriteSourceResumed = false }
+                if isWriteSourceResumed {
+                    isWriteSourceResumed = false
+                    writeSource?.suspend()
+                }
                 lock.unlock()
-                if shouldSuspend { wSource?.suspend() }
                 return
             }
         }
@@ -1220,16 +1218,18 @@ final class PTYProcessController: @unchecked Sendable {
         let fd = masterFD
         let pid = childPID
         let closed = isClosed
-        lock.unlock()
-        guard !closed, fd >= 0 else { return }
-
         var ws = winsize(
             ws_row: UInt16(clamping: max(4, rows)),
             ws_col: UInt16(clamping: max(20, cols)),
             ws_xpixel: 0,
             ws_ypixel: 0
         )
-        _ = ioctl(fd, TIOCSWINSZ, &ws)
+        if !closed, fd >= 0 {
+            _ = ioctl(fd, TIOCSWINSZ, &ws)
+        }
+        lock.unlock()
+        guard !closed, fd >= 0 else { return }
+
         if pid > 0 {
             _ = kill(-pid, SIGWINCH)
         }
@@ -1249,15 +1249,16 @@ final class PTYProcessController: @unchecked Sendable {
         writeSource = nil
         isWriteSourceResumed = false
         pendingWriteBuffer.removeAll(keepingCapacity: false)
-        lock.unlock()
-
-        guard !alreadyClosed || rSource != nil || wSource != nil || pid > 0 else { return }
+        // Balance suspend/resume while holding `lock` so drainWriteBufferOnIOQueue cannot race.
         if let wSource {
             if !wasWriteResumed {
                 wSource.resume()
             }
             wSource.cancel()
         }
+        lock.unlock()
+
+        guard !alreadyClosed || rSource != nil || wSource != nil || pid > 0 else { return }
         rSource?.cancel()
 
         if pid > 0 {
@@ -1484,10 +1485,6 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
         }
     }
 
-    func sendInterrupt() {
-        pty.write(Data([0x03]))
-    }
-
     func clearScreen() {
         emulator.reset()
         renderTick &+= 1
@@ -1561,10 +1558,7 @@ final class TerminalTabManager: ObservableObject {
         if tab.currentDirectory.standardized.path != std.path {
             tab.currentDirectory = std
             tab.title = std.lastPathComponent
-            if tab.isAlive {
-                let quoted = ProjectTaskDetector.shellQuoted(std.path)
-                tab.sendCommand("cd \(quoted)")
-            }
+            // Never inject `cd` keystrokes into a live session that may be running vim/ssh/REPL.
         }
     }
 
@@ -1836,7 +1830,11 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
         let payload: String
         if session?.emulator.bracketedPasteMode == true {
-            payload = "\u{1B}[200~" + normalized + "\u{1B}[201~"
+            // Strip bracketed-paste end/start markers so pasted text cannot break out and execute commands.
+            let safeText = normalized
+                .replacingOccurrences(of: "\u{1B}[201~", with: "")
+                .replacingOccurrences(of: "\u{1B}[200~", with: "")
+            payload = "\u{1B}[200~" + safeText + "\u{1B}[201~"
         } else {
             payload = normalized
         }

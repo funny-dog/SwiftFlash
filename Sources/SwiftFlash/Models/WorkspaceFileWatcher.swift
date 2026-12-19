@@ -14,6 +14,13 @@ struct WorkspaceFileChangeBatch: Equatable, Sendable {
 }
 
 final class WorkspaceFileWatcher: @unchecked Sendable {
+    private final class CallbackBox {
+        weak var watcher: WorkspaceFileWatcher?
+        init(_ watcher: WorkspaceFileWatcher) {
+            self.watcher = watcher
+        }
+    }
+
     private let queue = DispatchQueue(label: "dev.swiftflash.fsevents", qos: .utility)
     private let lock = NSLock()
     private var streamRef: FSEventStreamRef?
@@ -52,11 +59,19 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
         firstPendingEventTime = nil
         lock.unlock()
 
+        let box = CallbackBox(self)
         var context = FSEventStreamContext(
             version: 0,
-            info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            info: Unmanaged.passRetained(box).toOpaque(),
+            retain: { ptr in
+                guard let ptr else { return nil }
+                _ = Unmanaged<CallbackBox>.fromOpaque(ptr).retain()
+                return ptr
+            },
+            release: { ptr in
+                guard let ptr else { return }
+                Unmanaged<CallbackBox>.fromOpaque(ptr).release()
+            },
             copyDescription: nil
         )
 
@@ -71,7 +86,7 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
                 | kFSEventStreamCreateFlagNoDefer
         )
 
-        guard let stream = FSEventStreamCreate(
+        let createdStream = FSEventStreamCreate(
             kCFAllocatorDefault,
             Self.eventCallback,
             &context,
@@ -79,7 +94,10 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.12,
             flags
-        ) else {
+        )
+        // Balance the initial passRetained above; the stream retains `box` via context.retain if created.
+        Unmanaged.passUnretained(box).release()
+        guard let stream = createdStream else {
             return
         }
 
@@ -301,7 +319,8 @@ final class WorkspaceFileWatcher: @unchecked Sendable {
 
     private static let eventCallback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
         guard let info = clientCallBackInfo, numEvents > 0 else { return }
-        let watcher = Unmanaged<WorkspaceFileWatcher>.fromOpaque(info).takeUnretainedValue()
+        let box = Unmanaged<CallbackBox>.fromOpaque(info).takeUnretainedValue()
+        guard let watcher = box.watcher else { return }
         guard let cfArray = unsafeBitCast(eventPaths, to: CFArray?.self) else { return }
 
         var paths: [String] = []

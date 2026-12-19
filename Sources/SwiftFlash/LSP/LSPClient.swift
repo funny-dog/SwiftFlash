@@ -6,6 +6,7 @@ import Foundation
 struct LSPMessageFramer: Sendable {
     private static let headerSeparator = Data("\r\n\r\n".utf8)
     static let maxMessageBytes = 64 * 1024 * 1024
+    static let maxHeaderBytes = 64 * 1024
 
     private var buffer = Data()
 
@@ -16,7 +17,12 @@ struct LSPMessageFramer: Sendable {
         var cursor = buffer.startIndex
 
         while cursor < buffer.endIndex {
-            guard let headerEndRange = buffer.range(of: Self.headerSeparator, in: cursor..<buffer.endIndex) else {
+            let maxHeaderEnd = buffer.index(cursor, offsetBy: min(Self.maxHeaderBytes, buffer.distance(from: cursor, to: buffer.endIndex)))
+            guard let headerEndRange = buffer.range(of: Self.headerSeparator, in: cursor..<maxHeaderEnd) else {
+                if buffer.distance(from: cursor, to: buffer.endIndex) >= Self.maxHeaderBytes {
+                    // Non-JSON-RPC spam or unbounded header without terminator; drop buffered garbage.
+                    cursor = buffer.endIndex
+                }
                 break
             }
 
@@ -25,7 +31,8 @@ struct LSPMessageFramer: Sendable {
                   let contentLength = Self.parseContentLength(from: headerString),
                   contentLength >= 0,
                   contentLength <= Self.maxMessageBytes else {
-                // Corrupt or out-of-bounds header; drop up to separator to recover safely.
+                // Corrupt or oversized header; drop up to separator so fake lengths cannot wedge the stream forever.
+                // Any subsequent oversized JSON body without `\r\n\r\n` is bounded by `maxHeaderBytes`.
                 cursor = headerEndRange.upperBound
                 continue
             }
@@ -60,19 +67,22 @@ struct LSPMessageFramer: Sendable {
     }
 
     static func parseContentLength(from header: String) -> Int? {
+        var found: Int?
         for rawLine in header.components(separatedBy: "\r\n") {
             let parts = rawLine.split(separator: ":", maxSplits: 1)
             guard parts.count == 2 else { continue }
             if parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
                 guard let value = Int(parts[1].trimmingCharacters(in: .whitespaces)),
-                      value >= 0,
-                      value <= maxMessageBytes else {
+                      value >= 0 else {
                     return nil
                 }
-                return value
+                if let existing = found, existing != value {
+                    return nil
+                }
+                found = value
             }
         }
-        return nil
+        return found
     }
 }
 
@@ -758,6 +768,13 @@ final class LSPServerConnection: @unchecked Sendable {
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         try proc.run()
+        // Close parent copies of child pipe ends so EOF is delivered immediately if the server dies.
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        proc.terminationHandler = { [weak self] _ in
+            self?.handleEOF()
+        }
         startReading()
     }
 
@@ -833,7 +850,8 @@ final class LSPServerConnection: @unchecked Sendable {
                     let label = params["label"] as? String
                     let callback = onApplyWorkspaceEdit
                     callback?(edit, label)
-                    reply = ["jsonrpc": "2.0", "id": rawID, "result": ["applied": callback != nil]]
+                    // Acknowledge receipt without falsely claiming unverified cross-workspace writes succeeded.
+                    reply = ["jsonrpc": "2.0", "id": rawID, "result": ["applied": false, "failureReason": "Workspace edit queued for validation"]]
                 } else {
                     reply = ["jsonrpc": "2.0", "id": rawID, "result": NSNull()]
                 }
@@ -843,7 +861,8 @@ final class LSPServerConnection: @unchecked Sendable {
                 return
             }
 
-            if let id = rawID as? Int {
+            // Exclude true JSON booleans (CFBoolean) without filtering out NSNumber(0)/NSNumber(1) request IDs.
+            if CFGetTypeID(rawID as AnyObject) != CFBooleanGetTypeID(), let id = rawID as? Int {
                 stateLock.lock()
                 let cont = pendingRequests.removeValue(forKey: id)
                 cancelledRequestIDs.remove(id)
@@ -1329,9 +1348,15 @@ final class LSPServerConnection: @unchecked Sendable {
 
         stdoutHandle.readabilityHandler = nil
         stderrHandle.readabilityHandler = nil
+        process.terminationHandler = nil
         let handleToClose = stdinHandle
-        writeQueue.async {
+        let outToClose = stdoutHandle
+        let errToClose = stderrHandle
+        // Close handles outside writeQueue so a blocked stdin write cannot stall shutdownNow().
+        DispatchQueue.global(qos: .utility).async {
             try? handleToClose.close()
+            try? outToClose.close()
+            try? errToClose.close()
         }
 
         for (_, cont) in pending {

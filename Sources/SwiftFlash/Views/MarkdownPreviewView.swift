@@ -1,6 +1,152 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
+
+// MARK: - Remote Image Fetch Safety (HTTPS, Anti-SSRF, Bounded Streaming)
+
+enum MarkdownPreviewSafety {
+    static let maxRemoteImageBytes = 10_000_000
+    static let maxLocalImageBytes = 20_000_000
+    static let maxDecodedImagePixels = 32_000_000
+
+    nonisolated static func isAllowedRemoteImageURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return !isDisallowedRemoteHost(host)
+    }
+
+    nonisolated static func isDisallowedRemoteHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
+            return true
+        }
+        // Check IPv4 literals (reject loopback, RFC1918, link-local, metadata, unspecified, multicast).
+        var addr4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            let value = UInt32(bigEndian: addr4.s_addr)
+            let b0 = (value >> 24) & 0xFF
+            let b1 = (value >> 16) & 0xFF
+            if b0 == 0 || b0 == 10 || b0 == 127 { return true }
+            if b0 == 169 && b1 == 254 { return true }
+            if b0 == 172 && (16...31).contains(b1) { return true }
+            if b0 == 192 && b1 == 168 { return true }
+            if b0 == 100 && (64...127).contains(b1) { return true }
+            if b0 >= 224 { return true }
+            return false
+        }
+        // Check IPv6 literals (reject ::, ::1, fc00::/7, fe80::/10, and IPv4-mapped disallowed addresses).
+        var addr6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            let bytes = withUnsafeBytes(of: addr6.__u6_addr.__u6_addr8) { Array($0) }
+            let isAllZero = bytes.allSatisfy { $0 == 0 }
+            let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+            if isAllZero || isLoopback { return true }
+            if (bytes[0] & 0xFE) == 0xFC { return true } // fc00::/7
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // fe80::/10
+            let isV4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+            if isV4Mapped {
+                let mapped = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                return isDisallowedRemoteHost(mapped)
+            }
+            return false
+        }
+        return false
+    }
+
+    nonisolated static func isPathInsideDirectory(_ candidate: URL, directory: URL) -> Bool {
+        let resolvedDir = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        if resolvedDir == "/" { return resolvedCandidate.hasPrefix("/") }
+        return resolvedCandidate == resolvedDir || resolvedCandidate.hasPrefix(resolvedDir + "/")
+    }
+
+    nonisolated static func isAllowedImageContentType(_ contentType: String?) -> Bool {
+        guard let raw = contentType?.lowercased().split(separator: ";").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        guard raw.hasPrefix("image/") else { return false }
+        // Exclude vector/document formats that carry higher parsing risk in ImageIO.
+        if raw.contains("svg") || raw.contains("pdf") { return false }
+        return true
+    }
+
+    @MainActor
+    static func decodedImagePixelCost(for image: NSImage, fallbackBytes: Int) -> Int? {
+        var maxWidth = 0
+        var maxHeight = 0
+        for rep in image.representations {
+            maxWidth = max(maxWidth, rep.pixelsWide)
+            maxHeight = max(maxHeight, rep.pixelsHigh)
+        }
+        if maxWidth > 0 && maxHeight > 0 {
+            let (pixels, overflow) = maxWidth.multipliedReportingOverflow(by: maxHeight)
+            guard !overflow, pixels <= maxDecodedImagePixels else { return nil }
+            let (bitmapBytes, bOverflow) = pixels.multipliedReportingOverflow(by: 4)
+            guard !bOverflow else { return nil }
+            return max(fallbackBytes, bitmapBytes)
+        }
+        return max(1, fallbackBytes)
+    }
+
+    nonisolated static func resolvedLocalFileURL(source: String, baseDirectory: URL?, allowedRoot: URL?) -> URL? {
+        let candidate: URL
+        if let directURL = URL(string: source), directURL.scheme?.lowercased() == "file" {
+            candidate = directURL.standardizedFileURL
+        } else {
+            let decoded = source.removingPercentEncoding ?? source
+            guard !decoded.isEmpty else { return nil }
+            if decoded.hasPrefix("/") {
+                candidate = URL(fileURLWithPath: decoded).standardizedFileURL
+            } else if let baseDirectory {
+                candidate = URL(fileURLWithPath: decoded, relativeTo: baseDirectory).standardizedFileURL
+            } else {
+                return nil
+            }
+        }
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard let root = allowedRoot ?? baseDirectory,
+              isPathInsideDirectory(resolved, directory: root) else {
+            return nil
+        }
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return nil
+        }
+        return resolved
+    }
+}
+
+private final class SafeMarkdownImageSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let targetURL = request.url, MarkdownPreviewSafety.isAllowedRemoteImageURL(targetURL) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
+private let sharedMarkdownImageSessionDelegate = SafeMarkdownImageSessionDelegate()
+private let sharedMarkdownImageSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 10
+    config.timeoutIntervalForResource = 20
+    config.httpMaximumConnectionsPerHost = 4
+    return URLSession(configuration: config, delegate: sharedMarkdownImageSessionDelegate, delegateQueue: nil)
+}()
 
 // MARK: - In-Memory Image Cache (MainActor-isolated, bounded)
 
@@ -26,6 +172,8 @@ private final class MarkdownImageCache {
 // MARK: - Native Zero-Dependency Markdown Preview View
 
 struct MarkdownPreviewView: View {
+    private static let syncParseMaxBytes = 64 * 1024
+
     @ObservedObject var workspace: WorkspaceState
     let tab: EditorTab
     let pane: EditorPane
@@ -34,6 +182,7 @@ struct MarkdownPreviewView: View {
     @State private var document: MarkdownDocument = .empty
     @State private var parseGeneration: Int = 0
     @State private var parseTask: Task<Void, Never>? = nil
+    @State private var debounceTask: Task<Void, Never>? = nil
 
     private var baseFontSize: CGFloat {
         max(12, themeManager.editorFontSize)
@@ -44,6 +193,10 @@ struct MarkdownPreviewView: View {
             return sourceURL.deletingLastPathComponent()
         }
         return workspace.hasWorkspaceOpen ? workspace.rootURL : nil
+    }
+
+    private var allowedLocalRoot: URL? {
+        workspace.hasWorkspaceOpen ? workspace.rootURL : documentBaseDirectory
     }
 
     private var headerTitle: String {
@@ -66,6 +219,7 @@ struct MarkdownPreviewView: View {
                             block: block,
                             baseFontSize: baseFontSize,
                             baseDirectory: documentBaseDirectory,
+                            allowedLocalRoot: allowedLocalRoot,
                             themePalette: themeManager.resolvedColors.palette
                         )
                     }
@@ -82,22 +236,26 @@ struct MarkdownPreviewView: View {
         }
         .background(Color(nsColor: ZedTheme.background))
         .onAppear {
-            parseImmediately(tab.content)
+            parseInitial(tab.content)
         }
         .onChange(of: tab.id) { _, _ in
-            parseImmediately(tab.content)
+            parseInitial(tab.content)
         }
         .onChange(of: tab.externalReloadRevision) { _, _ in
             scheduleBackgroundParse(tab.content)
         }
-        .onReceive(
-            workspace.markdownContentDidChange
-                .filter { $0 == tab.id }
-                .debounce(for: .milliseconds(180), scheduler: DispatchQueue.main)
-        ) { _ in
-            scheduleBackgroundParse(tab.content)
+        .onReceive(workspace.markdownContentDidChange) { changedID in
+            guard changedID == tab.id else { return }
+            debounceTask?.cancel()
+            debounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                scheduleBackgroundParse(tab.content)
+            }
         }
         .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
             parseTask?.cancel()
             parseTask = nil
         }
@@ -155,7 +313,11 @@ struct MarkdownPreviewView: View {
 
     // MARK: - Parsing Lifecycle
 
-    private func parseImmediately(_ content: String) {
+    private func parseInitial(_ content: String) {
+        if content.utf8.count > Self.syncParseMaxBytes {
+            scheduleBackgroundParse(content)
+            return
+        }
         parseTask?.cancel()
         parseGeneration &+= 1
         document = MarkdownDocument.parse(content)
@@ -189,27 +351,31 @@ struct MarkdownPreviewView: View {
                 NSWorkspace.shared.open(url)
                 return .handled
             case "file":
-                let standardized = url.standardizedFileURL
-                if FileManager.default.fileExists(atPath: standardized.path) {
-                    workspace.openFile(url: standardized, targetPane: targetPane)
-                    return .handled
+                guard let resolved = MarkdownPreviewSafety.resolvedLocalFileURL(
+                    source: url.absoluteString,
+                    baseDirectory: documentBaseDirectory,
+                    allowedRoot: allowedLocalRoot
+                ) else {
+                    return .discarded
                 }
-                return .discarded
+                workspace.openFile(url: resolved, targetPane: targetPane)
+                return .handled
             default:
                 return .discarded
             }
         }
 
-        guard let baseDir = documentBaseDirectory else { return .discarded }
         let rawPath = url.path.removingPercentEncoding ?? url.path
-        guard !rawPath.isEmpty else { return .discarded }
-        let resolved = URL(fileURLWithPath: rawPath, relativeTo: baseDir).standardizedFileURL
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), !isDir.boolValue {
-            workspace.openFile(url: resolved, targetPane: targetPane)
-            return .handled
+        guard !rawPath.isEmpty,
+              let resolved = MarkdownPreviewSafety.resolvedLocalFileURL(
+                  source: rawPath,
+                  baseDirectory: documentBaseDirectory,
+                  allowedRoot: allowedLocalRoot
+              ) else {
+            return .discarded
         }
-        return .discarded
+        workspace.openFile(url: resolved, targetPane: targetPane)
+        return .handled
     }
 }
 
@@ -219,6 +385,7 @@ private struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let baseFontSize: CGFloat
     let baseDirectory: URL?
+    let allowedLocalRoot: URL?
     let themePalette: ThemePalette
     @ObservedObject private var themeManager = ThemeManager.shared
 
@@ -246,6 +413,7 @@ private struct MarkdownBlockView: View {
                             block: child,
                             baseFontSize: baseFontSize,
                             baseDirectory: baseDirectory,
+                            allowedLocalRoot: allowedLocalRoot,
                             themePalette: themePalette
                         )
                     }
@@ -290,6 +458,7 @@ private struct MarkdownBlockView: View {
             MarkdownImageView(
                 item: single,
                 baseDirectory: baseDirectory,
+                allowedLocalRoot: allowedLocalRoot,
                 baseFontSize: baseFontSize
             )
         } else {
@@ -299,6 +468,7 @@ private struct MarkdownBlockView: View {
                         MarkdownImageView(
                             item: item,
                             baseDirectory: baseDirectory,
+                            allowedLocalRoot: allowedLocalRoot,
                             baseFontSize: baseFontSize
                         )
                     }
@@ -335,6 +505,7 @@ private struct MarkdownBlockView: View {
                         MarkdownImageView(
                             item: item,
                             baseDirectory: baseDirectory,
+                            allowedLocalRoot: allowedLocalRoot,
                             baseFontSize: size
                         )
                     }
@@ -393,6 +564,7 @@ private struct MarkdownBlockView: View {
                         block: child,
                         baseFontSize: baseFontSize,
                         baseDirectory: baseDirectory,
+                        allowedLocalRoot: allowedLocalRoot,
                         themePalette: themePalette
                     )
                 }
@@ -516,8 +688,25 @@ private struct MarkdownCodeBlockView: View {
     let palette: ThemePalette
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var didCopy = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
+    @State private var cachedHighlighted: AttributedString? = nil
+    @State private var cachedHighlightKey: String = ""
 
-    private var highlightedCode: AttributedString {
+    private var highlightCacheKey: String {
+        "\(themeManager.activeThemeCacheKey)|\(fontSize)|\(language ?? "")|\(code.utf8.count)|\(code.hashValue)"
+    }
+
+    private var displayCode: AttributedString {
+        if cachedHighlightKey == highlightCacheKey, let cachedHighlighted {
+            return cachedHighlighted
+        }
+        var attr = AttributedString(code)
+        attr.font = themeManager.editorSwiftUIFont(size: fontSize)
+        attr.foregroundColor = Color(nsColor: ZedTheme.plainText)
+        return attr
+    }
+
+    private func computeHighlightedCode() -> AttributedString {
         var attr = AttributedString(code)
         attr.font = themeManager.editorSwiftUIFont(size: fontSize)
         attr.foregroundColor = Color(nsColor: ZedTheme.plainText)
@@ -545,9 +734,10 @@ private struct MarkdownCodeBlockView: View {
     }
 
     var body: some View {
+        let languageLabel = (language?.isEmpty == false ? language : nil) ?? "text"
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language?.isEmpty == false ? language! : "text")
+                Text(languageLabel)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                 Spacer()
@@ -555,8 +745,10 @@ private struct MarkdownCodeBlockView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(code, forType: .string)
                     didCopy = true
-                    Task { @MainActor in
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(1400))
+                        guard !Task.isCancelled else { return }
                         didCopy = false
                     }
                 } label: {
@@ -584,7 +776,7 @@ private struct MarkdownCodeBlockView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(highlightedCode)
+                Text(displayCode)
                     .lineSpacing(fontSize * 0.25)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -596,6 +788,15 @@ private struct MarkdownCodeBlockView: View {
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color(nsColor: ZedTheme.border).opacity(0.7), lineWidth: 1)
         )
+        .task(id: highlightCacheKey) {
+            let key = highlightCacheKey
+            cachedHighlighted = computeHighlightedCode()
+            cachedHighlightKey = key
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
     }
 }
 
@@ -604,6 +805,7 @@ private struct MarkdownCodeBlockView: View {
 private struct MarkdownImageView: View {
     let item: MarkdownImageItem
     let baseDirectory: URL?
+    let allowedLocalRoot: URL?
     let baseFontSize: CGFloat
     @State private var loadedImage: NSImage? = nil
     @State private var loadKey: String = ""
@@ -626,7 +828,7 @@ private struct MarkdownImageView: View {
         if let remoteURL {
             return remoteURL.absoluteString
         }
-        return "\(baseDirectory?.path ?? "")::\(item.source)"
+        return "\(allowedLocalRoot?.path ?? "")|\(baseDirectory?.path ?? "")::\(item.source)"
     }
 
     var body: some View {
@@ -704,13 +906,11 @@ private struct MarkdownImageView: View {
         guard natural.width > 0 && natural.height > 0 else {
             return CGSize(width: 120, height: 24)
         }
-        let maxW = min(720, item.requestedWidth ?? 720)
+        let maxW: CGFloat = (item.requestedWidth ?? 0) > 0
+            ? min(720, item.requestedWidth!)
+            : 720
         let maxH: CGFloat = 460
         let scale = min(1.0, min(maxW / natural.width, maxH / natural.height))
-        if let requestedWidth = item.requestedWidth, requestedWidth > 0, requestedWidth < natural.width {
-            let ratio = requestedWidth / natural.width
-            return CGSize(width: requestedWidth, height: natural.height * ratio)
-        }
         return CGSize(width: natural.width * scale, height: natural.height * scale)
     }
 
@@ -726,19 +926,18 @@ private struct MarkdownImageView: View {
         }
 
         if let remoteURL {
+            // Only auto-fetch public HTTPS images to prevent plaintext leaks and SSRF.
+            guard MarkdownPreviewSafety.isAllowedRemoteImageURL(remoteURL) else { return }
             var request = URLRequest(url: remoteURL, timeoutInterval: 10)
             request.setValue("SwiftFlash/1.0", forHTTPHeaderField: "User-Agent")
-            let result = await Task.detached(priority: .utility) { () -> (NSImage, Int)? in
-                guard let (data, response) = try? await URLSession.shared.data(for: request),
-                      let http = response as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
-                      data.count <= 10_000_000,
-                      let img = NSImage(data: data) else {
-                    return nil
-                }
-                return (img, data.count)
-            }.value
-            guard !Task.isCancelled, loadKey == key, let (img, cost) = result else { return }
+            let data = await Self.fetchBoundedRemoteImageData(request: request)
+            // Construct NSImage on @MainActor to stay compatible with Swift 6.1 (macOS 15 SDK).
+            guard !Task.isCancelled, loadKey == key,
+                  let data,
+                  let img = NSImage(data: data),
+                  let cost = MarkdownPreviewSafety.decodedImagePixelCost(for: img, fallbackBytes: data.count) else {
+                return
+            }
             MarkdownImageCache.shared.setImage(img, forKey: key, cost: cost)
             loadedImage = img
             return
@@ -746,32 +945,57 @@ private struct MarkdownImageView: View {
 
         let source = item.source
         let baseDir = baseDirectory
-        let result = await Task.detached(priority: .userInitiated) { () -> (NSImage, Int)? in
-            let candidate: URL
-            if let directURL = URL(string: source), directURL.scheme?.lowercased() == "file" {
-                candidate = directURL.standardizedFileURL
-            } else {
-                let decoded = source.removingPercentEncoding ?? source
-                if decoded.hasPrefix("/") {
-                    candidate = URL(fileURLWithPath: decoded).standardizedFileURL
-                } else if let baseDir {
-                    candidate = URL(fileURLWithPath: decoded, relativeTo: baseDir).standardizedFileURL
-                } else {
+        let rootDir = allowedLocalRoot
+        let data = await Task.detached(priority: .userInitiated) { () -> Data? in
+            guard !Task.isCancelled,
+                  let resolved = MarkdownPreviewSafety.resolvedLocalFileURL(
+                      source: source,
+                      baseDirectory: baseDir,
+                      allowedRoot: rootDir
+                  ),
+                  let values = try? resolved.resourceValues(forKeys: [.fileSizeKey]),
+                  let fileSize = values.fileSize,
+                  fileSize > 0, fileSize <= MarkdownPreviewSafety.maxLocalImageBytes,
+                  let fileData = try? Data(contentsOf: resolved) else {
+                return nil
+            }
+            return fileData
+        }.value
+        guard !Task.isCancelled, loadKey == key,
+              let data,
+              let img = NSImage(data: data),
+              let cost = MarkdownPreviewSafety.decodedImagePixelCost(for: img, fallbackBytes: data.count) else {
+            return
+        }
+        MarkdownImageCache.shared.setImage(img, forKey: key, cost: cost)
+        loadedImage = img
+    }
+
+    private static func fetchBoundedRemoteImageData(request: URLRequest) async -> Data? {
+        guard let (bytes, response) = try? await sharedMarkdownImageSession.bytes(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              MarkdownPreviewSafety.isAllowedImageContentType(http.value(forHTTPHeaderField: "Content-Type")) else {
+            return nil
+        }
+        if http.expectedContentLength > MarkdownPreviewSafety.maxRemoteImageBytes {
+            return nil
+        }
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        }
+        do {
+            for try await byte in bytes {
+                if Task.isCancelled { return nil }
+                data.append(byte)
+                if data.count > MarkdownPreviewSafety.maxRemoteImageBytes {
                     return nil
                 }
             }
-            let fm = FileManager.default
-            guard let attrs = try? fm.attributesOfItem(atPath: candidate.path),
-                  let fileSize = attrs[.size] as? NSNumber,
-                  fileSize.int64Value <= 20_000_000,
-                  let data = try? Data(contentsOf: candidate),
-                  let img = NSImage(data: data) else {
-                return nil
-            }
-            return (img, data.count)
-        }.value
-        guard !Task.isCancelled, loadKey == key, let (img, cost) = result else { return }
-        MarkdownImageCache.shared.setImage(img, forKey: key, cost: cost)
-        loadedImage = img
+        } catch {
+            return nil
+        }
+        return data
     }
 }

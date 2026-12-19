@@ -423,12 +423,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: - `flash` CLI Installer
 
     nonisolated static func flashCLIWrapperScript(appBundlePath: String = "/Applications/SwiftFlash.app") -> String {
-        let escapedBundle = appBundlePath.replacingOccurrences(of: "\"", with: "\\\"")
+        let quotedBundle = ProjectTaskDetector.shellQuoted(appBundlePath)
         return """
         #!/usr/bin/env bash
         set -euo pipefail
 
-        APP_BUNDLE="${SWIFTFLASH_APP_BUNDLE:-\(escapedBundle)}"
+        DEFAULT_APP_BUNDLE=\(quotedBundle)
+        APP_BUNDLE="${SWIFTFLASH_APP_BUNDLE:-$DEFAULT_APP_BUNDLE}"
         if [ ! -d "$APP_BUNDLE" ]; then
           APP_BUNDLE="/Applications/SwiftFlash.app"
         fi

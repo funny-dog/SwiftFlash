@@ -46,6 +46,7 @@ fi
 if command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
   echo "编译 AppIcon.icon (Light/Dark AppIcon)..."
   ACTOOL_PLIST="$(mktemp)"
+  trap 'rm -f "$ACTOOL_PLIST"' EXIT
   xcrun actool "$PROJECT_DIR/Resources/AppIcon.icon" \
     --compile "$RESOURCES_DIR" \
     --platform macosx \
@@ -53,6 +54,7 @@ if command -v xcrun >/dev/null 2>&1 && xcrun --find actool >/dev/null 2>&1; then
     --app-icon AppIcon \
     --output-partial-info-plist "$ACTOOL_PLIST" >/dev/null
   rm -f "$ACTOOL_PLIST"
+  trap - EXIT
 fi
 
 # 硬校验：应用图标资源必须打进 SwiftFlash_SwiftFlash.bundle（避免在 Contents/Resources 下重复打包两份）

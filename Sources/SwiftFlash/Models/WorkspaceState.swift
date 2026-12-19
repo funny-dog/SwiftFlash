@@ -1070,7 +1070,7 @@ final class WorkspaceState: ObservableObject {
         return size <= maxEditableFileSizeBytes
     }
 
-    private func promptUnsavedDecision(title: String, message: String) -> UnsavedPromptDecision {
+    func promptUnsavedDecision(title: String, message: String) -> UnsavedPromptDecision {
         if let handler = unsavedChangesPromptHandler {
             return handler(title, message)
         }
@@ -1393,10 +1393,10 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
-        // 2. Second fast path: `git ls-files -co --exclude-standard` inside a Git repo
+        // 2. Second fast path: `git ls-files -co --exclude-standard -z` inside a Git repo (handles non-ASCII paths).
         if FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) {
             let gitRes = GitService.runGit(
-                ["--no-optional-locks", "ls-files", "-co", "--exclude-standard"],
+                ["--no-optional-locks", "ls-files", "-co", "--exclude-standard", "-z"],
                 in: root,
                 maxStdoutBytes: 8 * 1024 * 1024,
                 timeoutSeconds: 6
@@ -1405,9 +1405,9 @@ final class WorkspaceState: ObservableObject {
                 let fm = FileManager.default
                 var urls: [URL] = []
                 urls.reserveCapacity(min(limit, 1024))
-                for rawLine in gitRes.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+                for rawEntry in gitRes.stdout.split(separator: "\0", omittingEmptySubsequences: true) {
                     if urls.count >= limit { break }
-                    let rel = GitService.unquoteGitPath(String(rawLine))
+                    let rel = String(rawEntry)
                     let url = root.appendingPathComponent(rel).standardized
                     if fm.fileExists(atPath: url.path) {
                         urls.append(url)
@@ -1743,11 +1743,6 @@ final class WorkspaceState: ObservableObject {
         tabViewStates[tabID] = state
     }
 
-    func updateActiveTabScroll(y: CGFloat) {
-        guard let targetID = focusedTabID else { return }
-        updateTabScroll(tabID: targetID, y: y)
-    }
-
     func updateRenderLatency(_ ms: Double) {
         editorStatus.lastRenderLatencyMs = ms
     }
@@ -1885,13 +1880,20 @@ final class WorkspaceState: ObservableObject {
     @discardableResult
     func applyWorkspaceEdit(_ edit: LSPWorkspaceEdit, description: String? = nil) -> Int {
         guard !edit.isEmpty else { return 0 }
+        let resolvedWorkspaceRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let workspacePrefix = resolvedWorkspaceRoot == "/" ? "/" : resolvedWorkspaceRoot + "/"
         var touchedFiles = 0
 
         for (uri, edits) in edit.changesByURI where !edits.isEmpty {
-            guard let url = URL(string: uri)?.standardized, url.isFileURL else { continue }
-            let targetPath = url.path
+            guard let rawURL = URL(string: uri)?.standardized, rawURL.isFileURL else { continue }
+            let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
+            let targetPath = rawURL.path
+            // Block untrusted workspace/applyEdit writes outside the active workspace directory.
+            guard url.path.hasPrefix(workspacePrefix) else { continue }
 
-            if let tabIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == targetPath }) {
+            if let tabIdx = openTabs.firstIndex(where: {
+                $0.url?.standardized.path == targetPath || $0.url?.resolvingSymlinksInPath().standardized.path == url.path
+            }) {
                 let tab = openTabs[tabIdx]
                 // Prefer applying through a mounted editor view so the edit is undoable with Cmd+Z.
                 var appliedInEditor = false
@@ -1902,13 +1904,17 @@ final class WorkspaceState: ObservableObject {
                         break
                     }
                 }
-                if !appliedInEditor {
+                if appliedInEditor {
+                    touchedFiles += 1
+                } else {
                     let updated = LSPPayloadParser.applyTextEdits(edits, to: tab.content)
                     if updated != tab.content {
                         _ = openTabs[tabIdx].updateBufferContent(updated)
+                        openTabs[tabIdx].externalReloadRevision += 1
+                        touchedFiles += 1
                         if isProductionDefaults {
                             LSPManager.shared.notifyDocumentChanged(
-                                url: url,
+                                url: rawURL,
                                 language: tab.language,
                                 content: updated,
                                 workspaceRoot: rootURL
@@ -1916,20 +1922,26 @@ final class WorkspaceState: ObservableObject {
                         }
                     }
                 }
-                touchedFiles += 1
             } else {
-                guard let data = try? Data(contentsOf: url),
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let size = values.fileSize,
+                      size <= Self.maxEditableFileSizeBytes,
+                      let data = try? Data(contentsOf: url),
                       let decoded = Self.decodeTextFileWithEncoding(data) else {
                     continue
                 }
                 let updated = LSPPayloadParser.applyTextEdits(edits, to: decoded.text)
-                guard updated != decoded.text else { continue }
-                if let encoded = Self.encodeText(updated, encoding: decoded.encoding) {
-                    try? encoded.write(to: url, options: .atomic)
-                } else {
-                    try? updated.write(to: url, atomically: true, encoding: .utf8)
+                guard updated != decoded.text,
+                      let encoded = Self.encodeText(updated, encoding: decoded.encoding) else {
+                    continue
                 }
-                touchedFiles += 1
+                do {
+                    try encoded.write(to: url, options: .atomic)
+                    touchedFiles += 1
+                } catch {
+                    statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
+                }
             }
         }
 

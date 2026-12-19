@@ -25,10 +25,11 @@
 - 🧠 **LSP 代码智能与符号导航** —— 内置 6 种语言服务器探测与一键安装，支持自动补全、悬停类型/文档（`⌘K`）、跳转定义（`F12`）、查找引用（`⇧F12`）、代码格式化（`⌥⇧F` / 保存时自动格式化）与符号大纲（`⌘⇧O`）。
 - 🪟 **分屏编辑、多窗口与会话持久化** —— 左右分屏对照编辑（`⌘\`）、多独立窗口（`⌘⇧N`）、命令面板（`⌘⇧P`）、导航历史（`⌃-` / `⌃⇧-`），自动监听外部文件变更（FSEvents）并持久化恢复标签页与光标状态。
 - 🗂 **多项目、Worktree 与分支切换** —— 顶部栏一键切换最近项目（`⌃⌘O`）、Git Worktree（`⌘⇧W`）与分支（`⌘⇧B`）。
-- 🔀 **内置 Git 面板与 Diff 视图** —— 查看变更（已暂存 / 未暂存 / 未跟踪）、提交历史、暂存/撤销修改与一键查看 Diff（`⌃⌘D`）。
-- 🔍 **快速打开与全局搜索替换** —— `⌘P` 模糊定位工作区文件，`⌘⇧F` 支持大小写、全词、正则、文件通配符过滤及工作区批量替换。
-- 💻 **原生 PTY 多标签终端与任务运行** —— `⌘J` 呼出完整交互式 PTY 终端（支持多标签页 `⌃⇧\`` 与 TUI 程序），`⌘R` / `⌘U` 一键运行与测试项目。
-- 🎨 **主题、字体与语言包插件** —— `⌘,` 调整多款深浅主题与排版参数，并可从 [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins) 在线安装简体中文等界面语言包。
+- 🔀 **内置 Git 面板与 Diff 视图** —— 查看变更（已暂存 / 未暂存 / 未跟踪）、行内 Gutter Diff 标记与 Hunk 暂存/撤销、提交历史、按领先/落后状态动态切换的远程操作按钮，以及多服务商 AI 提交信息生成（API Key 安全存储于 macOS Keychain）。
+- 📝 **原生 Markdown 实时预览** —— 支持 `⌘⇧V` 侧边/全屏实时预览，原生解析标题、表格、代码块高亮、任务列表与安全本地/HTTPS 图片。
+- 🔍 **快速打开与全局搜索替换** —— `⌘P` 模糊定位工作区文件、`⌘T` 工作区符号跳转，`⌘⇧F` 支持流式 ripgrep 搜索、大小写/全词/正则/通配符过滤及工作区批量替换。
+- 💻 **原生 PTY 多标签终端、任务与脚本运行** —— `⌘J` 呼出完整交互式 PTY 终端（支持多标签页 `⌃⇧\``、`⌘` 点击路径跳转与 TUI 程序），`⌘R` / `⌘U` 一键运行与测试项目，并支持零运行时 User Scripts 菜单。
+- 🎨 **主题、字体与插件生态** —— `⌘,` 调整多款深浅主题、社区 JSON 主题插件与排版参数，支持自定义 `languages.json` 与从 [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins) 在线安装简体中文等界面语言包。
 
 ### 📥 安装
 
@@ -83,10 +84,11 @@ bash scripts/install-local.sh
 - 🧠 **LSP Intelligence & Symbol Outline** — Auto-detects and installs 6 language servers with completion, hover docs (`⌘K`), go-to-definition (`F12`), find references (`⇧F12`), formatting (`⌥⇧F` & Format on Save), and symbol outline (`⌘⇧O`).
 - 🪟 **Split Editor, Multi-Window & Session Persistence** — Side-by-side split editing (`⌘\`), multi-window support (`⌘⇧N`), Command Palette (`⌘⇧P`), navigation history (`⌃-` / `⌃⇧-`), FSEvents file watching, and persistent sessions.
 - 🗂 **Project, Worktree & Branch Switchers** — Quickly jump between projects (`⌃⌘O`), Git worktrees (`⌘⇧W`), and branches (`⌘⇧B`) from the titlebar.
-- 🔀 **Integrated Git Panel & Diff Viewer** — Inspect staged/unstaged/untracked changes, browse commit history, commit changes, and view diffs (`⌃⌘D`).
-- 🔍 **Quick Open & Workspace Search/Replace** — Fuzzy file navigation (`⌘P`) and workspace search/replace (`⌘⇧F`) with regex, whole word, case sensitivity, and glob filters.
-- 💻 **Real PTY Multi-Tab Terminal & Task Runner** — Full interactive PTY shell tabs (`⌘J` / `⌃⇧\``) plus one-click project run & test (`⌘R` / `⌘U`).
-- 🎨 **Themes, Typography & Language Packs** — Customize dark/light themes and fonts (`⌘,`), and install community language packs such as Simplified Chinese from [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins).
+- 🔀 **Integrated Git Panel & Diff Viewer** — Inspect staged/unstaged/untracked changes, inline gutter diff bars with hunk stage/revert, commit history, dynamic ahead/behind remote actions, and multi-provider AI commit message generation with macOS Keychain storage.
+- 📝 **Native Markdown Live Preview** — Zero-dependency split or full-pane live preview with headings, tables, syntax-highlighted code blocks, task lists, and safe local/HTTPS image loading.
+- 🔍 **Quick Open & Workspace Search/Replace** — Fuzzy file navigation (`⌘P`), workspace symbol search (`⌘T`), and streaming ripgrep search/replace (`⌘⇧F`) with regex, whole word, case sensitivity, and glob filters.
+- 💻 **Real PTY Multi-Tab Terminal, Tasks & User Scripts** — Full interactive PTY shell tabs (`⌘J` / `⌃⇧\``) with `⌘`-click path navigation, one-click project run & test (`⌘R` / `⌘U`), and zero-runtime User Scripts.
+- 🎨 **Themes, Typography & Plugins** — Customize dark/light themes, community JSON theme plugins, custom `languages.json`, fonts (`⌘,`), and language packs such as Simplified Chinese from [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins).
 
 ### 📥 Installation
 

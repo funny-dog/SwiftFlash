@@ -780,6 +780,8 @@ final class ThemeManager: ObservableObject {
         let savedFamily = rawSavedFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedFamily
         if let savedFamily, Self.isFontAvailable(savedFamily) {
             self.editorFontFamily = savedFamily
+        } else if Self.isFontAvailable(Self.editorialSansDisplayName) {
+            self.editorFontFamily = Self.editorialSansDisplayName
         } else if NSFont(name: "JetBrains Mono", size: 13) != nil {
             self.editorFontFamily = "JetBrains Mono"
         } else if NSFont(name: "SF Mono", size: 13) != nil {
@@ -794,21 +796,23 @@ final class ThemeManager: ObservableObject {
         let savedUIFamily = rawSavedUIFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedUIFamily
         if let savedUIFamily, Self.isFontAvailable(savedUIFamily) {
             self.uiFontFamily = savedUIFamily
+        } else if Self.isFontAvailable(Self.editorialSansDisplayName) {
+            self.uiFontFamily = Self.editorialSansDisplayName
         } else {
             self.uiFontFamily = Self.systemUIDisplayName
         }
 
         let savedSize = defaults.double(forKey: Keys.editorFontSize)
-        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 13.0
+        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 16.0
 
         let savedTerminalSize = defaults.double(forKey: Keys.terminalFontSize)
-        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 12.0
+        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 15.0
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
         self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.38
 
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
-        self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 12.5
+        self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 14.0
 
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
         self.showInvisibleCharacters = defaults.bool(forKey: Keys.showInvisibleCharacters)
@@ -871,7 +875,7 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetFontSize() {
-        editorFontSize = 13.0
+        editorFontSize = 16.0
     }
 
     func increaseTerminalFontSize() {
@@ -883,6 +887,6 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetTerminalFontSize() {
-        terminalFontSize = 12.0
+        terminalFontSize = 15.0
     }
 }

@@ -428,14 +428,45 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(counts.behind, 0)
 
         let pushArgs = GitService.resolvePushArguments(for: "main", in: dir)
-        XCTAssertEqual(pushArgs, ["push", "-u", "origin", "main"])
+        XCTAssertEqual(pushArgs, ["push", "-u", "--", "origin", "main"])
 
-        // Test detached HEAD detection
+        // Test detached HEAD detection & push safety
         let detached = GitService.parsePorcelainV2(
             "# branch.oid 1234567890abcdef\n# branch.head (detached)\n",
             repoTopLevel: dir
         )
         XCTAssertTrue(detached.isDetached)
         XCTAssertEqual(GitService.resolveAheadBehind(for: detached, in: dir).ahead, 0)
+
+        XCTAssertEqual(GitService.runGit(["checkout", "--detach", "HEAD"], in: dir).exitCode, 0)
+        XCTAssertEqual(GitService.resolvePushArguments(for: "1234567", in: dir), ["push"])
+    }
+
+    func testAdditionalAuditRegressions() {
+        // 1. CLI wrapper script single-quotes paths containing shell metacharacters.
+        let script = AppDelegate.flashCLIWrapperScript(appBundlePath: "/tmp/$(id)/`uname`/SwiftFlash.app")
+        XCTAssertTrue(script.contains("DEFAULT_APP_BUNDLE='/tmp/$(id)/`uname`/SwiftFlash.app'"))
+        XCTAssertFalse(script.contains("${SWIFTFLASH_APP_BUNDLE:-/tmp/$(id)"))
+
+        // 2. Localization format validation rejects dynamic width, %n, excessive width, and length mismatches.
+        XCTAssertFalse(LocalizationManager.hasMatchingFormatSpecifiers("Count %*d", reference: "Count %d"))
+        XCTAssertFalse(LocalizationManager.hasMatchingFormatSpecifiers("Count %n", reference: "Count %d"))
+        XCTAssertFalse(LocalizationManager.hasMatchingFormatSpecifiers("Count %99999d", reference: "Count %d"))
+        XCTAssertFalse(LocalizationManager.hasMatchingFormatSpecifiers("Count %lld", reference: "Count %d"))
+        XCTAssertTrue(LocalizationManager.hasMatchingFormatSpecifiers("Count %d", reference: "Count %d"))
+
+        // 3. switcherAbbreviatedPath enforces directory boundary after home path.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        XCTAssertEqual(switcherAbbreviatedPath(URL(fileURLWithPath: home)), "~")
+        XCTAssertEqual(switcherAbbreviatedPath(URL(fileURLWithPath: home + "/code")), "~/code")
+        XCTAssertEqual(switcherAbbreviatedPath(URL(fileURLWithPath: home + "2/code")), home + "2/code")
+
+        // 4. LSPMessageFramer rejects conflicting duplicate Content-Length and drops unbounded headers without OOM.
+        XCTAssertNil(LSPMessageFramer.parseContentLength(from: "Content-Length: 10\r\nContent-Length: 20"))
+        let validPayload = Data(#"{"jsonrpc":"2.0"}"#.utf8)
+        var headerFloodFramer = LSPMessageFramer()
+        let unclosedHuge = Data(repeating: 0x41, count: LSPMessageFramer.maxHeaderBytes + 8)
+        XCTAssertTrue(headerFloodFramer.append(unclosedHuge).isEmpty)
+        XCTAssertEqual(headerFloodFramer.append(LSPMessageFramer.encode(validPayload)), [validPayload])
     }
 }

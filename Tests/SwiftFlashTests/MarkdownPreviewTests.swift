@@ -277,4 +277,61 @@ final class MarkdownPreviewTests: XCTestCase {
         XCTAssertNil(workspace.markdownPreviewSources[previewID])
         XCTAssertFalse(workspace.isSplitEditorActive)
     }
+
+    func testInlineCodeSkipsImageParsingAndSafetyGuards() throws {
+        // Inline code spans must not be parsed as image loads.
+        let codeSegments = MarkdownDocument.extractInlineSegments("Use `![alt](https://example.com/a.png)` syntax")
+        XCTAssertEqual(codeSegments.count, 1)
+        if case .text(let value) = codeSegments[0] {
+            XCTAssertTrue(value.contains("![alt](https://example.com/a.png)"))
+        } else {
+            XCTFail("Expected text segment")
+        }
+
+        // Quoted '>' inside <img> attributes should not truncate the tag.
+        let imgSegments = MarkdownDocument.extractInlineSegments(#"<img alt="a > b" src="pic.png" width="200">"#)
+        XCTAssertEqual(imgSegments.count, 1)
+        if case .image(let item) = imgSegments[0] {
+            XCTAssertEqual(item.source, "pic.png")
+            XCTAssertEqual(item.alt, "a > b")
+            XCTAssertEqual(item.requestedWidth, 200)
+        } else {
+            XCTFail("Expected image segment")
+        }
+
+        // Remote image URL policy rejects plaintext HTTP and private/loopback/metadata hosts.
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "http://example.com/a.png"))))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://127.0.0.1/a.png"))))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://169.254.169.254/latest/meta-data"))))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://10.0.0.5/a.png"))))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://192.168.1.1/a.png"))))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://[::1]/a.png"))))
+        XCTAssertTrue(MarkdownPreviewSafety.isAllowedRemoteImageURL(try XCTUnwrap(URL(string: "https://raw.githubusercontent.com/a.png"))))
+
+        // Content-Type rejects SVG/PDF.
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedImageContentType("image/svg+xml"))
+        XCTAssertFalse(MarkdownPreviewSafety.isAllowedImageContentType("application/pdf"))
+        XCTAssertTrue(MarkdownPreviewSafety.isAllowedImageContentType("image/png; charset=utf-8"))
+
+        // Local file resolution rejects escaping relative paths and escaping symlinks.
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("md-root-\(UUID().uuidString)", isDirectory: true)
+        let outside = fm.temporaryDirectory.appendingPathComponent("md-outside-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: root)
+            try? fm.removeItem(at: outside)
+        }
+        let secretFile = outside.appendingPathComponent("secret.png")
+        try Data([0x01]).write(to: secretFile)
+        let insideFile = root.appendingPathComponent("ok.png")
+        try Data([0x02]).write(to: insideFile)
+        let escapeLink = root.appendingPathComponent("link.png")
+        try fm.createSymbolicLink(at: escapeLink, withDestinationURL: secretFile)
+
+        XCTAssertNil(MarkdownPreviewSafety.resolvedLocalFileURL(source: "../\(outside.lastPathComponent)/secret.png", baseDirectory: root, allowedRoot: root))
+        XCTAssertNil(MarkdownPreviewSafety.resolvedLocalFileURL(source: "link.png", baseDirectory: root, allowedRoot: root))
+        XCTAssertNotNil(MarkdownPreviewSafety.resolvedLocalFileURL(source: "ok.png", baseDirectory: root, allowedRoot: root))
+    }
 }

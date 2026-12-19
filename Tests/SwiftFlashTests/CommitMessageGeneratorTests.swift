@@ -207,4 +207,81 @@ final class CommitMessageGeneratorTests: XCTestCase {
         XCTAssertEqual(ThemeID.fromPersistedValue("Zed Gruvbox Light"), .zedGruvboxLight)
         XCTAssertEqual(ThemeID.fromPersistedValue("Zed One Light"), .zedOneLight)
     }
+
+    func testSecurityAndSanitizationHardening() {
+        // Untracked sensitive files are skipped before LLM upload.
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath(".env"))
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath("config/.env.production"))
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath("certs/server.key"))
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath("certs/fullchain.pem"))
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath("credentials.json"))
+        XCTAssertTrue(CommitMessageGenerator.isSensitiveUntrackedPath("ssh/id_ed25519"))
+        XCTAssertFalse(CommitMessageGenerator.isSensitiveUntrackedPath("Sources/App.swift"))
+        XCTAssertFalse(CommitMessageGenerator.isSensitiveUntrackedPath("README.md"))
+
+        // Endpoint URL enforces HTTPS on non-loopback hosts and preserves query parameters.
+        XCTAssertNil(CommitMessageGenerator.completionsEndpointURL(from: "http://api.example.com/v1"))
+        XCTAssertEqual(
+            CommitMessageGenerator.completionsEndpointURL(from: "http://127.0.0.1:11434/v1")?.absoluteString,
+            "http://127.0.0.1:11434/v1/chat/completions"
+        )
+        XCTAssertEqual(
+            CommitMessageGenerator.completionsEndpointURL(from: "https://api.example.com/v1?api-version=2024-02-01")?.absoluteString,
+            "https://api.example.com/v1/chat/completions?api-version=2024-02-01"
+        )
+
+        // Env var validation rejects leading digits.
+        XCTAssertFalse(CommitMessageGenerator.isSafeEnvVarName("1KEY"))
+        XCTAssertTrue(CommitMessageGenerator.isSafeEnvVarName("OPENAI_API_KEY"))
+
+        // Unclosed <think> tags are stripped so truncated reasoning never leaks into commit text.
+        XCTAssertEqual(
+            CommitMessageGenerator.sanitizeGeneratedMessage("feat: add preview\n<think>unfinished reasoning"),
+            "feat: add preview"
+        )
+        XCTAssertEqual(
+            CommitMessageGenerator.redactSecrets(in: "bad token Bearer abc.def.ghi and sk-1234567890abcdef"),
+            "bad token Bearer [REDACTED] and [REDACTED]"
+        )
+
+        // Single long line keeps head prefix up to budget instead of returning empty body.
+        let truncated = CommitMessageGenerator.truncateByLines(String(repeating: "a", count: 200), maxChars: 60)
+        XCTAssertTrue(truncated.hasPrefix("aaaa"))
+        XCTAssertTrue(truncated.contains("(diff truncated)"))
+    }
+
+    @MainActor
+    func testLegacyMigrationPersistsAndClearsOldKeysAndPartialCustomDoesNotFallback() {
+        let suite = "swiftflash.tests.commitAI.migration.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            return XCTFail("Failed to create isolated defaults")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("https://api.openai.com/v1/", forKey: "swiftflash.commitAI.customAPIURL")
+        defaults.set("gpt-4.1", forKey: "swiftflash.commitAI.customModel")
+        defaults.set("OPENAI_API_KEY", forKey: "swiftflash.commitAI.customAPIKeyEnvVar")
+
+        let zedConfig = CommitMessageAIConfig(
+            sourceLabel: "Zed",
+            providerName: "openai",
+            apiURL: "https://zed.example.com/v1",
+            model: "zed-model",
+            apiKeyEnvVar: "ZED_KEY"
+        )
+        let store = CommitMessageSettingsStore(
+            userDefaults: defaults,
+            usesSystemKeychain: false,
+            detectedZedConfig: zedConfig
+        )
+        XCTAssertEqual(store.activeSource, .openAI)
+        XCTAssertNotNil(defaults.string(forKey: "swiftflash.commitAI.activeSource"))
+        XCTAssertNil(defaults.string(forKey: "swiftflash.commitAI.customAPIURL"))
+
+        // Partial Custom profile (URL set, model empty) must NOT silently route to Zed config.
+        store.selectSource(.custom)
+        store.activeAPIURL = "https://my-proxy.example.com/v1"
+        store.activeModel = ""
+        XCTAssertNil(store.resolvedConfig())
+    }
 }

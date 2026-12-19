@@ -710,10 +710,17 @@ final class TaskRunnerState: ObservableObject {
             }
 
             if let launchError {
+                try? outReadHandle.close()
+                try? errReadHandle.close()
                 let errLine = TaskOutputLine(text: launchError.localizedDescription, isError: true, location: nil)
                 await MainActor.run {
-                    weakSelf?.appendLines([errLine], for: runToken)
+                    guard let strongSelf = weakSelf, strongSelf.activeRunToken == runToken else { return }
+                    strongSelf.isRunning = false
+                    strongSelf.activeProcess = nil
+                    strongSelf.lastExitCode = -1
+                    strongSelf.appendLines([errLine], for: runToken)
                 }
+                return
             }
 
             try? outReadHandle.close()

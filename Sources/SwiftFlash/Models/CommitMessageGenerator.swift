@@ -109,15 +109,26 @@ enum CommitMessageKeychain {
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
             return deleteAPIKey(account: account)
         }
-        deleteAPIKey(account: account)
-        let query: [String: Any] = [
+        let lookup: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecAttrAccount as String: account
+        ]
+        let attributesToUpdate: [String: Any] = [
             kSecValueData as String: data
         ]
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        // Update in place first so a failed write never destroys an existing saved key.
+        let updateStatus = SecItemUpdate(lookup as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        guard updateStatus == errSecItemNotFound else {
+            return false
+        }
+        var addQuery = lookup
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        addQuery[kSecValueData as String] = data
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
     }
 
     static func loadAPIKey(account: String) -> String? {
@@ -225,6 +236,7 @@ final class CommitMessageSettingsStore: ObservableObject {
         }
 
         var initialSource: CommitMessageSourceMode
+        var didMigrateLegacy = false
         if let rawSource = userDefaults.string(forKey: Keys.activeSource) {
             if rawSource == "zed" {
                 initialSource = .custom
@@ -239,7 +251,13 @@ final class CommitMessageSettingsStore: ObservableObject {
             let legacyModel = userDefaults.string(forKey: Keys.legacyCustomModel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let legacyEnv = userDefaults.string(forKey: Keys.legacyCustomAPIKeyEnvVar)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !legacyURL.isEmpty || !legacyModel.isEmpty || !legacyEnv.isEmpty {
-                let matchedPreset = CommitMessageProviderPreset.allCases.first { $0.apiURL == legacyURL }
+                var normalizedLegacyURL = legacyURL
+                while normalizedLegacyURL.hasSuffix("/") { normalizedLegacyURL.removeLast() }
+                let matchedPreset = CommitMessageProviderPreset.allCases.first { preset in
+                    var presetURL = preset.apiURL
+                    while presetURL.hasSuffix("/") { presetURL.removeLast() }
+                    return presetURL == normalizedLegacyURL
+                }
                 let target: CommitMessageSourceMode
                 switch matchedPreset {
                 case .openAI: target = .openAI
@@ -256,6 +274,7 @@ final class CommitMessageSettingsStore: ObservableObject {
                     )
                 }
                 initialSource = target
+                didMigrateLegacy = true
                 if usesSystemKeychain,
                    let legacyKey = CommitMessageKeychain.loadAPIKey(account: CommitMessageKeychain.legacyAccount),
                    CommitMessageKeychain.loadAPIKey(account: target.keychainAccount) == nil {
@@ -270,6 +289,16 @@ final class CommitMessageSettingsStore: ObservableObject {
 
         self.profiles = loadedProfiles
         self.activeSource = initialSource
+        if didMigrateLegacy {
+            // `didSet` does not fire during `init`, so persist migrated state and clear legacy keys explicitly.
+            userDefaults.set(initialSource.rawValue, forKey: Keys.activeSource)
+            if let data = try? JSONEncoder().encode(loadedProfiles) {
+                userDefaults.set(data, forKey: Keys.profiles)
+            }
+            userDefaults.removeObject(forKey: Keys.legacyCustomAPIURL)
+            userDefaults.removeObject(forKey: Keys.legacyCustomModel)
+            userDefaults.removeObject(forKey: Keys.legacyCustomAPIKeyEnvVar)
+        }
         self.hasStoredAPIKey = usesSystemKeychain
             ? CommitMessageKeychain.loadAPIKey(account: initialSource.keychainAccount) != nil
             : false
@@ -380,7 +409,7 @@ final class CommitMessageSettingsStore: ObservableObject {
                 apiKeyEnvVar: trimmedEnv
             )
         }
-        if activeSource == .custom {
+        if activeSource == .custom && trimmedURL.isEmpty && trimmedModel.isEmpty {
             return detectedZedConfig
         }
         return nil
@@ -391,8 +420,27 @@ enum CommitMessageGenerator {
     static let maxDiffContextChars = 12_000
     static let defaultTimeoutSeconds: TimeInterval = 25
 
+    private static let maxZedSettingsBytes = 1_000_000
+    private static let maxAPIResponseBytes = 1_000_000
+    private static let negativeCacheTTL: TimeInterval = 30
     private static let keyCacheLock = NSLock()
     private nonisolated(unsafe) static var apiKeyCache: [String: String] = [:]
+    private nonisolated(unsafe) static var apiKeyNegativeCache: [String: Date] = [:]
+    private static let thinkClosedRegex = try! NSRegularExpression(
+        pattern: #"<think\b[^>]*>[\s\S]*?</think>"#,
+        options: [.caseInsensitive]
+    )
+    private static let thinkUnclosedRegex = try! NSRegularExpression(
+        pattern: #"<think\b[^>]*>[\s\S]*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let secretBearerRegex = try! NSRegularExpression(
+        pattern: #"Bearer\s+[A-Za-z0-9._\-+/=]+"#,
+        options: [.caseInsensitive]
+    )
+    private static let secretKeyRegex = try! NSRegularExpression(
+        pattern: #"\bsk-[A-Za-z0-9_\-]{8,}\b"#
+    )
 
     static var defaultZedSettingsURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -402,11 +450,15 @@ enum CommitMessageGenerator {
     static func clearAPIKeyCache() {
         keyCacheLock.lock()
         apiKeyCache.removeAll()
+        apiKeyNegativeCache.removeAll()
         keyCacheLock.unlock()
     }
 
     static func loadZedConfig(from url: URL = defaultZedSettingsURL) -> CommitMessageAIConfig? {
-        guard let rawText = try? String(contentsOf: url, encoding: .utf8) else {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              (values.fileSize ?? 0) <= maxZedSettingsBytes,
+              let rawText = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
         return parseZedConfig(from: rawText)
@@ -631,9 +683,13 @@ enum CommitMessageGenerator {
 
         keyCacheLock.lock()
         let cached = apiKeyCache[envVar]
+        let missingUntil = apiKeyNegativeCache[envVar]
         keyCacheLock.unlock()
         if let cached, !cached.isEmpty {
             return cached
+        }
+        if let missingUntil, missingUntil > Date() {
+            return nil
         }
 
         let shellEnv = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -643,25 +699,34 @@ enum CommitMessageGenerator {
             arguments: ["-lic", "printenv \(envVar)"],
             timeoutSeconds: 3
         )
-        guard result.exitCode == 0, !result.timedOut else {
+        let value = (result.exitCode == 0 && !result.timedOut)
+            ? (result.stdout
+                .split(whereSeparator: \.isNewline)
+                .last
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            : ""
+        guard !value.isEmpty else {
+            keyCacheLock.lock()
+            apiKeyNegativeCache[envVar] = Date().addingTimeInterval(negativeCacheTTL)
+            keyCacheLock.unlock()
             return nil
         }
-        let value = result.stdout
-            .split(whereSeparator: \.isNewline)
-            .last
-            .map(String.init)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !value.isEmpty else { return nil }
 
         keyCacheLock.lock()
         apiKeyCache[envVar] = value
+        apiKeyNegativeCache.removeValue(forKey: envVar)
         keyCacheLock.unlock()
         return value
     }
 
     static func isSafeEnvVarName(_ name: String) -> Bool {
-        guard !name.isEmpty else { return false }
-        return name.unicodeScalars.allSatisfy { scalar in
+        guard let first = name.unicodeScalars.first else { return false }
+        let isValidStart = (first.value >= 0x41 && first.value <= 0x5A)
+            || (first.value >= 0x61 && first.value <= 0x7A)
+            || first.value == 0x5F
+        guard isValidStart else { return false }
+        return name.unicodeScalars.dropFirst().allSatisfy { scalar in
             (scalar.value >= 0x30 && scalar.value <= 0x39)
                 || (scalar.value >= 0x41 && scalar.value <= 0x5A)
                 || (scalar.value >= 0x61 && scalar.value <= 0x7A)
@@ -669,20 +734,54 @@ enum CommitMessageGenerator {
         }
     }
 
+    static func isSensitiveUntrackedPath(_ relativePath: String) -> Bool {
+        let lowerPath = relativePath.lowercased()
+        let fileName = (lowerPath as NSString).lastPathComponent
+        if fileName == ".env" || fileName.hasPrefix(".env.") {
+            return true
+        }
+        if [".netrc", ".npmrc", ".pypirc", "credentials.json", "credentials.yml", "credentials.yaml", "client_secret.json", "service-account.json"].contains(fileName) {
+            return true
+        }
+        if fileName.hasPrefix("id_rsa") || fileName.hasPrefix("id_ed25519") || fileName.hasPrefix("id_ecdsa") || fileName.hasPrefix("id_dsa") {
+            return true
+        }
+        if fileName.hasPrefix("secrets.") || fileName.hasPrefix("secret.") {
+            return true
+        }
+        let sensitiveExts: Set<String> = ["pem", "key", "p12", "pfx", "keystore", "jks", "kdbx", "mobileprovision"]
+        let ext = (fileName as NSString).pathExtension
+        if sensitiveExts.contains(ext) {
+            return true
+        }
+        return false
+    }
+
     static func completionsEndpointURL(from apiURL: String) -> URL? {
         var trimmed = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard !trimmed.isEmpty else { return nil }
-        let endpoint = trimmed.hasSuffix("/chat/completions") ? trimmed : "\(trimmed)/chat/completions"
-        guard let url = URL(string: endpoint),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil else {
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host, !host.isEmpty else {
             return nil
         }
-        return url
+        // Reject plaintext HTTP for non-loopback endpoints so bearer tokens and diffs stay encrypted.
+        if scheme == "http" {
+            guard isLoopbackHost(host) else { return nil }
+        } else if scheme != "https" {
+            return nil
+        }
+        var path = components.path
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if !path.hasSuffix("/chat/completions") {
+            path = "\(path)/chat/completions"
+        }
+        components.path = path
+        trimmed = ""
+        _ = trimmed
+        return components.url
     }
 
     static func isLoopbackHost(_ host: String?) -> Bool {
@@ -764,13 +863,26 @@ enum CommitMessageGenerator {
                     .split(separator: "\n", omittingEmptySubsequences: true)
                     .prefix(5)
                     .map(String.init)
+                let resolvedRepoRoot = repoDir.resolvingSymlinksInPath().standardizedFileURL.path
                 var snippets: [String] = []
                 for relPath in untrackedPaths {
-                    let fileURL = repoDir.appendingPathComponent(relPath)
-                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-                          let fileSize = attrs[.size] as? Int,
-                          fileSize > 0, fileSize <= 256 * 1024,
-                          let data = try? Data(contentsOf: fileURL),
+                    if isSensitiveUntrackedPath(relPath) {
+                        continue
+                    }
+                    let fileURL = repoDir.appendingPathComponent(relPath).standardizedFileURL
+                    // Reject symlinks and paths escaping the repository root so secrets cannot be exfiltrated.
+                    let linkValues = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+                    guard linkValues?.isSymbolicLink != true,
+                          linkValues?.isRegularFile == true,
+                          let fileSize = linkValues?.fileSize,
+                          fileSize > 0, fileSize <= 256 * 1024 else {
+                        continue
+                    }
+                    let resolvedFilePath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard resolvedFilePath.hasPrefix(resolvedRepoRoot + "/") else {
+                        continue
+                    }
+                    guard let data = try? Data(contentsOf: fileURL),
                           !data.contains(0),
                           let content = String(data: data, encoding: .utf8) else {
                         continue
@@ -794,19 +906,45 @@ enum CommitMessageGenerator {
     static func truncateByLines(_ text: String, maxChars: Int) -> String {
         guard text.count > maxChars else { return text }
         var result = ""
+        var currentLength = 0
         let marker = "\n... (diff truncated)"
         let budget = max(0, maxChars - marker.count)
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let candidateLength = result.isEmpty ? line.count : result.count + 1 + line.count
-            if candidateLength > budget {
+            let lineLength = line.count
+            let addedLength = result.isEmpty ? lineLength : (1 + lineLength)
+            if currentLength + addedLength > budget {
+                if result.isEmpty && budget > 0 {
+                    result.append(contentsOf: line.prefix(budget))
+                }
                 break
             }
             if !result.isEmpty {
                 result.append("\n")
             }
             result.append(contentsOf: line)
+            currentLength += addedLength
         }
         return result + marker
+    }
+
+    private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        nonisolated func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let originalURL = task.originalRequest?.url,
+                  let targetURL = request.url,
+                  originalURL.scheme?.lowercased() == targetURL.scheme?.lowercased(),
+                  originalURL.host?.lowercased() == targetURL.host?.lowercased(),
+                  originalURL.port == targetURL.port else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
     }
 
     static func generate(
@@ -824,7 +962,8 @@ enum CommitMessageGenerator {
         if isLoopbackHost(endpointURL.host) {
             sessionConfig.connectionProxyDictionary = [:]
         }
-        let session = URLSession(configuration: sessionConfig)
+        let redirectDelegate = SameOriginRedirectDelegate()
+        let session = URLSession(configuration: sessionConfig, delegate: redirectDelegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: endpointURL)
@@ -854,9 +993,20 @@ enum CommitMessageGenerator {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw CommitMessageGeneratorError.invalidHTTPResponse
+        }
+        if http.expectedContentLength > Int64(maxAPIResponseBytes) {
+            throw CommitMessageGeneratorError.invalidHTTPResponse
+        }
+        var data = Data()
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            data.append(byte)
+            if data.count > maxAPIResponseBytes {
+                throw CommitMessageGeneratorError.invalidHTTPResponse
+            }
         }
         guard (200..<300).contains(http.statusCode) else {
             let errMessage = extractAPIErrorMessage(from: data)
@@ -880,14 +1030,11 @@ enum CommitMessageGenerator {
     static func sanitizeGeneratedMessage(_ raw: String) -> String {
         var text = raw
 
-        // Remove <think>...</think> blocks emitted by reasoning models.
-        if let thinkRegex = try? NSRegularExpression(
-            pattern: #"<think\b[^>]*>[\s\S]*?</think>"#,
-            options: [.caseInsensitive]
-        ) {
-            let range = NSRange(text.startIndex..., in: text)
-            text = thinkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-        }
+        // Remove closed and truncated <think>...</think> blocks emitted by reasoning models.
+        let closedRange = NSRange(text.startIndex..., in: text)
+        text = thinkClosedRegex.stringByReplacingMatches(in: text, range: closedRange, withTemplate: "")
+        let unclosedRange = NSRange(text.startIndex..., in: text)
+        text = thinkUnclosedRegex.stringByReplacingMatches(in: text, range: unclosedRange, withTemplate: "")
 
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -914,16 +1061,27 @@ enum CommitMessageGenerator {
         return text
     }
 
+    static func redactSecrets(in message: String) -> String {
+        var redacted = message
+        let bearerRange = NSRange(redacted.startIndex..., in: redacted)
+        redacted = secretBearerRegex.stringByReplacingMatches(in: redacted, range: bearerRange, withTemplate: "Bearer [REDACTED]")
+        let keyRange = NSRange(redacted.startIndex..., in: redacted)
+        redacted = secretKeyRegex.stringByReplacingMatches(in: redacted, range: keyRange, withTemplate: "[REDACTED]")
+        return redacted
+    }
+
     private static func extractAPIErrorMessage(from data: Data) -> String {
-        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            if let errorObj = json["error"] as? [String: Any],
-               let message = errorObj["message"] as? String {
-                return message
-            }
-            if let message = json["message"] as? String {
-                return message
-            }
+        let raw: String
+        if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let errorObj = json["error"] as? [String: Any],
+           let message = errorObj["message"] as? String {
+            raw = message
+        } else if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let message = json["message"] as? String {
+            raw = message
+        } else {
+            raw = String(data: data.prefix(160), encoding: .utf8) ?? ""
         }
-        return String(data: data.prefix(160), encoding: .utf8) ?? ""
+        return redactSecrets(in: raw)
     }
 }

@@ -263,6 +263,10 @@ enum ProcessRunner {
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
+            defer {
+                try? outHandle.close()
+                group.leave()
+            }
             if let limit = maxStdoutBytes, limit > 0 {
                 var collected = Data()
                 var truncated = false
@@ -286,17 +290,28 @@ enum ProcessRunner {
                 }
                 box.setStdout(collected)
             } else {
-                let data = outHandle.readDataToEndOfFile()
+                let data = (try? outHandle.readToEnd()) ?? Data()
                 box.setStdout(data)
             }
-            group.leave()
         }
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            let data = errHandle.readDataToEndOfFile()
-            box.setStderr(data)
-            group.leave()
+            defer {
+                try? errHandle.close()
+                group.leave()
+            }
+            let maxErrBytes = 2 * 1024 * 1024
+            var collected = Data()
+            while true {
+                let chunk = (try? errHandle.read(upToCount: 65_536)) ?? Data()
+                if chunk.isEmpty { break }
+                let remaining = maxErrBytes - collected.count
+                if remaining > 0 {
+                    collected.append(chunk.prefix(remaining))
+                }
+            }
+            box.setStderr(collected)
         }
 
         var timeoutItem: DispatchWorkItem?
@@ -315,9 +330,8 @@ enum ProcessRunner {
         process.waitUntilExit()
         timeoutItem?.cancel()
         // Short timeout prevents permanent hang if a detached grandchild inherited pipe write FDs.
+        // Readers close their own handles in defer blocks to avoid concurrent-close FD races.
         _ = group.wait(timeout: .now() + 1.5)
-        try? outHandle.close()
-        try? errHandle.close()
 
         let (stdoutData, stderrData, timedOut) = box.snapshot()
         return ProcessRunResult(
@@ -341,11 +355,11 @@ enum ProcessRunner {
             Darwin.kill(pid, SIGTERM)
         }
 
-        let targetPIDs = [rootPID] + descendants
+        let targetPIDs = Set([rootPID] + descendants)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
-            // Re-check live descendants plus original targets and escalate stubborn survivors to SIGKILL.
-            let remaining = Set(targetPIDs).union(descendantPIDs(of: rootPID))
-            for pid in remaining where pid > 1 {
+            // Escalate only the originally captured PIDs that are still alive so a reused rootPID
+            // cannot trigger scanning and killing an unrelated new process tree.
+            for pid in targetPIDs where pid > 1 {
                 if Darwin.kill(pid, 0) == 0 {
                     Darwin.kill(pid, SIGKILL)
                 }
