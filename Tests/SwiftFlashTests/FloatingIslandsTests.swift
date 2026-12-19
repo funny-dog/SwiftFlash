@@ -302,8 +302,12 @@ final class FloatingIslandsTests: XCTestCase {
     func testFloatingEditorAndTerminalDoNotPunchTransparentHoles() throws {
         let manager = ThemeManager.shared
         let origStyle = manager.windowLayoutStyle
+        let origMode = manager.appearanceMode
         let origTheme = manager.currentThemeID
         let origPlugin = manager.activeThemePluginID
+        manager.selectBuiltInTheme(.zedOneDark)
+        manager.setAppearanceMode(.dark, systemIsDark: true)
+        manager.windowLayoutStyle = .floatingIslands
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sf-hole-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let swiftFile = tempDir.appendingPathComponent("Sample.swift")
@@ -318,6 +322,7 @@ final class FloatingIslandsTests: XCTestCase {
             rootVC.shutdownObservers()
             rootVC.mainSplitController.shutdownTerminal()
             ws.teardownResources()
+            manager.appearanceMode = origMode
             manager.windowLayoutStyle = origStyle
             manager.activeThemePluginID = origPlugin
             manager.currentThemeID = origTheme

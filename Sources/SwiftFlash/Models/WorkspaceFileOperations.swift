@@ -77,6 +77,11 @@ extension WorkspaceState {
             return utf16
         }
         guard !isLikelyBinaryData(data) else { return nil }
+        // Older macOS Foundation versions keep U+FEFF when decoding UTF-8 BOM, while callers track hadUTF8BOM separately.
+        if data.starts(with: SafeTextFileIO.utf8BOM),
+           let utf8 = String(data: data.dropFirst(SafeTextFileIO.utf8BOM.count), encoding: .utf8) {
+            return (utf8, .utf8)
+        }
         if let utf8 = String(data: data, encoding: .utf8) {
             return (utf8, .utf8)
         }
@@ -95,6 +100,11 @@ extension WorkspaceState {
             return utf16
         }
         guard !isLikelyBinaryData(data) else { return nil }
+        // Older macOS Foundation versions keep U+FEFF when decoding UTF-8 BOM, while callers track hadUTF8BOM separately.
+        if data.starts(with: SafeTextFileIO.utf8BOM),
+           let utf8 = String(data: data.dropFirst(SafeTextFileIO.utf8BOM.count), encoding: .utf8) {
+            return (utf8, .utf8)
+        }
         if let utf8 = String(data: data, encoding: .utf8) {
             return (utf8, .utf8)
         }
