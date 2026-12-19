@@ -250,7 +250,7 @@ extension WorkspaceState {
                 if let expectedVersion = target.version {
                     let currentVersion = versionProvider?(url, tab.language)
                         ?? (isProductionDefaults ? LSPManager.shared.currentDocumentVersion(url: url, language: tab.language, workspaceRoot: root) : nil)
-                    if let currentVersion, currentVersion != expectedVersion {
+                    if currentVersion != expectedVersion {
                         return .failure(.staleDocumentVersion(file: relPath, expected: expectedVersion, actual: currentVersion))
                     }
                 }
@@ -279,8 +279,10 @@ extension WorkspaceState {
                     return .failure(.unsupportedEncodingOrBinary(relPath))
                 }
                 if let expectedVersion = target.version {
-                    let currentVersion = versionProvider?(url, CodeLanguage.detect(from: url, content: decoded.text))
-                    if let currentVersion, currentVersion != expectedVersion {
+                    let language = CodeLanguage.detect(from: url, content: decoded.text)
+                    let currentVersion = versionProvider?(url, language)
+                        ?? (isProductionDefaults ? LSPManager.shared.currentDocumentVersion(url: url, language: language, workspaceRoot: root) : nil)
+                    if currentVersion != expectedVersion {
                         return .failure(.staleDocumentVersion(file: relPath, expected: expectedVersion, actual: currentVersion))
                     }
                 }
@@ -350,7 +352,8 @@ extension WorkspaceState {
         var staleFiles: [String] = []
         for file in plan.files {
             let url = file.url.standardized
-            guard SafeTextFileIO.isInsideWorkspace(url, rootURL: plan.rootURL) else {
+            guard plan.rootURL.standardized == rootURL.standardized,
+                  SafeTextFileIO.isInsideWorkspace(url, rootURL: plan.rootURL) else {
                 staleFiles.append(file.relativePath)
                 continue
             }
@@ -358,12 +361,19 @@ extension WorkspaceState {
                 staleFiles.append(file.relativePath)
                 continue
             }
-            if let tab = openTabs.first(where: { $0.virtualKey == nil && $0.url?.standardized.path == url.path }) {
-                if tab.hasExternalConflict || tab.isDeletedOnDisk || tab.content != file.originalText {
+            if let index = editableTabIndex(for: url) {
+                let tab = openTabs[index]
+                let staleVersion = file.expectedDocumentVersion.map { expected in
+                    isProductionDefaults && LSPManager.shared.currentDocumentVersion(
+                        url: url, language: tab.language, workspaceRoot: rootURL) != expected
+                } ?? false
+                if staleVersion || tab.hasExternalConflict || tab.isDeletedOnDisk
+                    || !DocumentPolicy.identical(tab.content, file.originalText) {
                     staleFiles.append(file.relativePath)
                 }
             } else {
-                guard let data = try? Data(contentsOf: url) else {
+                guard !file.isOpenBuffer, Self.isWithinEditableFileSizeLimit(url),
+                      let data = try? Data(contentsOf: url) else {
                     staleFiles.append(file.relativePath)
                     continue
                 }
@@ -404,7 +414,7 @@ extension WorkspaceState {
 
         for file in plan.files {
             let url = file.url.standardized
-            if let tabIdx = openTabs.firstIndex(where: { $0.virtualKey == nil && $0.url?.standardized.path == url.path }) {
+            if let tabIdx = editableTabIndex(for: url) {
                 let tab = openTabs[tabIdx]
                 var appliedInEditor = false
                 for pane in [focusedEditorPane, focusedEditorPane == .primary ? .secondary : .primary] {
@@ -433,17 +443,20 @@ extension WorkspaceState {
                 completedRollbacks.append(RollbackEntry(file: file, originalDiskData: nil, writtenDiskHash: nil, tabID: tab.id))
                 modifiedPaths.append(file.relativePath)
             } else {
-                guard let originalData = try? Data(contentsOf: url),
+                guard SafeTextFileIO.isInsideWorkspace(url, rootURL: rootURL),
+                      Self.isWithinEditableFileSizeLimit(url),
+                      let originalData = try? Data(contentsOf: url),
+                      Self.sha256Digest(of: originalData) == file.baselineDiskHash,
                       let encoded = SafeTextFileIO.encodePreservingBOM(
                           file.updatedText,
                           encoding: file.originalEncoding,
                           hadUTF8BOM: file.hadUTF8BOM
                       ) else {
-                    failureMessage = "Failed to read or encode \(file.relativePath)"
+                    failureMessage = L10n("refactor.writeFailed", file.relativePath)
                     break
                 }
                 do {
-                    try writer(encoded, url, file.originalPOSIXPermissions)
+                    try writer(encoded, url, SafeTextFileIO.readPOSIXPermissions(at: url))
                     let writtenHash = Self.sha256Digest(of: encoded)
                     completedRollbacks.append(RollbackEntry(file: file, originalDiskData: originalData, writtenDiskHash: writtenHash, tabID: nil))
                     modifiedPaths.append(file.relativePath)
@@ -464,7 +477,7 @@ extension WorkspaceState {
                 let url = entry.file.url.standardized
                 if let tabID = entry.tabID {
                     if let idx = openTabs.firstIndex(where: { $0.id == tabID }) {
-                        if openTabs[idx].content == entry.file.updatedText {
+                        if DocumentPolicy.identical(openTabs[idx].content, entry.file.updatedText) {
                             _ = openTabs[idx].updateBufferContent(entry.file.originalText)
                             openTabs[idx].externalReloadRevision += 1
                             for pane in [EditorPane.primary, .secondary] {

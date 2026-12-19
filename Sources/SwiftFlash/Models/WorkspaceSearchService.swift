@@ -860,9 +860,13 @@ extension WorkspaceState {
                 failedCount += 1
                 continue
             }
-            guard seenPaths.insert(url.path).inserted else { continue }
+            guard seenPaths.insert(resolvedURL.path).inserted else { continue }
+            if hasUnsavedEditElsewhere(for: url) {
+                skippedConflict += 1
+                continue
+            }
 
-            let openIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == url.path })
+            let openIdx = editableTabIndex(for: url)
             if let openIdx, (openTabs[openIdx].hasExternalConflict || openTabs[openIdx].isDeletedOnDisk) {
                 skippedConflict += 1
                 continue
@@ -882,7 +886,7 @@ extension WorkspaceState {
                     skippedConflict += 1
                     continue
                 }
-                guard let data = try? Data(contentsOf: url) else {
+                guard Self.isWithinEditableFileSizeLimit(url), let data = try? Data(contentsOf: url) else {
                     failedCount += 1
                     continue
                 }
@@ -971,7 +975,7 @@ extension WorkspaceState {
             }
 
             do {
-                try encoded.write(to: url, options: .atomic)
+                try SafeTextFileIO.writeDocument(encoded, to: url)
                 let savedMeta = FileDiskSnapshot.capture(at: url)
                 let savedHash = Self.sha256Digest(of: encoded)
                 filesModified += 1

@@ -1155,6 +1155,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if let oldID = currentTabID, let existingUndo = textView._undoManager {
                 tabUndoManagers[oldID] = existingUndo
             }
+            highlightRevision &+= 1
+            highlightTask?.cancel()
+            semanticTokensTask?.cancel()
+            gitDiffTask?.cancel()
+            foldComputeTask?.cancel()
+            documentHighlightTask?.cancel()
+            dismissCompletion()
+            dismissHover()
+            if workspace?.openTabs.isEmpty == true {
+                tabUndoManagers.removeAll()
+                undoRevisions.removeAll()
+            }
             currentTabID = nil
             currentTabURL = nil
             currentReloadRevision = 0
@@ -1186,6 +1198,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if let oldID = currentTabID, oldID != tab.id, let existingUndo = textView._undoManager {
                 tabUndoManagers[oldID] = existingUndo
             }
+            highlightRevision &+= 1
+            highlightTask?.cancel()
+            gitDiffTask?.cancel()
+            foldComputeTask?.cancel()
+            documentHighlightTask?.cancel()
+            dismissCompletion()
+            dismissHover()
             currentTabID = tab.id
             currentTabURL = tab.url
             currentReloadRevision = tab.externalReloadRevision
@@ -1276,6 +1295,27 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             if isLargeFileMode != tab.isLargeFileMode {
                 isLargeFileMode = tab.isLargeFileMode
+                highlightRevision &+= 1
+                highlightTask?.cancel()
+                semanticTokensTask?.cancel()
+                documentHighlightTask?.cancel()
+                highlightedRanges.removeAll()
+                if isLargeFileMode {
+                    dismissCompletion()
+                    dismissHover()
+                    unfoldAll()
+                    foldComputeTask?.cancel()
+                    foldableRanges = []
+                    detectedSwiftTests = []
+                    gutterView.foldableLineStarts = []
+                    gutterView.runnableTestLines = []
+                    lexicalCheckpoints = LexicalCheckpointTable()
+                } else {
+                    lexicalCheckpoints = LexicalCheckpointTable.build(for: tab.content as NSString, language: tab.language)
+                    scheduleFoldableRangesRecompute(debounceMs: 0)
+                    scheduleViewportHighlight(debounceMs: 0)
+                }
+                scheduleGitDiffHunksRefresh()
             }
             if languageChanged {
                 currentLanguage = tab.language
@@ -1430,7 +1470,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     func scheduleGitDiffHunksRefresh(debounceMs: UInt64 = 180) {
         gitDiffTask?.cancel()
-        guard let workspace,
+        guard !isLargeFileMode, let workspace,
               let repoTop = workspace.verifiedGitRepoTopLevel(),
               let tab = displayedTab,
               tab.virtualKey == nil,
@@ -1658,7 +1698,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 pendingIncrementalChange = nil
                 return
             }
-            let incremental = pendingIncrementalChange
+            var incremental = pendingIncrementalChange
             pendingIncrementalChange = nil
             let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
             if isUndoOrRedo {
@@ -1672,6 +1712,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     fullTextAfterEdit: storage.string
                 )
                 if !mirrorEdits.isEmpty {
+                    // One ranged change cannot represent edits at multiple snippet stops.
+                    incremental = nil
                     isApplyingSnippetMirrors = true
                     isProgrammaticUpdate = true
                     let savedSel = textView.selectionManager.textSelections.first?.range
@@ -1773,7 +1815,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             let colNum = max(1, offset - linePos.range.location + 1)
             gutterView.activeLineIndex = linePos.index
             if let tabID = currentTabID {
-                workspace?.updateTabCursor(tabID: tabID, line: lineNum, column: colNum, range: sel, pane: pane)
+                let last = sel.length > 0 ? textView.layoutManager.textLineForOffset(
+                    min(NSMaxRange(sel) - 1, textView.textStorage.length))?.index : nil
+                workspace?.updateTabCursor(tabID: tabID, line: lineNum, column: colNum, range: sel, pane: pane,
+                                           selectedLines: last.map { max(1, $0 - linePos.index + 1) } ?? 0)
             } else {
                 workspace?.updateActiveTabCursor(line: lineNum, column: colNum, range: sel)
             }
@@ -1835,6 +1880,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let root = workspace.rootURL
         let expectedTabID = tab.id
 
+        let highlightVersion = tab.contentVersion
         documentHighlightTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
@@ -1851,7 +1897,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 guard let self,
                       self.documentHighlightRevision == rev,
                       self.currentTabID == expectedTabID,
-                      self.displayedTab?.content == content,
+                      self.displayedTab?.contentVersion == highlightVersion,
                       let emphasisManager = self.textView.emphasisManager else {
                     return
                 }
@@ -1987,7 +2033,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             let tokenizeMs = Double(DispatchTime.now().uptimeNanoseconds - clockStart) / 1_000_000.0
 
             await MainActor.run { [weak self] in
-                guard let self, self.highlightRevision == revision else { return }
+                guard !Task.isCancelled, let self, !self.isLargeFileMode, self.highlightRevision == revision else { return }
                 if self.textView.hasMarkedText() {
                     self.needsHighlightAfterIME = true
                     return
@@ -2371,7 +2417,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                       self.currentTabID == expectedTabID,
                       !self.textView.hasMarkedText(),
                       self.window?.firstResponder === self.textView,
-                      self.textView.string == content else {
+                      DocumentPolicy.identical(self.textView.string, content) else {
                     return
                 }
                 let currentCursor = self.textView.selectionManager.textSelections.first?.range.location ?? 0
@@ -2820,6 +2866,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let language = tab.language
         let root = workspace.rootURL
         let anchorOffset = sel.location
+        let requestID = tab.id
+        let requestVersion = tab.contentVersion
 
         Task { [weak self, weak workspace] in
             let actions = await LSPManager.shared.requestCodeActions(
@@ -2831,7 +2879,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 workspaceRoot: root
             )
             await MainActor.run {
-                guard let self, let workspace else { return }
+                guard let self, let workspace, !workspace.isTornDown, workspace.rootURL == root,
+                      self.currentTabID == requestID, self.displayedTab?.url == fileURL,
+                      self.displayedTab?.contentVersion == requestVersion else { return }
                 guard !actions.isEmpty else {
                     workspace.statusMessage = L10n("lsp.codeAction.none")
                     return
@@ -2848,7 +2898,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         workspaceRoot: URL,
         anchorOffset: Int
     ) {
+        guard let source = displayedTab else { return }
+        let sourceID = source.id
+        let sourceVersion = source.contentVersion
         let menu = NSMenu(title: L10n("menu.edit.quickFix"))
+        menu.autoenablesItems = false
         activeCodeActionMenuTargets.removeAll()
         for action in actions {
             var prefix = action.isPreferred ? "★ " : ""
@@ -2876,7 +2930,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 continue
             }
             let target = CodeActionMenuTarget { [weak self] in
-                guard let self, let workspace = self.workspace else { return }
+                guard let self, let workspace = self.workspace, !workspace.isTornDown,
+                      workspace.rootURL == workspaceRoot, self.currentTabID == sourceID,
+                      self.displayedTab?.url == fileURL, self.displayedTab?.contentVersion == sourceVersion else { return }
                 if action.hasUnsupportedCommand {
                     let cmdName = action.commandID ?? action.title
                     workspace.statusMessage = L10n("lsp.codeAction.unsupportedCommandDetail", cmdName)
@@ -2899,8 +2955,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                             workspaceRoot: workspaceRoot
                         )
                         await MainActor.run {
-                            guard let workspace else { return }
-                            if let edit = resolved?.edit {
+                            guard let workspace, !workspace.isTornDown, workspace.rootURL == workspaceRoot,
+                                  let live = workspace.openTabs.first(where: { $0.id == sourceID }),
+                                  live.url == fileURL, live.contentVersion == sourceVersion else { return }
+                            if let edit = resolved?.edit, resolved?.hasUnsupportedCommand == false {
                                 if edit.effectiveOperations.count > 1 || edit.hasUnsupportedOperations {
                                     workspace.presentRefactorPreview(for: edit, title: action.title)
                                 } else {
@@ -2941,6 +2999,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let language = tab.language
         let root = workspace.rootURL
         let nsText = textView.textStorage.string as NSString
+        let renameVersion = tab.contentVersion
         let fallbackWordRange = LocalCompletionProvider.identifierPrefixRange(in: nsText, at: min(offset + 1, nsText.length))
         let fallbackName = fallbackWordRange.length > 0 ? nsText.substring(with: fallbackWordRange) : ""
 
@@ -2954,7 +3013,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 workspaceRoot: root
             )
             await MainActor.run {
-                guard let self, let workspace else { return }
+                guard let self, let workspace, !workspace.isTornDown, workspace.rootURL == root,
+                      self.currentTabID == expectedTabID, self.displayedTab?.url == fileURL,
+                      self.displayedTab?.contentVersion == renameVersion else { return }
                 let initialName: String
                 switch outcome {
                 case .success(let prepared):
@@ -2984,14 +3045,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
                 guard !initialName.isEmpty,
                       self.currentTabID == expectedTabID,
-                      self.displayedTab?.content == content,
+                      self.displayedTab?.contentVersion == renameVersion,
                       let newName = self.promptRenameNewName(initialName: initialName),
                       !newName.isEmpty,
                       newName != initialName else {
                     return
                 }
                 guard self.currentTabID == expectedTabID,
-                      self.displayedTab?.content == content else {
+                      self.displayedTab?.contentVersion == renameVersion else {
                     return
                 }
 
@@ -3006,7 +3067,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                         workspaceRoot: root
                     )
                     await MainActor.run {
-                        guard let workspace else { return }
+                        guard let workspace, !workspace.isTornDown, workspace.rootURL == root,
+                              let live = workspace.openTabs.first(where: { $0.id == expectedTabID }),
+                              live.url == fileURL, live.contentVersion == renameVersion else { return }
                         switch renameOutcome {
                         case .success(let edit):
                             workspace.presentRefactorPreview(for: edit, title: L10n("lsp.rename.previewTitleFormat", initialName, newName))

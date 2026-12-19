@@ -234,7 +234,7 @@ final class LocalizationManager: ObservableObject {
         let manifestURL = pluginDir.appendingPathComponent("manifest.json")
         guard let manifestData = try? Data(contentsOf: manifestURL),
               let manifest = try? JSONDecoder().decode(PluginManifest.self, from: manifestData),
-              manifest.type == .language,
+              manifest.id == pluginID, manifest.type == .language,
               let loc = manifest.contributes?.localization,
               let stringsURL = PluginStorage.validatedRelativeFile(loc.stringsFile, inside: pluginDir),
               let stringsData = try? Data(contentsOf: stringsURL),
@@ -248,6 +248,17 @@ final class LocalizationManager: ObservableObject {
     // MARK: - Built-in English Strings
 
     static let defaultEnglishStrings: [String: String] = [
+        "recovery.title": "Unsaved changes found",
+        "recovery.detail": "Open a separate copy to review changes. The original file will remain untouched.",
+        "recovery.name": "Recovered — %@",
+        "recovery.copy": "Open Copy",
+        "recovery.later": "Review Later",
+        "recovery.failed": "Draft recovery failed. Check free space and Application Support permissions.",
+        "statusbar.selection": "%d UTF-16 units · %d lines",
+        "statusbar.largeFileMode": "Large File Mode",
+        "statusbar.largeFileMode.help": "Large file, very long line or high line count. Highlighting, folding and LSP are paused.",
+        "statusbar.readOnly": "Read-only file. Use Save As to keep your changes.",
+        "refactor.writeFailed": "Cannot update %@. Check the file and preview again.",
         "file.open": "Open Files or Folder…",
         "file.recent": "Open Recent File",
         "file.clearRecent": "Clear Recent Files",
@@ -851,8 +862,6 @@ final class LocalizationManager: ObservableObject {
         "git.hunk.revert": "Revert Hunk",
         "git.hunk.staged": "Staged hunk",
         "git.hunk.reverted": "Reverted hunk",
-        "statusbar.largeFileMode": "Large File Mode",
-        "statusbar.largeFileMode.help": "File exceeds 5 MB: full regex highlighting, symbol scan, and LSP are paused for 120Hz scrolling",
         "symbols.workspaceTitle": "Go to Symbol in Workspace...",
         "symbols.workspacePlaceholder": "Search symbols across workspace...",
         "symbols.workspaceEmpty": "No matching workspace symbols",
@@ -1119,6 +1128,17 @@ final class LocalizationManager: ObservableObject {
     ]
 
     static let fallbackSimplifiedChineseStrings: [String: String] = [
+        "recovery.title": "发现未保存的更改",
+        "recovery.detail": "打开独立副本以检查更改，原文件将保持不变。",
+        "recovery.name": "恢复副本 — %@",
+        "recovery.copy": "打开副本",
+        "recovery.later": "稍后查看",
+        "recovery.failed": "草稿读写失败，请检查可用空间和 Application Support 权限。",
+        "statusbar.selection": "已选 %d 个 UTF-16 单元 · %d 行",
+        "statusbar.largeFileMode": "大文件模式",
+        "statusbar.largeFileMode.help": "文件过大、单行过长或行数过多。已暂停高亮、折叠和语言服务。",
+        "statusbar.readOnly": "文件只读，请使用另存为保留修改。",
+        "refactor.writeFailed": "无法更新 %@。请检查文件并重新预览。",
         "file.open": "打开文件或文件夹…",
         "file.recent": "打开最近文件",
         "file.clearRecent": "清空最近文件",
@@ -1487,8 +1507,6 @@ final class LocalizationManager: ObservableObject {
         "git.hunk.revert": "撤销此变更块 (Revert Hunk)",
         "git.hunk.staged": "已暂存该变更块",
         "git.hunk.reverted": "已撤销该变更块",
-        "statusbar.largeFileMode": "大文件极速浏览模式",
-        "statusbar.largeFileMode.help": "文件超过 5 MB：已自动挂起全量高亮、符号扫描与 LSP，保持视口丝滑滚动与查找",
         "symbols.workspaceTitle": "转到工作区符号...",
         "symbols.workspacePlaceholder": "搜索整个工作区中的类型与函数...",
         "symbols.workspaceEmpty": "未找到匹配的工作区符号",

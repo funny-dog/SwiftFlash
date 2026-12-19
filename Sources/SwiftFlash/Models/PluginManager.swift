@@ -305,7 +305,7 @@ final class PluginManager: ObservableObject {
                 errors[dir.lastPathComponent] = "Invalid manifest.json"
                 continue
             }
-            guard Self.isValidPluginID(manifest.id) else {
+            guard Self.isValidPluginID(manifest.id), dir.lastPathComponent == manifest.id else {
                 errors[dir.lastPathComponent] = "Invalid plugin ID: \(manifest.id)"
                 continue
             }
@@ -610,7 +610,7 @@ final class PluginManager: ObservableObject {
             includingPropertiesForKeys: [.isSymbolicLinkKey],
             options: []
         ) else {
-            return true
+            return false
         }
         for case let itemURL as URL in enumerator {
             let resolvedItem = itemURL.resolvingSymlinksInPath().standardizedFileURL
@@ -725,7 +725,9 @@ final class PluginManager: ObservableObject {
 
         // Atomic backup swap so an upgrade failure preserves the previous installed version intact.
         try fm.createDirectory(at: normalizedRoot, withIntermediateDirectories: true)
-        let backupDir = tempRoot.appendingPathComponent("previous-backup", isDirectory: true)
+        // Keep the previous install outside temporary extraction cleanup. A failed
+        // rollback must leave a recoverable copy on the original volume.
+        let backupDir = normalizedRoot.appendingPathComponent(".backup-\(UUID().uuidString)", isDirectory: true)
         var movedOld = false
         if fm.fileExists(atPath: destDir.path) {
             try fm.moveItem(at: destDir, to: backupDir)
@@ -739,6 +741,7 @@ final class PluginManager: ObservableObject {
             }
             throw error
         }
+        if movedOld { try? fm.removeItem(at: backupDir) }
         return manifest
     }
 }

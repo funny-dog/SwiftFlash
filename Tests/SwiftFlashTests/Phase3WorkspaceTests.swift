@@ -7,7 +7,7 @@ final class Phase3WorkspaceTests: XCTestCase {
     private var suiteName: String!
     private var defaults: UserDefaults!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwiftFlashPhase3Workspace-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -15,7 +15,7 @@ final class Phase3WorkspaceTests: XCTestCase {
         defaults = UserDefaults(suiteName: suiteName)!
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: tempDir)
     }

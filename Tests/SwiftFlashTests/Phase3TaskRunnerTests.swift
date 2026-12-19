@@ -7,7 +7,7 @@ final class Phase3TaskRunnerTests: XCTestCase {
     private var suiteName: String!
     private var defaults: UserDefaults!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwiftFlashPhase3Task-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -15,7 +15,7 @@ final class Phase3TaskRunnerTests: XCTestCase {
         defaults = UserDefaults(suiteName: suiteName)!
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         defaults.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: tempDir)
     }
@@ -161,17 +161,12 @@ final class Phase3TaskRunnerTests: XCTestCase {
             usesShell: false
         )
         runner.run(task: fastTask, in: tempDir)
-        let exp = expectation(description: "fast task exits")
-        Task { @MainActor in
-            for _ in 0..<40 {
-                if !runner.isRunning && runner.lastExitCode == 0 {
-                    exp.fulfill()
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
+        for _ in 0..<60 {
+            if !runner.isRunning && runner.lastExitCode == 0 { break }
+            try await Task.sleep(for: .milliseconds(50))
         }
-        await fulfillment(of: [exp], timeout: 3.0)
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertEqual(runner.lastExitCode, 0)
         XCTAssertTrue(runner.outputLines.contains { $0.text == "done" })
     }
 }

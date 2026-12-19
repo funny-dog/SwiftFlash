@@ -224,6 +224,12 @@ final class MainSplitViewController: NSViewController {
             self.rightSplitController.terminalManager.restoreLayout(layout, fallbackDirectory: self.workspace.rootURL)
         }
 
+        // Workspace initialization precedes installation of these callbacks.
+        if workspace.hasWorkspaceOpen,
+           let saved = SessionPersistence.loadSession(for: workspace.rootURL, userDefaults: workspace.userDefaults) {
+            workspace.applySavedLayout(saved)
+        }
+
         sidebarVisibleCancellable = workspace.$isSidebarVisible
             .receive(on: DispatchQueue.main)
             .sink { [weak self] visible in

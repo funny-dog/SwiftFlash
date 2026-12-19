@@ -882,6 +882,7 @@ extension WorkspaceState {
         let expectedGen = gitMetadataGeneration
         let expectedContext = gitContextID
         let root = rootURL.standardized
+        let expectedHistory = historyRequest
         let hasVerifiedTop = verifiedGitRepoTopLevel() != nil
         let shouldFetchDetails = includeDetails
             ?? (!hasVerifiedTop
@@ -889,7 +890,7 @@ extension WorkspaceState {
                 || activeOverlay == .branchSwitcher
                 || activeOverlay == .worktreeSwitcher)
         let knownTopLevel = verifiedGitRepoTopLevel()
-        gitMetadataTask = Task.detached(priority: .utility) {
+        gitMetadataTask = Task.detached(priority: .utility) { [weak self] in
             let snapshot = await GitService.fetchMetadataSnapshot(
                 in: root,
                 includeDetails: shouldFetchDetails,
@@ -933,8 +934,11 @@ extension WorkspaceState {
                     self.currentWorktreeName = snapshot.currentWorktreeName
                     self.gitWorktrees = snapshot.worktrees
                     self.gitBranches = snapshot.branches
-                    self.gitCommitHistory = snapshot.commitHistory
-                    self.gitWorkflow.historyHasMore = snapshot.commitHistory.count >= GitService.historyPageSize
+                    if self.historyRequest == expectedHistory, !self.gitWorkflow.isLoadingHistory,
+                       self.gitWorkflow.historySearchQuery.isEmpty, self.gitWorkflow.historyFileFilterPath == nil {
+                        self.gitCommitHistory = snapshot.commitHistory
+                        self.gitWorkflow.historyHasMore = snapshot.commitHistory.count >= GitService.historyPageSize
+                    }
                     self.lastCommitShortHash = snapshot.lastCommitShortHash
                     self.lastCommitSubject = snapshot.lastCommitSubject
                 } else {
@@ -1642,7 +1646,7 @@ extension WorkspaceState {
         if tab.isDeletedOnDisk {
             return .blocked(reason: L10n("status.externalFileDeletedFormat", tab.title))
         }
-        if tab.hasExternalConflict || tab.isDirty {
+        if tab.hasExternalConflict || tab.isDirty || hasUnsavedEditElsewhere(for: fileURL) {
             return .blocked(reason: L10n("git.hunk.revertRequiresClean"))
         }
         let stdTop = repoTop.resolvingSymlinksInPath().standardized.path

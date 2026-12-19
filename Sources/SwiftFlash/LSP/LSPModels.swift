@@ -1076,7 +1076,10 @@ enum LSPTextUtilities {
     /// Safely parses a `file://` URI into a standardized file `URL`, properly decoding percent escapes
     /// (spaces, CJK characters, `#`, etc.). Returns `nil` for non-file URIs.
     static func fileURL(fromURI uriString: String) -> URL? {
-        guard let url = URL(string: uriString), url.isFileURL else {
+        guard !uriString.contains("%00"), !uriString.utf8.contains(0),
+              let url = URL(string: uriString), url.isFileURL,
+              (url.host ?? "").isEmpty || url.host?.lowercased() == "localhost",
+              url.path.hasPrefix("/"), !url.path.utf8.contains(0) else {
             return nil
         }
         return URL(fileURLWithPath: url.path).standardized
@@ -1133,7 +1136,7 @@ enum LSPTextUtilities {
         if pos.line >= lineStarts.count { return ns.length }
         let start = lineStarts[pos.line]
         let end = lineContentEndUTF16(lineIndex: pos.line, lineStarts: lineStarts, in: ns)
-        return min(max(start, start + max(0, pos.character)), end)
+        return start + min(max(0, pos.character), end - start)
     }
 
     /// Strict UTF-16 offset returning `nil` if line/character is out of bounds or negative.
@@ -1141,8 +1144,11 @@ enum LSPTextUtilities {
         guard pos.line >= 0, pos.character >= 0, pos.line < lineStarts.count else { return nil }
         let start = lineStarts[pos.line]
         let end = lineContentEndUTF16(lineIndex: pos.line, lineStarts: lineStarts, in: nsText)
+        guard pos.character <= end - start else { return nil }
         let candidate = start + pos.character
-        guard candidate <= end else { return nil }
+        // Splitting the UTF-16 pair of an emoji would corrupt both halves.
+        if candidate > start, candidate < end,
+           (0xDC00...0xDFFF).contains(nsText.character(at: candidate)) { return nil }
         return candidate
     }
 
@@ -1188,7 +1194,8 @@ enum LSPTextUtilities {
         var errorDescription: String? {
             switch self {
             case .outOfBounds(let idx, let range):
-                return "Edit #\(idx + 1) is out of bounds (\(range.start.line + 1):\(range.start.character + 1)-\(range.end.line + 1):\(range.end.character + 1))"
+                func position(_ value: Int) -> Int { value == Int.max ? value : value + 1 }
+                return "Edit #\(idx + 1) is out of bounds (\(position(range.start.line)):\(position(range.start.character))-\(position(range.end.line)):\(position(range.end.character)))"
             case .overlapping(let a, let b):
                 return "Edits #\(a + 1) and #\(b + 1) overlap"
             }
@@ -1222,7 +1229,7 @@ enum LSPTextUtilities {
             if lhs.range.length != rhs.range.length { return lhs.range.length < rhs.range.length }
             return lhs.order < rhs.order
         }
-        for i in 1..<ascending.count {
+        for i in ascending.indices.dropFirst() {
             let prev = ascending[i - 1]
             let curr = ascending[i]
             let prevEnd = prev.range.location + prev.range.length
@@ -1248,7 +1255,7 @@ enum LSPTextUtilities {
         guard !resolved.isEmpty else { return text }
         let mutable = NSMutableString(string: text)
         for edit in resolved {
-            guard edit.range.location >= 0, edit.range.location + edit.range.length <= mutable.length else {
+            guard edit.range.location >= 0, edit.range.length >= 0, edit.range.location <= mutable.length - edit.range.length else {
                 continue
             }
             mutable.replaceCharacters(in: edit.range, with: edit.newText)
@@ -1257,6 +1264,7 @@ enum LSPTextUtilities {
     }
 
     private static let secretPatterns: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+[^\s,;"]+"#),
         try! NSRegularExpression(pattern: #"(?i)(token|api[_-]?key|secret|password|bearer|authorization)\s*[:=]\s*[^\s,;\"']+"#),
         try! NSRegularExpression(pattern: #"ghp_[A-Za-z0-9]{20,}"#),
         try! NSRegularExpression(pattern: #"sk-[A-Za-z0-9_-]{20,}"#)

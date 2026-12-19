@@ -228,7 +228,7 @@ struct ReplacePlanFile: Identifiable, Equatable, Sendable {
         var applied = 0
         for item in selected {
             let r = item.utf16Range
-            guard r.location >= 0, r.length >= 0, r.location + r.length <= mutable.length else {
+            guard r.location >= 0, r.length >= 0, r.location <= mutable.length - r.length else {
                 continue
             }
             mutable.replaceCharacters(in: r, with: item.replacementText)
@@ -348,22 +348,36 @@ enum SafeTextFileIO {
         return encoded
     }
 
+    static func writeDocument(_ data: Data, to url: URL) throws {
+        let target = url.resolvingSymlinksInPath()
+        try writeAtomicallyPreservingPermissions(data: data, to: target,
+                                                 posixPermissions: readPOSIXPermissions(at: target))
+    }
+
     static func writeAtomicallyPreservingPermissions(
         data: Data,
         to url: URL,
         posixPermissions: Int?
     ) throws {
-        try data.write(to: url, options: .atomic)
+        if FileManager.default.fileExists(atPath: url.path) {
+            let current = readPOSIXPermissions(at: url.resolvingSymlinksInPath())
+            guard FileManager.default.isWritableFile(atPath: url.path),
+                  current.map({ $0 & 0o222 != 0 }) ?? false else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+        let target = url.resolvingSymlinksInPath()
+        try data.write(to: target, options: .atomic)
         if let perms = posixPermissions {
             try? FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: perms)],
-                ofItemAtPath: url.path
+                [.posixPermissions: NSNumber(value: perms & 0o777)],
+                ofItemAtPath: target.path
             )
         }
     }
 
     static func readPOSIXPermissions(at url: URL) -> Int? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path),
               let num = attrs[.posixPermissions] as? NSNumber else {
             return nil
         }
@@ -510,9 +524,10 @@ extension WorkspaceState {
         for match in targetMatches {
             let url = match.url.standardized
             guard SafeTextFileIO.isInsideWorkspace(url, rootURL: root) else { continue }
-            guard seenPaths.insert(url.path).inserted else { continue }
+            guard Self.isWithinEditableFileSizeLimit(url),
+                  seenPaths.insert(url.resolvingSymlinksInPath().standardized.path).inserted else { continue }
 
-            let openIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == url.path })
+            let openIdx = editableTabIndex(for: url)
             let sourceText: String
             let encoding: String.Encoding
             let hadUTF8BOM: Bool
@@ -600,7 +615,7 @@ extension WorkspaceState {
         var cancelled = false
 
         for file in plan.files {
-            if isCancelled() {
+            if rootURL.standardized != plan.rootURL.standardized || isCancelled() {
                 cancelled = true
                 if file.selectedMatchCount > 0 {
                     filesSkipped += 1
@@ -641,12 +656,21 @@ extension WorkspaceState {
                 continue
             }
 
-            let openIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == url.path })
+            let openIdx = editableTabIndex(for: url)
+
+            // Never promote a preview of a discarded buffer to a disk write.
+            if file.isDirtyOpenBuffer && openIdx.map({ openTabs[$0].isDirty }) != true {
+                filesSkipped += 1
+                outcomes.append(ReplaceFileOutcome(relativePath: file.relativePath,
+                    kind: .skippedModifiedAfterPreview, replacementsApplied: 0,
+                    reason: L10n("search.replace.reason.modifiedAfterPreview")))
+                continue
+            }
 
             // If this file is open and dirty in the current workspace, verify buffer still matches preview baseline.
             if let openIdx, openTabs[openIdx].isDirty {
                 if openTabs[openIdx].hasExternalConflict || openTabs[openIdx].isDeletedOnDisk
-                    || openTabs[openIdx].content != file.originalText {
+                    || !DocumentPolicy.identical(openTabs[openIdx].content, file.originalText) {
                     filesSkipped += 1
                     outcomes.append(ReplaceFileOutcome(
                         relativePath: file.relativePath,
@@ -699,7 +723,7 @@ extension WorkspaceState {
                 continue
             }
 
-            guard let currentData = try? Data(contentsOf: url) else {
+            guard Self.isWithinEditableFileSizeLimit(url), let currentData = try? Data(contentsOf: url) else {
                 filesFailed += 1
                 outcomes.append(ReplaceFileOutcome(
                     relativePath: file.relativePath,
@@ -726,7 +750,7 @@ extension WorkspaceState {
             if let expectedHash = file.baselineDiskHash {
                 baselineMatches = (currentHash == expectedHash)
             } else {
-                baselineMatches = (decoded.text == file.originalText)
+                baselineMatches = (DocumentPolicy.identical(decoded.text, file.originalText))
             }
 
             guard baselineMatches else {
@@ -760,7 +784,7 @@ extension WorkspaceState {
             }
 
             do {
-                let perms = file.originalPOSIXPermissions ?? SafeTextFileIO.readPOSIXPermissions(at: url)
+                let perms = SafeTextFileIO.readPOSIXPermissions(at: url)
                 try SafeTextFileIO.writeAtomicallyPreservingPermissions(
                     data: encoded,
                     to: url,
@@ -843,6 +867,17 @@ extension WorkspaceState {
             statusMessage = L10n("search.replacedSummaryFormat", totalReplacements, filesModified)
         }
         return report
+    }
+
+    func editableTabIndex(for url: URL) -> Int? {
+        let path = url.standardized.path
+        if let direct = openTabs.firstIndex(where: { $0.virtualKey == nil && $0.url?.standardized.path == path }) {
+            return direct
+        }
+        let resolved = url.resolvingSymlinksInPath().standardized.path
+        return openTabs.firstIndex {
+            $0.virtualKey == nil && $0.url?.resolvingSymlinksInPath().standardized.path == resolved
+        }
     }
 
     func hasUnsavedEditElsewhere(for url: URL) -> Bool {

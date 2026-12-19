@@ -129,7 +129,9 @@ struct StatusBarView: View {
                 ChromeGhostPillButton(helpText: L10n("menu.edit.goToLine")) {
                     workspace.presentGoToLine()
                 } label: {
-                    Text(L10n("statusbar.cursorFormat", editorStatus.cursorLine, editorStatus.cursorColumn))
+                    Text(editorStatus.selectedUnits > 0
+                            ? L10n("statusbar.selection", editorStatus.selectedUnits, editorStatus.selectedLines)
+                            : L10n("statusbar.cursorFormat", editorStatus.cursorLine, editorStatus.cursorColumn))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                         .padding(.horizontal, 5)
@@ -200,6 +202,11 @@ struct StatusBarView: View {
                 .fixedSize()
                 .help(L10n("statusbar.encoding.help"))
 
+                if tab.isReadOnlyOnDisk {
+                    Image(systemName: "lock.fill")
+                        .help(L10n("statusbar.readOnly"))
+                        .accessibilityLabel(Text(L10n("statusbar.readOnly")))
+                }
                 if tab.isLargeFileMode {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")

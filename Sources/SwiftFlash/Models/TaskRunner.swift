@@ -526,7 +526,7 @@ struct TaskOutputLine: Identifiable, Equatable, Sendable {
 
 @MainActor
 final class TaskRunnerState: ObservableObject {
-    static let maxOutputLines = 2500
+    nonisolated static let maxOutputLines = 2500
 
     @Published var detectedTasks: [ProjectTask] = []
     @Published var selectedTaskID: String?
@@ -551,6 +551,7 @@ final class TaskRunnerState: ObservableObject {
     private var activeProcess: Process?
     private var activeRunToken: UUID?
     private var swiftPMTargetsCache: [String: [SwiftPMTargetInfo]] = [:]
+    private var manifestSnapshot: FileDiskSnapshot?
     private var swiftPMDumpTask: Task<Void, Never>?
     private var swiftPMDumpGeneration: UInt64 = 0
     private var activeRefreshRootKey: String = ""
@@ -579,7 +580,10 @@ final class TaskRunnerState: ObservableObject {
         }
         let rootKey = rootURL.standardized.path
         let filePath = activeFileURL?.standardized.path
-        if activeRefreshRootKey != rootKey {
+        let manifest = FileDiskSnapshot.capture(at: rootURL.appendingPathComponent("Package.swift"))
+        if activeRefreshRootKey != rootKey || manifest != manifestSnapshot {
+            manifestSnapshot = manifest
+            swiftPMTargetsCache.removeAll()
             swiftPMDumpTask?.cancel()
             swiftPMDumpTask = nil
             swiftPMDumpGeneration &+= 1
@@ -607,23 +611,22 @@ final class TaskRunnerState: ObservableObject {
             selectedTaskID = tasks.first(where: { $0.kind == .run })?.id ?? tasks.first?.id
         }
 
-        let hasPackageSwift = FileManager.default.fileExists(atPath: rootURL.appendingPathComponent("Package.swift").path)
-        if hasPackageSwift && swiftPMTargetsCache[rootKey] == nil {
-            swiftPMDumpTask?.cancel()
+        if manifest != nil && swiftPMTargetsCache[rootKey] == nil && swiftPMDumpTask == nil {
             swiftPMDumpGeneration &+= 1
             let expectedGen = swiftPMDumpGeneration
             let capturedRoot = rootURL.standardized
-            let capturedFile = activeFileURL?.standardized
             swiftPMDumpTask = Task.detached(priority: .utility) { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 let dumped = ProjectTaskDetector.dumpSwiftPMTargets(in: capturedRoot)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.activeRefreshRootKey == rootKey,
                           self.swiftPMDumpGeneration == expectedGen else { return }
+                    self.swiftPMDumpTask = nil
                     self.swiftPMTargetsCache[rootKey] = dumped
                     guard !dumped.isEmpty else { return }
-                    let currentFileURL = self.activeRefreshFilePath.map { URL(fileURLWithPath: $0).standardized } ?? capturedFile
+                    let currentFileURL = self.activeRefreshFilePath.map { URL(fileURLWithPath: $0).standardized }
                     let autoMerged = ProjectTaskDetector.detectTasks(
                         in: capturedRoot,
                         activeFileURL: currentFileURL,
@@ -653,55 +656,40 @@ final class TaskRunnerState: ObservableObject {
         }
     }
 
+    func defaultTask(for kind: ProjectTaskKind) -> ProjectTask? {
+        let preferred = kind == .test ? defaultTestTaskID : (kind == .run ? defaultRunTaskID : nil)
+        if let preferred, let match = detectedTasks.first(where: { $0.id == preferred && (kind != .test || $0.kind == .test) }) { return match }
+        if kind == .run, let selectedTask { return selectedTask }
+        return detectedTasks.first { $0.kind == kind }
+    }
+
     @discardableResult
     func runDefault(kind: ProjectTaskKind, in workspaceRoot: URL, activeFileURL: URL?) -> Bool {
-        _ = activeFileURL
-        switch kind {
-        case .test:
-            if let defTest = defaultTestTaskID,
-               let match = detectedTasks.first(where: { $0.id == defTest }) {
-                run(task: match, in: workspaceRoot)
-                return true
-            }
-            guard let match = detectedTasks.first(where: { $0.kind == .test }) else {
-                return false
-            }
-            run(task: match, in: workspaceRoot)
-            return true
-        case .run:
-            if let defRun = defaultRunTaskID,
-               let match = detectedTasks.first(where: { $0.id == defRun }) {
-                selectedTaskID = match.id
-                run(task: match, in: workspaceRoot)
-                return true
-            }
-            if let selected = selectedTask {
-                run(task: selected, in: workspaceRoot)
-                return true
-            }
-            if let match = detectedTasks.first(where: { $0.kind == .run }) {
-                selectedTaskID = match.id
-                run(task: match, in: workspaceRoot)
-                return true
-            }
-            return false
-        case .build:
-            guard let match = detectedTasks.first(where: { $0.kind == .build }) else {
-                return false
-            }
-            run(task: match, in: workspaceRoot)
-            return true
-        case .custom:
-            guard let match = detectedTasks.first(where: { $0.kind == .custom }) else {
-                return false
-            }
-            run(task: match, in: workspaceRoot)
-            return true
-        }
+        guard let task = defaultTask(for: kind), !task.isCustom else { return false }
+        run(task: task, in: workspaceRoot)
+        return true
+    }
+
+    func resetProject() {
+        stop()
+        clear()
+        lastRunTask = nil
+        activeTaskName = ""
+        activeTaskCwd = ""
+        activeTaskStartTime = nil
+        outputSearchQuery = ""
+        selectedTaskID = nil
+        swiftPMDumpTask?.cancel()
+        swiftPMDumpTask = nil
+        swiftPMDumpGeneration &+= 1
+        activeRefreshRootKey = ""
+        activeRefreshFilePath = nil
+        manifestSnapshot = nil
+        swiftPMTargetsCache.removeAll()
     }
 
     func rerunLastTask(in workspaceRoot: URL) -> Bool {
-        guard let task = lastRunTask ?? selectedTask else { return false }
+        guard let task = lastRunTask ?? selectedTask, !task.isCustom else { return false }
         run(task: task, in: workspaceRoot)
         return true
     }
@@ -731,7 +719,7 @@ final class TaskRunnerState: ObservableObject {
         let root = effectiveCwd
         let capturedTask = task
         Task.detached(priority: .userInitiated) { [weak self] in
-            let weakSelf = self
+            let owner: @Sendable () -> TaskRunnerState? = { [weak self] in self }
             let proc = Process()
             if capturedTask.usesShell {
                 proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -766,6 +754,13 @@ final class TaskRunnerState: ObservableObject {
                 private var errDecoder = IncrementalLineDecoder()
                 private var pendingUILines: [TaskOutputLine] = []
                 private var flushScheduled = false
+                private var truncated = false
+
+                func didTruncate() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return truncated
+                }
 
                 func consume(_ data: Data, isError: Bool, root: URL, scheduleFlush: @escaping @Sendable () -> Void) {
                     lock.lock()
@@ -783,6 +778,10 @@ final class TaskRunnerState: ObservableObject {
                     }
                     lock.lock()
                     pendingUILines.append(contentsOf: parsed)
+                    if pendingUILines.count > TaskRunnerState.maxOutputLines {
+                        truncated = true
+                        pendingUILines.removeFirst(pendingUILines.count - TaskRunnerState.maxOutputLines)
+                    }
                     let shouldSchedule = !flushScheduled
                     if shouldSchedule { flushScheduled = true }
                     lock.unlock()
@@ -834,16 +833,18 @@ final class TaskRunnerState: ObservableObject {
             let streamState = BatchStreamState()
             let scheduleBatchedFlush: @Sendable () -> Void = {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.04) {
-                    let batch = streamState.takePendingLines()
-                    guard !batch.isEmpty else { return }
                     Task { @MainActor in
-                        weakSelf?.appendLines(batch, for: runToken)
+                        // Drain on the consumer so only one main-queue flush can be pending.
+                        guard let runner = owner(), runner.activeRunToken == runToken else { return }
+                        let batch = streamState.takePendingLines()
+                        if streamState.didTruncate() { runner.isOutputTruncated = true }
+                        runner.appendLines(batch, for: runToken)
                     }
                 }
             }
 
             let shouldProceed = await MainActor.run { () -> Bool in
-                guard let strongSelf = weakSelf, strongSelf.activeRunToken == runToken else {
+                guard let strongSelf = owner(), strongSelf.activeRunToken == runToken else {
                     return false
                 }
                 strongSelf.activeProcess = proc
@@ -859,6 +860,12 @@ final class TaskRunnerState: ObservableObject {
                     let readGroup = DispatchGroup()
                     do {
                         try proc.run()
+                        // Stop can win between token validation and Process.run().
+                        Task { @MainActor in
+                            if owner()?.activeRunToken != runToken, proc.isRunning {
+                                ProcessRunner.terminateProcessTree(rootPID: proc.processIdentifier)
+                            }
+                        }
                         try? outPipe.fileHandleForWriting.close()
                         try? errPipe.fileHandleForWriting.close()
 
@@ -892,7 +899,7 @@ final class TaskRunnerState: ObservableObject {
                 try? errReadHandle.close()
                 let errLine = TaskOutputLine(text: launchError.localizedDescription, isError: true, location: nil)
                 await MainActor.run {
-                    guard let strongSelf = weakSelf, strongSelf.activeRunToken == runToken else { return }
+                    guard let strongSelf = owner(), strongSelf.activeRunToken == runToken else { return }
                     strongSelf.isRunning = false
                     strongSelf.activeProcess = nil
                     strongSelf.lastExitCode = -1
@@ -907,15 +914,16 @@ final class TaskRunnerState: ObservableObject {
             let finalBatch = streamState.flushRemaining(root: root)
             if !finalBatch.isEmpty {
                 await MainActor.run {
-                    weakSelf?.appendLines(finalBatch, for: runToken)
+                    owner()?.appendLines(finalBatch, for: runToken)
                 }
             }
 
             let status = proc.terminationStatus
             await MainActor.run {
-                guard let strongSelf = weakSelf, strongSelf.activeRunToken == runToken else { return }
+                guard let strongSelf = owner(), strongSelf.activeRunToken == runToken else { return }
                 strongSelf.isRunning = false
                 strongSelf.activeProcess = nil
+                if streamState.didTruncate() { strongSelf.isOutputTruncated = true }
                 strongSelf.lastExitCode = status
                 strongSelf.appendLines(
                     [TaskOutputLine(

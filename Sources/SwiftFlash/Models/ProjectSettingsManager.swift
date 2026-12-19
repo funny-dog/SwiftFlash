@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CoreFoundation
 
 // MARK: - E3: Safe Non-Executable Project Settings (.swiftflash/settings.json)
 
@@ -47,6 +48,7 @@ enum ProjectSettingsLoader {
                 errors.append("Ignored unsupported or restricted project setting '\(key)'")
                 continue
             }
+            let isBoolean = (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
             switch key {
             case "indentStyle":
                 if let str = value as? String {
@@ -62,22 +64,22 @@ enum ProjectSettingsLoader {
                     errors.append("Invalid 'indentStyle': expected string")
                 }
             case "tabWidth":
-                if let num = value as? Int, (1...32).contains(num) {
+                if !isBoolean, let num = value as? Int, (1...32).contains(num) {
                     settings.tabWidth = num
                 } else {
                     errors.append("Invalid 'tabWidth': expected integer between 1 and 32")
                 }
             case "wordWrap":
-                if let b = value as? Bool { settings.wordWrap = b }
+                if isBoolean, let b = value as? Bool { settings.wordWrap = b }
                 else { errors.append("Invalid 'wordWrap': expected boolean") }
             case "trimTrailingWhitespace":
-                if let b = value as? Bool { settings.trimTrailingWhitespace = b }
+                if isBoolean, let b = value as? Bool { settings.trimTrailingWhitespace = b }
                 else { errors.append("Invalid 'trimTrailingWhitespace': expected boolean") }
             case "insertFinalNewline":
-                if let b = value as? Bool { settings.insertFinalNewline = b }
+                if isBoolean, let b = value as? Bool { settings.insertFinalNewline = b }
                 else { errors.append("Invalid 'insertFinalNewline': expected boolean") }
             case "formatOnSave":
-                if let b = value as? Bool { settings.formatOnSave = b }
+                if isBoolean, let b = value as? Bool { settings.formatOnSave = b }
                 else { errors.append("Invalid 'formatOnSave': expected boolean") }
             case "explorerExclude":
                 if let s = normalizeGlobSetting(value) { settings.explorerExclude = s }
@@ -136,6 +138,7 @@ struct ProjectSettingsCache {
             return cachedResult
         }
         guard (snapshot?.fileSize ?? 0) <= 262_144,
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let data = try? Data(contentsOf: url) else {
             cachedURL = url
             cachedSnapshot = snapshot

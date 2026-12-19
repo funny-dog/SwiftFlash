@@ -68,7 +68,9 @@ enum CustomTaskLoader {
         guard FileManager.default.fileExists(atPath: configURL.path) else {
             return LoadedProjectTasksResult(tasks: [], errors: [])
         }
-        guard let data = try? Data(contentsOf: configURL) else {
+        guard let info = try? configURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              info.isRegularFile == true, let size = info.fileSize, size <= 1_048_576,
+              let data = try? Data(contentsOf: configURL) else {
             return LoadedProjectTasksResult(tasks: [], errors: ["Failed to read .swiftflash/tasks.json"])
         }
         return parseCustomTasksJSON(data, workspaceRoot: workspaceRoot, activeFileURL: activeFileURL)
@@ -93,7 +95,7 @@ enum CustomTaskLoader {
         }
 
         if let ver = decoded.version, ver != 1 {
-            errors.append("Unsupported tasks.json version \(ver) (expected 1)")
+            return LoadedProjectTasksResult(tasks: [], errors: ["Unsupported tasks.json version \(ver) (expected 1)"])
         }
 
         guard let defs = decoded.tasks else {
@@ -201,8 +203,23 @@ enum ProjectTaskTrustStore {
     }
 
     static func commandFingerprint(for task: ProjectTask) -> String {
-        let raw = "\(task.usesShell ? "shell" : "proc")|\(task.executable ?? "")|\(task.arguments.joined(separator: "\0"))|\(task.command)"
-        let digest = SHA256.hash(data: Data(raw.utf8))
+        // Length-prefix each component to keep argument boundaries unambiguous.
+        var hash = SHA256()
+        func append(_ value: String) {
+            hash.update(data: Data("\(value.utf8.count):".utf8))
+            hash.update(data: Data(value.utf8))
+        }
+        append(task.usesShell ? "shell" : "proc")
+        append(task.executable ?? "")
+        append(task.command)
+        append(task.cwd?.resolvingSymlinksInPath().path ?? "")
+        append(String(task.arguments.count))
+        task.arguments.forEach(append)
+        for key in task.env.keys.sorted() {
+            append(key)
+            append(task.env[key] ?? "")
+        }
+        let digest = hash.finalize()
         return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 

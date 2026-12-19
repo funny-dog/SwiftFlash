@@ -101,8 +101,15 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
            saved.width >= 820,
            saved.height >= 520 {
             let candidate = NSRect(x: saved.x, y: saved.y, width: saved.width, height: saved.height)
-            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(candidate) }) {
-                return candidate
+            if let screen = NSScreen.screens.max(by: {
+                $0.visibleFrame.intersection(candidate).width < $1.visibleFrame.intersection(candidate).width
+            }), screen.visibleFrame.intersects(candidate) {
+                let bounds = screen.visibleFrame
+                let width = min(candidate.width, bounds.width)
+                let height = min(candidate.height, bounds.height)
+                return NSRect(x: min(max(candidate.minX, bounds.minX), bounds.maxX - width),
+                              y: min(max(candidate.minY, bounds.minY), bounds.maxY - height),
+                              width: width, height: height)
             }
         }
 
@@ -154,8 +161,8 @@ final class IDEWindowController: NSObject, NSWindowDelegate {
         themeCancellable = nil
         persistWindowGeometry()
         rootController.shutdownObservers()
-        rootController.mainSplitController.shutdownTerminal()
         workspace.teardownResources()
+        rootController.mainSplitController.shutdownTerminal()
     }
 
     // MARK: - NSWindowDelegate
@@ -297,6 +304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
 
         hasFinishedLaunching = true
+        Task { [weak mainController] in
+            if let workspace = mainController?.workspace { await DraftRecovery.offer(to: workspace) }
+        }
 
         // Register extra directories into window switcher without re-reloading `initialFolder`.
         for extraDir in extraDirectories {

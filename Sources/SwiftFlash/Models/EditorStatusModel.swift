@@ -5,6 +5,8 @@ import Foundation
 /// tab bar, or editor bridge.
 @MainActor
 final class EditorStatusModel: ObservableObject {
+    @Published var selectedUnits = 0
+    @Published var selectedLines = 0
     @Published var cursorLine: Int = 1
     @Published var cursorColumn: Int = 1
     @Published var lastRenderLatencyMs: Double = 0.0

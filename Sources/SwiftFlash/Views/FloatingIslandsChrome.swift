@@ -1527,6 +1527,11 @@ struct FloatingEditorTabHUDView: View {
                     .background(Capsule().fill(Color(nsColor: IslandGlassPalette.softPillFill)))
             } else {
                 HStack(spacing: 4) {
+                    if tab.isReadOnlyOnDisk {
+                        Image(systemName: "lock.fill")
+                            .help(L10n("statusbar.readOnly"))
+                            .accessibilityLabel(Text(L10n("statusbar.readOnly")))
+                    }
                     if tab.isLargeFileMode {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.0, minimum: 11)))
@@ -1537,7 +1542,9 @@ struct FloatingEditorTabHUDView: View {
                     Button {
                         workspace.presentGoToLine()
                     } label: {
-                        Text(L10n("statusbar.cursorFormat", editorStatus.cursorLine, editorStatus.cursorColumn))
+                        Text(editorStatus.selectedUnits > 0
+                            ? L10n("statusbar.selection", editorStatus.selectedUnits, editorStatus.selectedLines)
+                            : L10n("statusbar.cursorFormat", editorStatus.cursorLine, editorStatus.cursorColumn))
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                             .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
                             .lineLimit(1)

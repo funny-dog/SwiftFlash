@@ -137,6 +137,7 @@ struct EditorConfigCache {
                 else if key == "root" && config.sections.isEmpty { config.root = value == "true" }
             }
         }
+        if configs.count >= 128, let victim = configs.keys.first { configs[victim] = nil }
         configs[url] = config
         return config
     }

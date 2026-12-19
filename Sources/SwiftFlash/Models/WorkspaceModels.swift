@@ -48,7 +48,8 @@ enum IndentStyle: Equatable, Hashable, Sendable {
         var scannedIndented = 0
         var prevSpaces = 0
 
-        text.enumerateLines { line, stop in
+        // Bound inference even when the file contains no indented lines.
+        String(decoding: text.utf8.prefix(65_536), as: UTF8.self).enumerateLines { line, stop in
             guard !line.isEmpty else { return }
             if line.first == "\t" {
                 tabLines += 1
@@ -304,7 +305,7 @@ final class FileItem: Identifiable, ObservableObject {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: url,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
             children = []
@@ -315,7 +316,8 @@ final class FileItem: Identifiable, ObservableObject {
         for childURL in urls {
             let name = childURL.lastPathComponent
             if !filter.allows(prefix + name) { continue }
-            let isDir = (try? childURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let values = try? childURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let isDir = values?.isDirectory == true && values?.isSymbolicLink != true
             items.append(FileItem(url: childURL, isDirectory: isDir, filter: filter, prefix: prefix + name + "/"))
         }
 
@@ -391,6 +393,13 @@ struct EditorTab: Identifiable, Equatable {
     var savedDiskSnapshot: FileDiskSnapshot? = nil
     var savedDiskContentHash: Data? = nil
     var isLargeFileMode: Bool = false
+    var isReadOnlyOnDisk = false
+
+    mutating func refreshWriteAccess() {
+        guard let url else { isReadOnlyOnDisk = false; return }
+        isReadOnlyOnDisk = FileManager.default.fileExists(atPath: url.path)
+            && !FileManager.default.isWritableFile(atPath: url.path)
+    }
 
     var isMarkdownPreview: Bool {
         virtualKey?.hasPrefix(Self.markdownPreviewKeyPrefix) == true
@@ -405,7 +414,7 @@ struct EditorTab: Identifiable, Equatable {
     var content: String {
         get { contentBox.text }
         nonmutating set {
-            if contentBox.text != newValue {
+            if !DocumentPolicy.identical(contentBox.text, newValue) {
                 contentBox.text = newValue
                 contentBox.contentVersion &+= 1
             }
@@ -439,7 +448,7 @@ struct EditorTab: Identifiable, Equatable {
         self.title = title
         self.contentBox = TextBufferBox(content)
         self.savedContent = savedContent
-        self.isDirty = (virtualKey == nil && content != savedContent)
+        self.isDirty = (virtualKey == nil && !DocumentPolicy.identical(content, savedContent))
         self.language = language
         self.encoding = encoding
         self.lineEnding = lineEnding ?? LineEnding.detect(in: content)
@@ -451,17 +460,19 @@ struct EditorTab: Identifiable, Equatable {
         self.isDeletedOnDisk = isDeletedOnDisk
         self.savedDiskSnapshot = savedDiskSnapshot
         self.savedDiskContentHash = savedDiskContentHash
-        self.isLargeFileMode = isLargeFileMode ?? (content.utf8.count > WorkspaceState.largeFileModeThresholdBytes)
+        self.isLargeFileMode = isLargeFileMode == true || DocumentPolicy.requiresReducedMode(content)
+        refreshWriteAccess()
     }
 
     /// Updates buffer text in place and returns whether `isDirty` changed.
     @MainActor
-    mutating func updateBufferContent(_ newText: String) -> Bool {
-        if contentBox.text != newText {
+    mutating func updateBufferContent(_ newText: String, deferModeCheck: Bool = false) -> Bool {
+        if !DocumentPolicy.identical(contentBox.text, newText) {
+            if !deferModeCheck { isLargeFileMode = DocumentPolicy.requiresReducedMode(newText) }
             contentBox.text = newText
             contentBox.contentVersion &+= 1
         }
-        let nowDirty = (virtualKey == nil && newText != savedContent)
+        let nowDirty = (virtualKey == nil && !DocumentPolicy.identical(newText, savedContent))
         if nowDirty != isDirty {
             isDirty = nowDirty
             return true
@@ -478,6 +489,8 @@ struct EditorTab: Identifiable, Equatable {
     ) {
         contentBox.text = newText
         contentBox.contentVersion &+= 1
+        isLargeFileMode = DocumentPolicy.requiresReducedMode(newText)
+        refreshWriteAccess()
         savedContent = newText
         isDirty = false
         hasExternalConflict = false
@@ -494,6 +507,9 @@ struct EditorTab: Identifiable, Equatable {
             && lhs.isPinned == rhs.isPinned
             && lhs.indentStyle == rhs.indentStyle
             && lhs.lineEnding == rhs.lineEnding
+            && lhs.isReadOnlyOnDisk == rhs.isReadOnlyOnDisk
+            && lhs.isLargeFileMode == rhs.isLargeFileMode
+            && lhs.encoding == rhs.encoding
             && lhs.isDirty == rhs.isDirty
             && lhs.language == rhs.language
             && lhs.externalReloadRevision == rhs.externalReloadRevision
@@ -658,6 +674,25 @@ enum OverlayPanelMode: Equatable, Sendable {
     case settings
 }
 
+struct PendingTabRestore: Sendable {
+    let index: Int
+    let record: PersistedTabRecord
+    var viewState: TabViewState {
+        TabViewState(scrollOffsetY: record.scrollOffsetY.map { CGFloat($0) },
+                     selectedRange: NSRange(location: 0, length: 0),
+                     cursorLine: max(1, record.cursorLine), cursorColumn: max(1, record.cursorColumn))
+    }
+}
+
+struct RestoredDocument: Sendable {
+    let url: URL
+    let text: String
+    let encoding: String.Encoding
+    let snapshot: FileDiskSnapshot
+    let hash: Data
+    let pinned: Bool
+}
+
 @MainActor
 struct ProjectSessionSnapshot {
     var openTabs: [EditorTab]
@@ -665,6 +700,7 @@ struct ProjectSessionSnapshot {
     var secondaryTabID: UUID?
     var isSplitEditorActive: Bool
     var tabViewStates: [UUID: TabViewState]
+    var pendingRestore: [PendingTabRestore] = []
 }
 
 struct GitWorktreeItem: Identifiable, Equatable, Sendable {

@@ -123,7 +123,20 @@ final class WorkspaceState: ObservableObject {
     var onRunCommandInTerminal: ((String, URL) -> Void)?
     @Published var rootItems: [FileItem] = []
     @Published var allWorkspaceFiles: [URL] = []
-    @Published var openTabs: [EditorTab] = []
+    let recovery = DraftRecovery()
+    private var modeChecks: [UUID: Task<Void, Never>] = [:]
+    private(set) var isTornDown = false
+
+    @Published var openTabs: [EditorTab] = [] {
+        didSet {
+            // Structural changes, bulk edits, reloads and saves. Ordinary keystrokes
+            // use the shared buffer and bypass this observer.
+            guard isProductionDefaults, !isTornDown else { return }
+            for tab in openTabs where tab.virtualKey == nil {
+                recovery.record(tab, in: self)
+            }
+        }
+    }
     @Published var activeTabID: UUID?
 
     // Split Editor State
@@ -158,6 +171,8 @@ final class WorkspaceState: ObservableObject {
     @Published var gitChangeFilter: GitChangeFilter = .all
     let gitDraft = GitDraftState()
     let gitWorkflow = GitWorkflowState()
+    var historyRequest: UInt64 = 0
+    var stashRequest: UInt64 = 0
     var gitCommitActionMode: GitCommitActionMode {
         get { gitDraft.commitActionMode }
         set { gitDraft.commitActionMode = newValue }
@@ -620,6 +635,13 @@ final class WorkspaceState: ObservableObject {
     }
 
     func teardownResources() {
+        isTornDown = true
+        restoreTask?.cancel()
+        recovery.finish()
+        cancelModeChecks()
+        fileWatcherGeneration &+= 1
+        searchGeneration &+= 1
+        gitMetadataGeneration &+= 1
         activeOverlay = .none
         persistCurrentProjectSession()
         if isProductionDefaults {
@@ -642,7 +664,7 @@ final class WorkspaceState: ObservableObject {
         gitMetadataTask?.cancel()
         symbolsTask?.cancel()
         cancelAllAutoSaves()
-        taskRunner.stop()
+        taskRunner.resetProject()
         lspCancellables.removeAll()
     }
 
@@ -689,9 +711,9 @@ final class WorkspaceState: ObservableObject {
         }
         if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/settings.json") }) || (batch.structureChanged && projectSettingsCache.hasDiskChange(for: rootURL)) {
             reloadProjectSettings()
-            reloadWorkspace(refreshGit: false)
+            if !batch.structureChanged { reloadWorkspace(refreshGit: false) }
         }
-        if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/tasks.json") }) {
+        if !batch.structureChanged && batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/tasks.json") || $0 == rootURL.appendingPathComponent("Package.swift").path }) {
             refreshTasksForCurrentContext()
         }
         if batch.structureChanged {
@@ -763,9 +785,12 @@ final class WorkspaceState: ObservableObject {
                 continue
             }
 
+            var checked = openTabs[idx]
+            checked.refreshWriteAccess()
+            if checked.isReadOnlyOnDisk != openTabs[idx].isReadOnlyOnDisk { openTabs[idx] = checked }
             let wasDeleted = openTabs[idx].isDeletedOnDisk
             let currentMeta = FileDiskSnapshot.capture(at: tabURL)
-            if !wasDeleted,
+            if onlyPaths == nil, !wasDeleted,
                let baseline = openTabs[idx].savedDiskSnapshot,
                let currentMeta,
                currentMeta == baseline,
@@ -783,7 +808,7 @@ final class WorkspaceState: ObservableObject {
             let diskHash = Self.sha256Digest(of: data)
 
             if !openTabs[idx].isDirty {
-                let textChanged = openTabs[idx].content != diskText
+                let textChanged = !DocumentPolicy.identical(openTabs[idx].content, diskText)
                 let encodingChanged = openTabs[idx].encoding != decoded.encoding
                 if textChanged || encodingChanged || wasDeleted || openTabs[idx].hasExternalConflict {
                     openTabs[idx].encoding = decoded.encoding
@@ -796,7 +821,8 @@ final class WorkspaceState: ObservableObject {
                     )
                     openTabs[idx].externalReloadRevision += 1
                     syncMarkdownPreviewIfOpen(forSourceURL: tabURL, content: diskText)
-                    if isProductionDefaults {
+                    if isProductionDefaults && !openTabs[idx].isLargeFileMode {
+                        LSPManager.shared.recordOwnerBufferContent(url: tabURL, ownerID: openTabs[idx].id, content: diskText)
                         LSPManager.shared.notifyDocumentChanged(
                             url: tabURL,
                             language: openTabs[idx].language,
@@ -819,13 +845,13 @@ final class WorkspaceState: ObservableObject {
                 if let baselineHash = openTabs[idx].savedDiskContentHash {
                     baselineMatches = (diskHash == baselineHash)
                 } else {
-                    baselineMatches = (diskText == openTabs[idx].savedContent && decoded.encoding == openTabs[idx].encoding)
+                    baselineMatches = (DocumentPolicy.identical(diskText, openTabs[idx].savedContent) && decoded.encoding == openTabs[idx].encoding)
                 }
                 if baselineMatches {
                     openTabs[idx].savedDiskSnapshot = currentMeta
                     continue
                 }
-                if diskText != openTabs[idx].content || decoded.encoding != openTabs[idx].encoding || wasDeleted {
+                if !DocumentPolicy.identical(diskText, openTabs[idx].content) || decoded.encoding != openTabs[idx].encoding || wasDeleted {
                     if !openTabs[idx].hasExternalConflict {
                         openTabs[idx].hasExternalConflict = true
                         cancelAutoSave(for: openTabs[idx].id)
@@ -1195,7 +1221,7 @@ final class WorkspaceState: ObservableObject {
     func persistCurrentProjectSession() {
         trackFocusedFile()
         guard hasWorkspaceOpen else { return }
-        let records: [PersistedTabRecord] = openTabs.compactMap { tab in
+        var records: [PersistedTabRecord] = openTabs.compactMap { tab in
             guard tab.virtualKey == nil, let url = tab.url else { return nil }
             let state = tabViewStates[tab.id]
             return PersistedTabRecord(
@@ -1205,6 +1231,10 @@ final class WorkspaceState: ObservableObject {
                 scrollOffsetY: state?.scrollOffsetY.map(Double.init),
                 pinned: tab.isPinned ? true : nil
             )
+        }
+        let visiblePaths = Set(records.map(\.path))
+        for item in pendingRestore where !visiblePaths.contains(item.record.path) {
+            records.insert(item.record, at: min(item.index, records.count))
         }
         let expandedPaths = Array(Self.collectExpandedPaths(from: rootItems)).sorted()
         let session = PersistedProjectSession(
@@ -1228,6 +1258,63 @@ final class WorkspaceState: ObservableObject {
         SessionPersistence.saveSession(session, userDefaults: userDefaults)
     }
 
+    private var restoreTask: Task<Void, Never>?
+    private var pendingRestore: [PendingTabRestore] = []
+
+    func applySavedLayout(_ persisted: PersistedProjectSession) {
+        if let sw = persisted.sidebarWidth, sw >= 160 && sw <= 600 {
+            onApplySidebarWidth?(sw)
+        }
+        if let bh = persisted.bottomPanelHeight, bh >= 100 && bh <= 700 {
+            onApplyBottomPanelHeight?(bh)
+        }
+        if let termLayout = persisted.terminalLayout { onRestoreTerminalLayout?(termLayout) }
+    }
+
+    private nonisolated static func readRestorePayload(_ item: PendingTabRestore) -> RestoredDocument? {
+        let url = URL(fileURLWithPath: item.record.path).standardized
+        guard isWithinEditableFileSizeLimit(url),
+              let before = FileDiskSnapshot.capture(at: url),
+              let data = try? Data(contentsOf: url), data.count <= maxEditableFileSizeBytes,
+              let decoded = decodeTextFileWithEncoding(data),
+              before == FileDiskSnapshot.capture(at: url) else { return nil }
+        return RestoredDocument(url: url, text: decoded.text, encoding: decoded.encoding,
+                                snapshot: before, hash: sha256Digest(of: data), pinned: item.record.pinned == true)
+    }
+
+    private func restoredTab(_ payload: RestoredDocument) -> EditorTab {
+        var tab = EditorTab(id: UUID(), url: payload.url, title: payload.url.lastPathComponent,
+                            content: payload.text, savedContent: payload.text,
+                            language: CodeLanguage.detect(from: payload.url, content: payload.text),
+                            encoding: payload.encoding, savedDiskSnapshot: payload.snapshot,
+                            savedDiskContentHash: payload.hash)
+        configureEditor(&tab)
+        tab.isPinned = payload.pinned
+        return tab
+    }
+
+    private func resumePendingRestore() {
+        guard !pendingRestore.isEmpty else { return }
+        let root = rootURL
+        restoreTask = Task { [weak self] in
+            for item in self?.pendingRestore ?? [] {
+                guard !Task.isCancelled else { return }
+                let payload = await Task.detached(priority: .utility) { Self.readRestorePayload(item) }.value
+                guard !Task.isCancelled, let self, self.rootURL == root, !self.isTornDown else { return }
+                self.pendingRestore.removeAll { $0.index == item.index }
+                guard let payload, FileDiskSnapshot.capture(at: payload.url) == payload.snapshot,
+                      !self.openTabs.contains(where: { $0.url == payload.url && $0.virtualKey == nil }) else { continue }
+                var tab = self.restoredTab(payload)
+                tab.pendingJumpLine = item.record.cursorLine > 1 || item.record.cursorColumn > 1 ? max(1, item.record.cursorLine) : nil
+                tab.pendingJumpColumn = max(1, item.record.cursorColumn)
+                self.tabViewStates[tab.id] = item.viewState
+                let index = tab.isPinned ? min(item.index, self.pinnedCount)
+                    : max(self.pinnedCount, min(item.index, self.openTabs.count))
+                self.openTabs.insert(tab, at: index)
+            }
+        }
+    }
+
     @discardableResult
     func restorePersistedSessionIfAvailable(for projectURL: URL) -> Bool {
         guard let persisted = SessionPersistence.loadSession(for: projectURL, userDefaults: userDefaults) else {
@@ -1242,12 +1329,7 @@ final class WorkspaceState: ObservableObject {
         }
         isSidebarVisible = persisted.isSidebarVisible
         isTerminalVisible = persisted.isTerminalVisible
-        if let sw = persisted.sidebarWidth, sw >= 160 && sw <= 600 {
-            onApplySidebarWidth?(sw)
-        }
-        if let bh = persisted.bottomPanelHeight, bh >= 100 && bh <= 700 {
-            onApplyBottomPanelHeight?(bh)
-        }
+        applySavedLayout(persisted)
         if let expanded = persisted.expandedFolderPaths, !expanded.isEmpty {
             Self.restoreExpandedPaths(Set(expanded), in: rootItems)
         }
@@ -1258,48 +1340,37 @@ final class WorkspaceState: ObservableObject {
         if let lastTest = persisted.lastTestTaskID {
             taskRunner.defaultTestTaskID = lastTest
         }
-        if let termLayout = persisted.terminalLayout {
-            onRestoreTerminalLayout?(termLayout)
-        }
-
+        restoreTask?.cancel()
+        pendingRestore = []
         var restoredTabs: [EditorTab] = []
         var restoredViewStates: [UUID: TabViewState] = [:]
-        let fm = FileManager.default
-
-        for rec in persisted.openTabs {
-            let fileURL = URL(fileURLWithPath: rec.path).standardized
-            guard fm.fileExists(atPath: fileURL.path),
-                  Self.isWithinEditableFileSizeLimit(fileURL),
-                  let data = try? Data(contentsOf: fileURL),
-                  let decoded = Self.decodeTextFileWithEncoding(data) else {
+        var seenPaths = Set<String>()
+        let foreground = Set([persisted.activeFilePath, persisted.secondaryFilePath].compactMap { $0 })
+        for (index, rec) in persisted.openTabs.enumerated() {
+            guard seenPaths.insert(rec.path).inserted else { continue }
+            let item = PendingTabRestore(index: index, record: rec)
+            if isProductionDefaults && !foreground.contains(rec.path) {
+                pendingRestore.append(item)
                 continue
             }
-            let diskMeta = FileDiskSnapshot.capture(at: fileURL)
-            let diskHash = Self.sha256Digest(of: data)
-            var tab = EditorTab(
-                id: UUID(),
-                url: fileURL,
-                title: fileURL.lastPathComponent,
-                content: decoded.text,
-                savedContent: decoded.text,
-                language: CodeLanguage.detect(from: fileURL, content: decoded.text),
-                encoding: decoded.encoding,
-                pendingJumpLine: rec.cursorLine > 1 ? rec.cursorLine : nil,
-                pendingJumpColumn: rec.cursorColumn > 1 ? rec.cursorColumn : nil,
-                savedDiskSnapshot: diskMeta,
-                savedDiskContentHash: diskHash
-            )
-            configureEditor(&tab)
-            tab.isPinned = rec.pinned ?? false
+            guard let payload = Self.readRestorePayload(item) else { continue }
+            var tab = restoredTab(payload)
+            tab.pendingJumpLine = item.record.cursorLine > 1 ? item.record.cursorLine : nil
+            tab.pendingJumpColumn = item.record.cursorColumn > 1 ? item.record.cursorColumn : nil
             restoredTabs.append(tab)
-            restoredViewStates[tab.id] = TabViewState(
-                scrollOffsetY: rec.scrollOffsetY.map { CGFloat($0) },
-                selectedRange: NSRange(location: 0, length: 0),
-                cursorLine: rec.cursorLine,
-                cursorColumn: rec.cursorColumn
-            )
+            restoredViewStates[tab.id] = item.viewState
         }
-
+        // Fall back to the first readable tab when the old active file disappeared.
+        while restoredTabs.isEmpty, let item = pendingRestore.first {
+            pendingRestore.removeFirst()
+            guard let payload = Self.readRestorePayload(item) else { continue }
+            var tab = restoredTab(payload)
+            tab.pendingJumpLine = item.record.cursorLine > 1 ? item.record.cursorLine : nil
+            tab.pendingJumpColumn = item.record.cursorColumn > 1 ? item.record.cursorColumn : nil
+            restoredTabs.append(tab)
+            restoredViewStates[tab.id] = item.viewState
+        }
+        resumePendingRestore()
         guard !restoredTabs.isEmpty else { return false }
 
         openTabs = restoredTabs
@@ -1369,10 +1440,9 @@ final class WorkspaceState: ObservableObject {
     }
 
     nonisolated static func isWithinEditableFileSizeLimit(_ url: URL) -> Bool {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int else {
-            return true
-        }
+        let target = url.resolvingSymlinksInPath()
+        guard let values = try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize else { return false }
         return size <= maxEditableFileSizeBytes
     }
 
@@ -1422,7 +1492,7 @@ final class WorkspaceState: ObservableObject {
                         }
                     }
                 case .dontSave:
-                    break
+                    for tab in dirtyTabs { recovery.clear(tab.id) }
                 case .cancel:
                     return
                 }
@@ -1454,9 +1524,13 @@ final class WorkspaceState: ObservableObject {
             activeDocumentSymbols = []
             currentBreadcrumbSymbol = nil
             navigationHistory.clear()
-            taskRunner.stop()
+            taskRunner.resetProject()
             cancelAllAutoSaves()
 
+            restoreTask?.cancel()
+            pendingRestore.removeAll()
+            cancelModeChecks()
+            symbolsTask?.cancel()
             // Cancel stale search & index work immediately before changing rootURL.
             searchTask?.cancel()
             searchTask = nil
@@ -1467,6 +1541,13 @@ final class WorkspaceState: ObservableObject {
             searchState.searchRegexError = nil
             searchState.isResultTruncated = false
             searchState.lastCompletedSearch = nil
+            searchState.status = .idle
+            searchState.searchScope = .workspace
+            searchState.selectedMatchID = nil
+            searchState.lastReplaceReport = nil
+            searchState.activeReplacePlan = nil
+            searchState.isReplacePreviewVisible = false
+            pendingRefactorPlan = nil
             fileIndexTask?.cancel()
             fileIndexTask = nil
             allWorkspaceFiles = []
@@ -1491,6 +1572,7 @@ final class WorkspaceState: ObservableObject {
                 LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
             }
 
+            hasWorkspaceOpen = true
             if let snapshot = projectSessions[target.path] {
                 openTabs = snapshot.openTabs
                 activeTabID = snapshot.activeTabID
@@ -1498,6 +1580,11 @@ final class WorkspaceState: ObservableObject {
                 isSplitEditorActive = snapshot.isSplitEditorActive
                 focusedEditorPane = .primary
                 tabViewStates = snapshot.tabViewStates
+                pendingRestore = snapshot.pendingRestore
+                resumePendingRestore()
+                if let layout = SessionPersistence.loadSession(for: target, userDefaults: userDefaults) {
+                    applySavedLayout(layout)
+                }
                 recheckOpenTabsDiskState()
                 refreshEditingRules()
             } else {
@@ -1511,7 +1598,7 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
-        hasWorkspaceOpen = true
+        loadSearchHistoryForCurrentProject()
         if !windowProjects.contains(where: { $0.standardized.path == target.path }) {
             windowProjects.append(target)
         }
@@ -1538,7 +1625,8 @@ final class WorkspaceState: ObservableObject {
             activeTabID: activeTabID,
             secondaryTabID: secondaryTabID,
             isSplitEditorActive: isSplitEditorActive,
-            tabViewStates: tabViewStates
+            tabViewStates: tabViewStates,
+            pendingRestore: pendingRestore
         )
         projectSessionOrder.removeAll { $0 == key }
         projectSessionOrder.append(key)
@@ -1549,7 +1637,10 @@ final class WorkspaceState: ObservableObject {
                 candidate != key && !(projectSessions[candidate]?.openTabs.contains(where: \.isDirty) ?? false)
             }) {
                 let evictedKey = projectSessionOrder.remove(at: evictIndex)
-                projectSessions.removeValue(forKey: evictedKey)
+                if let evicted = projectSessions.removeValue(forKey: evictedKey) {
+                    closedFiles[evictedKey] = nil
+                    for tab in evicted.openTabs { markdownPreviewSources[tab.id] = nil }
+                }
             } else {
                 break
             }
@@ -1692,11 +1783,12 @@ final class WorkspaceState: ObservableObject {
         fileIndexTask?.cancel()
         let root = rootURL
         let filter = effectiveExplorerFilter
-        fileIndexTask = Task.detached(priority: .utility) {
+        fileIndexTask = Task.detached(priority: .utility) { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
             let indexed = Self.scanAllFiles(under: root, limit: 8000, filter: filter)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.rootURL.standardized.path == root.standardized.path else { return }
+                guard !Task.isCancelled, let self, self.rootURL == root else { return }
                 self.allWorkspaceFiles = indexed
             }
         }
@@ -1708,7 +1800,7 @@ final class WorkspaceState: ObservableObject {
             let rgRes = ProcessRunner.run(
                 executablePath: rgPath,
                 arguments: [
-                    "--files",
+                    "--files", "--null",
                     "--hidden",
                     "--glob", "!.git",
                     "--glob", "!node_modules",
@@ -1721,11 +1813,12 @@ final class WorkspaceState: ObservableObject {
                 maxStdoutBytes: 8 * 1024 * 1024,
                 timeoutSeconds: 6
             )
+            guard !Task.isCancelled else { return [] }
             if rgRes.exitCode == 0 && !rgRes.timedOut {
                 var urls: [URL] = []
                 urls.reserveCapacity(min(limit, 1024))
-                for rawLine in rgRes.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
-                    if urls.count >= limit { break }
+                for rawLine in rgRes.stdout.split(separator: "\0", omittingEmptySubsequences: true) {
+                    if Task.isCancelled || urls.count >= limit { break }
                     let rel = String(rawLine)
                     if filter.allows(rel) { urls.append(root.appendingPathComponent(rel).standardized) }
                 }
@@ -1735,6 +1828,7 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
+        guard !Task.isCancelled else { return [] }
         // 2. Second fast path: `git ls-files -co --exclude-standard -z` inside a Git repo (handles non-ASCII paths).
         if FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) {
             let gitRes = GitService.runGit(
@@ -1748,7 +1842,7 @@ final class WorkspaceState: ObservableObject {
                 var urls: [URL] = []
                 urls.reserveCapacity(min(limit, 1024))
                 for rawEntry in gitRes.stdout.split(separator: "\0", omittingEmptySubsequences: true) {
-                    if urls.count >= limit { break }
+                    if Task.isCancelled || urls.count >= limit { break }
                     let rel = String(rawEntry)
                     let url = root.appendingPathComponent(rel).standardized
                     if filter.allows(rel), fm.fileExists(atPath: url.path) {
@@ -1821,13 +1915,55 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
+    private func cancelModeChecks() {
+        for task in modeChecks.values { task.cancel() }
+        modeChecks.removeAll()
+    }
+
+    private func scheduleModeCheck(_ tab: EditorTab) {
+        let id = tab.id, version = tab.contentVersion, text = tab.content
+        modeChecks.removeValue(forKey: id)?.cancel()
+        let bytes = text.utf8.count
+        if bytes < DocumentPolicy.longLine || bytes > DocumentPolicy.byteLimit {
+            if tab.isLargeFileMode != (bytes > DocumentPolicy.byteLimit) {
+                setReducedMode(bytes > DocumentPolicy.byteLimit, id: id, version: version)
+            }
+            return
+        }
+        modeChecks[id] = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            let reduced = await Task.detached(priority: .utility) {
+                DocumentPolicy.requiresReducedMode(text)
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.modeChecks[id] = nil
+            self?.setReducedMode(reduced, id: id, version: version)
+        }
+    }
+
+    private func setReducedMode(_ reduced: Bool, id: UUID, version: UInt64) {
+        guard let i = openTabs.firstIndex(where: { $0.id == id }),
+              openTabs[i].contentVersion == version, openTabs[i].isLargeFileMode != reduced else { return }
+        openTabs[i].isLargeFileMode = reduced
+        let tab = openTabs[i]
+        if isProductionDefaults, let url = tab.url {
+            if reduced {
+                LSPManager.shared.notifyDocumentClosed(url: url, language: tab.language, workspaceRoot: rootURL, ownerID: id)
+            } else { connectTabToLSP(tab) }
+        }
+        if focusedTabID == id { refreshActiveDocumentSymbols() }
+    }
+
     func connectTabToLSP(_ tab: EditorTab) {
         guard isProductionDefaults, !tab.isLargeFileMode, let url = tab.url else { return }
         let root = rootURL
         let lang = tab.language
-        let content = tab.content
         let tabID = tab.id
-        Task {
+        Task { [weak self] in
+            guard let self, !self.isTornDown, self.rootURL == root,
+                  let live = self.openTabs.first(where: { $0.id == tabID }),
+                  live.url == url, live.language == lang, !live.isLargeFileMode else { return }
+            let content = live.content
             await LSPManager.shared.ensureSessionAndOpenDocument(
                 url: url,
                 language: lang,
@@ -1860,6 +1996,9 @@ final class WorkspaceState: ObservableObject {
         // Re-locate index in case saving or prompting altered openTabs.
         guard let currentIndex = openTabs.firstIndex(where: { $0.id == id }) else { return .notFound }
         let closedTab = openTabs[currentIndex]
+        recovery.clear(id)
+        modeChecks.removeValue(forKey: id)?.cancel()
+        if let key = closedTab.virtualKey { gitWorkflow.diffSessionsByKey[key] = nil }
         rememberClosed(closedTab, at: currentIndex)
 
         if let tabURL = closedTab.url, isProductionDefaults {
@@ -2007,17 +2146,14 @@ final class WorkspaceState: ObservableObject {
     ) {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
 
-        let tab = openTabs[idx]
-        guard tab.content != newContent else { return }
-
-        let nowDirty = (tab.virtualKey == nil && newContent != tab.savedContent)
-        if nowDirty != tab.isDirty {
-            var updated = tab
-            _ = updated.updateBufferContent(newContent)
-            openTabs[idx] = updated
-        } else {
-            tab.content = newContent
-        }
+        var tab = openTabs[idx]
+        let previousVersion = tab.contentVersion
+        let changed = tab.updateBufferContent(newContent, deferModeCheck: true)
+        guard previousVersion != tab.contentVersion else { return }
+        if changed { openTabs[idx] = tab }
+        else { recovery.record(tab, in: self) }
+        scheduleModeCheck(tab)
+        tab = openTabs[idx]
 
         if tab.language == .markdown && !tab.isMarkdownPreview {
             let virtualKey = EditorTab.markdownPreviewKeyPrefix + markdownSourceKey(for: tab)
@@ -2037,6 +2173,7 @@ final class WorkspaceState: ObservableObject {
         }
 
         if let url = tab.url, isProductionDefaults, !tab.isLargeFileMode {
+            LSPManager.shared.recordOwnerBufferContent(url: url, ownerID: tabID, content: newContent)
             LSPManager.shared.notifyDocumentChanged(
                 url: url,
                 language: tab.language,
@@ -2051,7 +2188,7 @@ final class WorkspaceState: ObservableObject {
         scheduleAutoSave(for: tabID)
     }
 
-    func updateTabCursor(tabID: UUID, line: Int, column: Int, range: NSRange, pane: EditorPane) {
+    func updateTabCursor(tabID: UUID, line: Int, column: Int, range: NSRange, pane: EditorPane, selectedLines: Int = 0) {
         var state = tabViewStates[tabID] ?? TabViewState()
         state.cursorLine = line
         state.cursorColumn = column
@@ -2059,6 +2196,8 @@ final class WorkspaceState: ObservableObject {
         tabViewStates[tabID] = state
 
         if pane == focusedEditorPane || !isSplitEditorActive {
+            if editorStatus.selectedUnits != range.length { editorStatus.selectedUnits = range.length }
+            if editorStatus.selectedLines != selectedLines { editorStatus.selectedLines = selectedLines }
             if editorStatus.cursorLine != line {
                 editorStatus.cursorLine = line
                 updateBreadcrumbSymbol(forLine: line)
@@ -2466,6 +2605,7 @@ final class WorkspaceState: ObservableObject {
         guard isProductionDefaults, let url = tab.url else { return }
         let root = rootURL
         let expectedTabID = tab.id
+        let version = tab.contentVersion
 
         symbolsTask = Task { [weak self] in
             let lspSymbols = await LSPManager.shared.requestDocumentSymbols(
@@ -2476,7 +2616,8 @@ final class WorkspaceState: ObservableObject {
             )
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.focusedTabID == expectedTabID else { return }
+                guard !Task.isCancelled, let self, self.rootURL == root, self.focusedTabID == expectedTabID,
+                      self.focusedTab?.contentVersion == version else { return }
                 if !lspSymbols.isEmpty {
                     self.activeDocumentSymbols = lspSymbols
                     self.updateBreadcrumbSymbol(forLine: self.editorStatus.cursorLine)
@@ -2605,6 +2746,7 @@ final class WorkspaceState: ObservableObject {
         }
         let tabID = tab.id
         let originalContent = tab.content
+        let version = tab.contentVersion
         let language = tab.language
         let root = rootURL
 
@@ -2636,13 +2778,15 @@ final class WorkspaceState: ObservableObject {
             }
 
             await MainActor.run { [weak self] in
-                guard let self else {
+                guard let self, !self.isTornDown, self.rootURL == root,
+                      let current = self.openTabs.first(where: { $0.id == tabID }),
+                      current.url == url, current.contentVersion == version else {
                     onFinished?()
                     return
                 }
                 if let formattedText, formattedText != originalContent {
                     // Only apply if buffer wasn't edited concurrently while awaiting LSP.
-                    if let current = self.openTabs.first(where: { $0.id == tabID }), current.content == originalContent {
+                    if DocumentPolicy.identical(current.content, originalContent) {
                         self.applyFormattedText(formattedText, toTabID: tabID)
                         self.statusMessage = L10n("status.formattedFormat", current.title)
                     }
@@ -2724,11 +2868,12 @@ final class WorkspaceState: ObservableObject {
         }
         let alert = NSAlert()
         alert.messageText = L10n("runner.untrusted.titleFormat", task.name)
-        alert.informativeText = L10n("runner.untrusted.messageFormat", task.command)
+        let details = [task.command, (task.cwd ?? rootURL).path, task.env.keys.sorted().joined(separator: ", ")]
+        alert.informativeText = L10n("runner.untrusted.messageFormat", details.joined(separator: "\n"))
         alert.alertStyle = .warning
-        alert.addButton(withTitle: L10n("runner.untrusted.trustAndRun"))
         alert.addButton(withTitle: L10n("common.cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        alert.addButton(withTitle: L10n("runner.untrusted.trustAndRun"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
         ProjectTaskTrustStore.markTrusted(task: task, in: rootURL, userDefaults: userDefaults)
         return true
     }
@@ -2760,45 +2905,22 @@ final class WorkspaceState: ObservableObject {
         guard confirmCustomTaskTrustIfNeeded(task) else { return }
         showBottomPanel(.terminal)
         let dir = (task.cwd ?? rootURL).standardized
-        onRunCommandInTerminal?(task.command, dir)
+        let command = task.usesShell ? task.command :
+            ([task.executable ?? task.command] + task.arguments).map(ProjectTaskDetector.shellQuoted).joined(separator: " ")
+        onRunCommandInTerminal?(command, dir)
     }
 
-    func runDefaultRunTask() {
-        guard hasWorkspaceOpen else { return }
-        refreshTasksForCurrentContext()
-        if focusedTab?.isDirty == true {
-            guard saveActiveTab() else {
-                statusMessage = L10n("runner.saveRequiredFailed")
-                return
-            }
-        }
-        let started = taskRunner.runDefault(kind: .run, in: rootURL, activeFileURL: focusedTab?.url)
-        if started {
-            showBottomPanel(.run)
-        } else {
-            statusMessage = L10n("runner.noRunTask")
-        }
-    }
+    func runDefaultRunTask() { runDefaultTask(.run) }
+    func runDefaultTestTask() { runDefaultTask(.test) }
 
-    func runDefaultTestTask() {
+    private func runDefaultTask(_ kind: ProjectTaskKind) {
         guard hasWorkspaceOpen else { return }
         refreshTasksForCurrentContext()
-        guard taskRunner.detectedTasks.contains(where: { $0.kind == .test }) else {
-            statusMessage = L10n("runner.noTestTask")
+        guard let task = taskRunner.defaultTask(for: kind) else {
+            statusMessage = L10n(kind == .test ? "runner.noTestTask" : "runner.noRunTask")
             return
         }
-        if focusedTab?.isDirty == true {
-            guard saveActiveTab() else {
-                statusMessage = L10n("runner.saveRequiredFailed")
-                return
-            }
-        }
-        let started = taskRunner.runDefault(kind: .test, in: rootURL, activeFileURL: focusedTab?.url)
-        if started {
-            showBottomPanel(.run)
-        } else {
-            statusMessage = L10n("runner.noTestTask")
-        }
+        runTask(task)
     }
 
     func stopRunningTask() {

@@ -177,6 +177,8 @@ extension WorkspaceState {
         }
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
+        stashRequest &+= 1
+        let request = stashRequest
         gitWorkflow.isLoadingStashes = true
         Task.detached(priority: .utility) {
             let list = GitService.fetchStashList(in: repoDir)
@@ -184,6 +186,7 @@ extension WorkspaceState {
                 guard let self,
                       self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
+                guard self.stashRequest == request else { return }
                 self.gitWorkflow.stashes = list
                 self.gitWorkflow.isLoadingStashes = false
             }
@@ -331,6 +334,8 @@ extension WorkspaceState {
         let follow = gitWorkflow.historyFollowRenames
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
+        historyRequest &+= 1
+        let request = historyRequest
         gitWorkflow.isLoadingHistory = true
 
         Task.detached(priority: .utility) {
@@ -346,6 +351,7 @@ extension WorkspaceState {
                 guard let self,
                       self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
+                guard self.historyRequest == request else { return }
                 self.gitWorkflow.isLoadingHistory = false
                 if reset {
                     self.gitCommitHistory = page.items
@@ -375,6 +381,10 @@ extension WorkspaceState {
                 guard let self,
                       self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
+                if self.gitWorkflow.commitFilesByHash.count >= 32,
+                   let victim = self.gitWorkflow.commitFilesByHash.keys.first(where: { $0 != self.gitWorkflow.expandedCommitHash }) {
+                    self.gitWorkflow.commitFilesByHash[victim] = nil
+                }
                 self.gitWorkflow.commitFilesByHash[commitHash] = files
             }
         }

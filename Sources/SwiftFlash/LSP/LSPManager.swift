@@ -276,8 +276,8 @@ final class LSPManager: ObservableObject {
     func hasDivergingBuffers(for url: URL) -> Bool {
         let dKey = documentKey(url: url)
         guard let map = ownerBufferContents[dKey], map.count > 1 else { return false }
-        let unique = Set(map.values)
-        return unique.count > 1
+        guard let first = map.values.first else { return false }
+        return map.values.contains { !DocumentPolicy.identical(first, $0) }
     }
 
     func currentDocumentVersion(url: URL, language: CodeLanguage, workspaceRoot: URL) -> Int? {
@@ -574,6 +574,7 @@ final class LSPManager: ObservableObject {
             return
         }
 
+        if let ownerID, openDocumentOwners[dKey]?.contains(ownerID) != true { return }
         let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
         syncDocumentImmediately(
             sessionKey: sKey,
@@ -603,10 +604,15 @@ final class LSPManager: ObservableObject {
 
         if let incrementalChange,
            conn.supportsIncrementalSync,
-           openDocumentVersionsBySession[sKey]?[dKey] != nil {
+           openDocumentVersionsBySession[sKey]?[dKey] != nil,
+           openDocumentReferenceCount(for: url) <= 1,
+           pendingIncrementalChangesBySession[sKey]?[dKey]?.isEmpty != true,
+           (pendingIncrementalChangesBySession[sKey]?[dKey]?.count ?? 0) < 128 {
             pendingIncrementalChangesBySession[sKey, default: [:]][dKey, default: []].append(incrementalChange)
         } else {
-            pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey)
+            // An empty batch means full sync is required until the next flush.
+            // A later keystroke must not replace an earlier undo or bulk edit.
+            pendingIncrementalChangesBySession[sKey, default: [:]][dKey] = []
         }
 
         let taskKey = "\(sKey)::\(dKey)"
@@ -1457,7 +1463,7 @@ final class LSPManager: ObservableObject {
             openDocumentVersionsBySession[sKey] = versions
             lastSentDocumentContentsBySession[sKey] = sentContents
             conn.didChangeIncremental(url: url, version: nextVer, changes: queuedChanges)
-        } else if sentContents[dKey] != content {
+        } else if sentContents[dKey].map({ DocumentPolicy.identical($0, content) }) != true {
             let nextVer = (versions[dKey] ?? 0) + 1
             versions[dKey] = nextVer
             sentContents[dKey] = content
