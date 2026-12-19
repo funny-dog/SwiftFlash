@@ -255,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                ThemeManager.shared.handleSystemAppearanceChanged()
                 self?.applySystemAppIcon()
             }
         }

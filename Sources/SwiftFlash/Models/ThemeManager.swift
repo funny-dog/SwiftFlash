@@ -28,6 +28,56 @@ enum AutoSaveMode: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+// MARK: - Appearance Mode & Theme Families
+
+enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+}
+
+enum ThemeFamily: String, CaseIterable, Identifiable, Sendable {
+    case parchment = "Parchment"
+    case porcelain = "Porcelain"
+    case gruvbox = "Gruvbox"
+    case one = "One"
+    case tokyoNight = "Tokyo Night"
+    case catppuccin = "Catppuccin"
+    case github = "GitHub"
+
+    var id: String { rawValue }
+
+    var lightThemeID: ThemeID {
+        switch self {
+        case .parchment: return .parchmentLight
+        case .porcelain: return .porcelainLight
+        case .gruvbox: return .zedGruvboxLight
+        case .one: return .zedOneLight
+        case .tokyoNight: return .tokyoNightLight
+        case .catppuccin: return .catppuccinLatte
+        case .github: return .githubLight
+        }
+    }
+
+    var darkThemeID: ThemeID {
+        switch self {
+        case .parchment: return .terracottaDark
+        case .porcelain: return .graphiteDark
+        case .gruvbox: return .zedGruvboxDark
+        case .one: return .zedOneDark
+        case .tokyoNight: return .tokyoNight
+        case .catppuccin: return .catppuccinMocha
+        case .github: return .githubDarkDimmed
+        }
+    }
+
+    func themeID(isDark: Bool) -> ThemeID {
+        isDark ? darkThemeID : lightThemeID
+    }
+}
+
 // MARK: - Theme Identifiers
 
 enum ThemeID: String, CaseIterable, Identifiable, Sendable {
@@ -36,14 +86,29 @@ enum ThemeID: String, CaseIterable, Identifiable, Sendable {
     case zedGruvboxLight = "Gruvbox Light"
     case zedOneLight = "One Light"
     case tokyoNight = "Tokyo Night"
+    case tokyoNightLight = "Tokyo Night Light"
     case catppuccinMocha = "Catppuccin Mocha"
+    case catppuccinLatte = "Catppuccin Latte"
     case githubDarkDimmed = "GitHub Dark Dimmed"
+    case githubLight = "GitHub Light"
     case parchmentLight = "Parchment Light"
     case terracottaDark = "Terracotta Dark"
     case porcelainLight = "Porcelain Light"
     case graphiteDark = "Graphite Dark"
 
     var id: String { rawValue }
+
+    var family: ThemeFamily {
+        switch self {
+        case .parchmentLight, .terracottaDark: return .parchment
+        case .porcelainLight, .graphiteDark: return .porcelain
+        case .zedGruvboxLight, .zedGruvboxDark: return .gruvbox
+        case .zedOneLight, .zedOneDark: return .one
+        case .tokyoNightLight, .tokyoNight: return .tokyoNight
+        case .catppuccinLatte, .catppuccinMocha: return .catppuccin
+        case .githubLight, .githubDarkDimmed: return .github
+        }
+    }
 
     static func fromPersistedValue(_ raw: String) -> ThemeID? {
         if let exact = ThemeID(rawValue: raw) {
@@ -336,6 +401,39 @@ extension ThemePalette {
                 operatorHex: 0x7DCFFF
             )
 
+        case .tokyoNightLight:
+            return ThemePalette(
+                id: .tokyoNightLight,
+                isDark: false,
+                backgroundHex: 0xE1E2E7,
+                sidebarBackgroundHex: 0xD5D6DB,
+                tabBarBackgroundHex: 0xCBCCD1,
+                activeTabBackgroundHex: 0xE1E2E7,
+                statusBarBackgroundHex: 0xCBCCD1,
+                gutterBackgroundHex: 0xE1E2E7,
+                borderHex: 0xC4C8DA,
+                activeLineBackgroundHex: 0xD9DAE0,
+                selectionBackgroundHex: 0xB6BFE2,
+                cursorHex: 0x2E7DE9,
+                primaryTextHex: 0x3760BF,
+                secondaryTextHex: 0x4C505E,
+                mutedTextHex: 0x6E738D,
+                hoverBackgroundHex: 0xCCCDD3,
+                pillBackgroundHex: 0xC9D5EE,
+                pillTextHex: 0x2E7DE9,
+                plainTextHex: 0x3760BF,
+                gutterTextHex: 0x8990B3,
+                gutterActiveTextHex: 0x3760BF,
+                keywordHex: 0x9854F1,
+                typeNameHex: 0x8C6C3E,
+                functionHex: 0x2E7DE9,
+                stringHex: 0x587539,
+                commentHex: 0x848CB5,
+                numberHex: 0xB15C00,
+                attributeHex: 0xF52A65,
+                operatorHex: 0x007197
+            )
+
         case .catppuccinMocha:
             return ThemePalette(
                 id: .catppuccinMocha,
@@ -369,6 +467,39 @@ extension ThemePalette {
                 operatorHex: 0x94E2D5
             )
 
+        case .catppuccinLatte:
+            return ThemePalette(
+                id: .catppuccinLatte,
+                isDark: false,
+                backgroundHex: 0xEFF1F5,
+                sidebarBackgroundHex: 0xE6E9EF,
+                tabBarBackgroundHex: 0xDCE0E8,
+                activeTabBackgroundHex: 0xEFF1F5,
+                statusBarBackgroundHex: 0xDCE0E8,
+                gutterBackgroundHex: 0xEFF1F5,
+                borderHex: 0xCCD0DA,
+                activeLineBackgroundHex: 0xE6E9EF,
+                selectionBackgroundHex: 0xBCC0CC,
+                cursorHex: 0x1E66F5,
+                primaryTextHex: 0x4C4F69,
+                secondaryTextHex: 0x5C5F77,
+                mutedTextHex: 0x7C7F93,
+                hoverBackgroundHex: 0xDCE0E8,
+                pillBackgroundHex: 0xD3DEFA,
+                pillTextHex: 0x1E66F5,
+                plainTextHex: 0x4C4F69,
+                gutterTextHex: 0x9CA0B0,
+                gutterActiveTextHex: 0x4C4F69,
+                keywordHex: 0x8839EF,
+                typeNameHex: 0xDF8E1D,
+                functionHex: 0x1E66F5,
+                stringHex: 0x40A02B,
+                commentHex: 0x8C8FA1,
+                numberHex: 0xFE640B,
+                attributeHex: 0xD20F39,
+                operatorHex: 0x179299
+            )
+
         case .githubDarkDimmed:
             return ThemePalette(
                 id: .githubDarkDimmed,
@@ -400,6 +531,39 @@ extension ThemePalette {
                 numberHex: 0x6CB6FF,
                 attributeHex: 0xF47067,
                 operatorHex: 0x6CB6FF
+            )
+
+        case .githubLight:
+            return ThemePalette(
+                id: .githubLight,
+                isDark: false,
+                backgroundHex: 0xFFFFFF,
+                sidebarBackgroundHex: 0xF6F8FA,
+                tabBarBackgroundHex: 0xEEF1F4,
+                activeTabBackgroundHex: 0xFFFFFF,
+                statusBarBackgroundHex: 0xEEF1F4,
+                gutterBackgroundHex: 0xFFFFFF,
+                borderHex: 0xD0D7DE,
+                activeLineBackgroundHex: 0xF6F8FA,
+                selectionBackgroundHex: 0xC8E1FF,
+                cursorHex: 0x0969DA,
+                primaryTextHex: 0x24292F,
+                secondaryTextHex: 0x57606A,
+                mutedTextHex: 0x6E7781,
+                hoverBackgroundHex: 0xEAEEF2,
+                pillBackgroundHex: 0xDDF4FF,
+                pillTextHex: 0x0969DA,
+                plainTextHex: 0x24292F,
+                gutterTextHex: 0x8C959F,
+                gutterActiveTextHex: 0x24292F,
+                keywordHex: 0xCF222E,
+                typeNameHex: 0x953800,
+                functionHex: 0x8250DF,
+                stringHex: 0x0A3069,
+                commentHex: 0x6E7781,
+                numberHex: 0x0550AE,
+                attributeHex: 0xCF222E,
+                operatorHex: 0x0550AE
             )
 
         case .parchmentLight:
@@ -639,6 +803,7 @@ final class ThemeManager: ObservableObject {
 
     private enum Keys {
         static let themeID = "swiftflash.themeID"
+        static let appearanceMode = "swiftflash.appearanceMode"
         static let activeThemePluginID = "swiftflash.activeThemePluginID"
         static let editorFontFamily = "swiftflash.editorFontFamily"
         static let uiFontFamily = "swiftflash.uiFontFamily"
@@ -743,6 +908,12 @@ final class ThemeManager: ObservableObject {
             return true
         }
         return resolveNSFont(family: family, size: 13) != nil
+    }
+
+    @Published var appearanceMode: AppearanceMode {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Keys.appearanceMode)
+        }
     }
 
     @Published var currentThemeID: ThemeID {
@@ -1009,16 +1180,59 @@ final class ThemeManager: ObservableObject {
         return .system(size: size, weight: weight)
     }
 
+    static func detectSystemDarkMode() -> Bool {
+        let style = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleInterfaceStyle"] as? String
+        return style?.caseInsensitiveCompare("Dark") == .orderedSame
+    }
+
+    var currentThemeFamily: ThemeFamily {
+        currentThemeID.family
+    }
+
+    func resolvedIsDark(for mode: AppearanceMode, systemIsDark: Bool = detectSystemDarkMode()) -> Bool {
+        switch mode {
+        case .system: return systemIsDark
+        case .light: return false
+        case .dark: return true
+        }
+    }
+
+    func setAppearanceMode(_ mode: AppearanceMode, systemIsDark: Bool = detectSystemDarkMode()) {
+        appearanceMode = mode
+        guard activeThemePluginID == nil else { return }
+        let targetID = currentThemeID.family.themeID(isDark: resolvedIsDark(for: mode, systemIsDark: systemIsDark))
+        if currentThemeID != targetID {
+            currentThemeID = targetID
+        }
+    }
+
+    func selectThemeFamily(_ family: ThemeFamily, systemIsDark: Bool = detectSystemDarkMode()) {
+        let targetID = family.themeID(isDark: resolvedIsDark(for: appearanceMode, systemIsDark: systemIsDark))
+        selectBuiltInTheme(targetID)
+    }
+
+    func handleSystemAppearanceChanged(systemIsDark: Bool = detectSystemDarkMode()) {
+        guard appearanceMode == .system, activeThemePluginID == nil else { return }
+        let targetID = currentThemeID.family.themeID(isDark: systemIsDark)
+        if currentThemeID != targetID {
+            currentThemeID = targetID
+        }
+    }
+
     private init() {
         Self.registerLocalExtraFonts()
         let defaults = UserDefaults.standard
-        let initialTheme: ThemeID
-        if let savedTheme = defaults.string(forKey: Keys.themeID),
-           let parsedTheme = ThemeID.fromPersistedValue(savedTheme) {
-            initialTheme = parsedTheme
-        } else {
-            initialTheme = .zedOneDark
-        }
+        let savedTheme = defaults.string(forKey: Keys.themeID)
+        let parsedSavedTheme = savedTheme.flatMap { ThemeID.fromPersistedValue($0) }
+        let savedMode = defaults.string(forKey: Keys.appearanceMode).flatMap { AppearanceMode(rawValue: $0) }
+        let initialMode: AppearanceMode = savedMode ?? (parsedSavedTheme.map {
+            ThemePalette.palette(for: $0).isDark ? .dark : .light
+        } ?? .system)
+        self.appearanceMode = initialMode
+        let baseTheme = parsedSavedTheme ?? .parchmentLight
+        let initialTheme: ThemeID = initialMode == .system
+            ? baseTheme.family.themeID(isDark: Self.detectSystemDarkMode())
+            : baseTheme
         self.currentThemeID = initialTheme
         self.activeThemePluginID = defaults.string(forKey: Keys.activeThemePluginID)
         self.resolvedColors = ResolvedThemeColors(palette: ThemePalette.palette(for: initialTheme))

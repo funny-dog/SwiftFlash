@@ -126,6 +126,48 @@ final class Milestone4Tests: XCTestCase {
     }
 
     @MainActor
+    func testEveryThemeFamilyHasLightAndDarkModesAndFollowsSystem() {
+        let manager = ThemeManager.shared
+        let originalMode = manager.appearanceMode
+        let originalTheme = manager.currentThemeID
+        let originalPlugin = manager.activeThemePluginID
+        defer {
+            manager.appearanceMode = originalMode
+            manager.activeThemePluginID = originalPlugin
+            manager.currentThemeID = originalTheme
+        }
+
+        for family in ThemeFamily.allCases {
+            XCTAssertFalse(ThemePalette.palette(for: family.lightThemeID).isDark, "\(family.rawValue) light variant should be light")
+            XCTAssertTrue(ThemePalette.palette(for: family.darkThemeID).isDark, "\(family.rawValue) dark variant should be dark")
+            XCTAssertEqual(family.lightThemeID.family, family)
+            XCTAssertEqual(family.darkThemeID.family, family)
+        }
+        for themeID in ThemeID.allCases {
+            let fam = themeID.family
+            XCTAssertTrue(fam.lightThemeID == themeID || fam.darkThemeID == themeID)
+        }
+
+        manager.activeThemePluginID = nil
+        manager.selectThemeFamily(.parchment, systemIsDark: false)
+        manager.setAppearanceMode(.light, systemIsDark: true)
+        XCTAssertEqual(manager.currentThemeID, .parchmentLight)
+
+        manager.setAppearanceMode(.dark, systemIsDark: false)
+        XCTAssertEqual(manager.currentThemeID, .terracottaDark)
+
+        manager.setAppearanceMode(.system, systemIsDark: false)
+        XCTAssertEqual(manager.currentThemeID, .parchmentLight)
+        manager.handleSystemAppearanceChanged(systemIsDark: true)
+        XCTAssertEqual(manager.currentThemeID, .terracottaDark)
+
+        manager.selectThemeFamily(.tokyoNight, systemIsDark: false)
+        XCTAssertEqual(manager.currentThemeID, .tokyoNightLight)
+        manager.handleSystemAppearanceChanged(systemIsDark: true)
+        XCTAssertEqual(manager.currentThemeID, .tokyoNight)
+    }
+
+    @MainActor
     func testCustomLanguagesJSONDrivesSyntaxHighlightingAndStdioLSP() throws {
         let dir = try makeTempDir("m4-t41-langs")
         defer {

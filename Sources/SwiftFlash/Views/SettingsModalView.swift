@@ -821,9 +821,30 @@ struct ThemeAndFontSettingsModalView: View {
         return SettingsSection(L10n("settings.section.theme")) {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 12) {
+                    SettingsRow(
+                        L10n("settings.theme.appearanceMode"),
+                        subtitle: L10n("settings.theme.appearanceModeDesc")
+                    ) {
+                        SettingsSegmentedPicker(
+                            label: L10n("settings.theme.appearanceMode"),
+                            selection: Binding(
+                                get: { themeManager.appearanceMode },
+                                set: { themeManager.setAppearanceMode($0) }
+                            ),
+                            options: [
+                                (.system, L10n("settings.theme.followSystem")),
+                                (.light, L10n("settings.theme.light")),
+                                (.dark, L10n("settings.theme.dark"))
+                            ],
+                            isCompact: true
+                        )
+                    }
+
+                    SettingsDivider()
+
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                        ForEach(ThemeID.allCases) { themeID in
-                            themeCard(for: themeID)
+                        ForEach(ThemeFamily.allCases) { family in
+                            themeFamilyCard(for: family)
                         }
                         ForEach(themeManager.installedPluginThemes) { pluginTheme in
                             pluginThemeCard(for: pluginTheme)
@@ -1727,15 +1748,81 @@ struct ThemeAndFontSettingsModalView: View {
         }
     }
 
-    private func themeCard(for id: ThemeID) -> some View {
-        let palette = ThemePalette.palette(for: id)
-        let isSelected = themeManager.activeThemePluginID == nil && themeManager.currentThemeID == id
+    private func themeFamilyCard(for family: ThemeFamily) -> some View {
+        let lightPalette = ThemePalette.palette(for: family.lightThemeID)
+        let darkPalette = ThemePalette.palette(for: family.darkThemeID)
+        let isSelected = themeManager.activeThemePluginID == nil && themeManager.currentThemeFamily == family
+        let activePalette = ThemePalette.palette(for: family.themeID(isDark: themeManager.resolvedIsDark(for: themeManager.appearanceMode)))
         return Button {
-            themeManager.selectBuiltInTheme(id)
+            themeManager.selectThemeFamily(family)
         } label: {
-            themeCardBody(name: id.rawValue, palette: palette, isSelected: isSelected, hasTrailingAction: false)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 0) {
+                    dualModeMiniPreview(palette: lightPalette)
+                    Rectangle()
+                        .fill(Color(nsColor: SettingsPalette.border))
+                        .frame(width: 1)
+                    dualModeMiniPreview(palette: darkPalette)
+                }
+                .frame(height: 26)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(nsColor: SettingsPalette.border), lineWidth: 1)
+                )
+
+                HStack(spacing: 6) {
+                    Text(family.rawValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .lineLimit(1)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(Color(nsColor: SettingsPalette.accent))
+                    } else {
+                        Text(activePalette.isDark ? L10n("settings.theme.dark") : L10n("settings.theme.light"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                }
+            }
+            .padding(9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: isSelected ? SettingsPalette.selectionFill.withAlphaComponent(ZedTheme.isDark ? 0.50 : 0.60) : SettingsPalette.canvas))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        Color(nsColor: isSelected ? SettingsPalette.accent : SettingsPalette.border),
+                        lineWidth: isSelected ? 1.5 : 1
+                    )
+            )
         }
         .buttonStyle(.plain)
+    }
+
+    private func dualModeMiniPreview(palette: ThemePalette) -> some View {
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(Color(nsColor: NSColor(hex: palette.sidebarBackgroundHex)))
+                .frame(width: 12)
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color(nsColor: NSColor(hex: palette.backgroundHex)))
+                VStack(alignment: .leading, spacing: 3) {
+                    Capsule().fill(Color(nsColor: NSColor(hex: palette.keywordHex))).frame(width: 20, height: 3.5)
+                    HStack(spacing: 2.5) {
+                        Capsule().fill(Color(nsColor: NSColor(hex: palette.functionHex))).frame(width: 24, height: 3.5)
+                        Capsule().fill(Color(nsColor: NSColor(hex: palette.stringHex))).frame(width: 14, height: 3.5)
+                    }
+                }
+                .padding(.leading, 6)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func pluginThemeCard(for theme: InstalledPluginTheme) -> some View {
