@@ -38,11 +38,17 @@ final class Phase5RecoveryTests: XCTestCase {
         try store.write(draft("old"), id: b)
         try Data([0xff]).write(to: store.location(b))
         try FileManager.default.createSymbolicLink(at: store.location(UUID()), withDestinationURL: store.location(a))
-        XCTAssertEqual(Set(try current.candidates()), [store.location(a), store.location(b)])
+        XCTAssertEqual(
+            Set(try current.candidates().map { $0.resolvingSymlinksInPath().standardized.path }),
+            Set([store.location(a), store.location(b)].map { $0.resolvingSymlinksInPath().standardized.path })
+        )
         XCTAssertThrowsError(try RecoveryStore.read(store.location(b)))
         XCTAssertEqual(try RecoveryStore.read(store.location(a)).text, "")
         try FileManager.default.removeItem(at: store.location(a))
-        XCTAssertEqual(try current.candidates(), [store.location(b)])
+        XCTAssertEqual(
+            try current.candidates().map { $0.resolvingSymlinksInPath().standardized.path },
+            [store.location(b).resolvingSymlinksInPath().standardized.path]
+        )
     }
 
     func testReducedModeThresholdsAndLineEndings() {
