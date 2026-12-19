@@ -117,72 +117,118 @@ enum LSPPayloadParser {
                 code = nil
             }
             let source = dict["source"] as? String
+            var related: [LSPDiagnosticRelatedInformation] = []
+            if let rawRelated = dict["relatedInformation"] as? [[String: Any]] {
+                for rItem in rawRelated {
+                    guard let locDict = rItem["location"] as? [String: Any],
+                          let loc = parseLocation(locDict),
+                          let relMsg = rItem["message"] as? String else {
+                        continue
+                    }
+                    related.append(LSPDiagnosticRelatedInformation(location: loc, message: relMsg))
+                }
+            }
             return LSPDiagnostic(
                 range: range,
                 severity: severity,
                 code: code,
                 source: source,
-                message: message
+                message: message,
+                relatedInformation: related
             )
         }
         return (uri, parsed)
     }
 
-    static func parseCompletionItems(from result: Any?) -> [LSPCompletionItem] {
+    static func parseCompletionList(from result: Any?) -> LSPCompletionList {
         let rawItems: [[String: Any]]
+        let isIncomplete: Bool
         if let listDict = result as? [String: Any], let items = listDict["items"] as? [[String: Any]] {
             rawItems = items
+            isIncomplete = (listDict["isIncomplete"] as? Bool) ?? false
         } else if let items = result as? [[String: Any]] {
             rawItems = items
+            isIncomplete = false
         } else {
-            return []
+            return LSPCompletionList(isIncomplete: false, items: [])
         }
 
-        return rawItems.compactMap { dict in
-            guard let label = dict["label"] as? String, !label.isEmpty else { return nil }
-            let rawKind = dict["kind"] as? Int ?? 1
-            let kind = LSPCompletionKind(rawValue: rawKind) ?? .text
-            let detail = dict["detail"] as? String
-            let doc: String?
-            if let strDoc = dict["documentation"] as? String {
-                doc = strDoc
-            } else if let objDoc = dict["documentation"] as? [String: Any] {
-                doc = objDoc["value"] as? String
-            } else {
-                doc = nil
-            }
+        let items: [LSPCompletionItem] = rawItems.compactMap { dict in
+            parseSingleCompletionItem(dict)
+        }
+        return LSPCompletionList(isIncomplete: isIncomplete, items: items)
+    }
 
-            let rawInsert: String
-            var textEditRange: LSPRange?
-            if let textEdit = dict["textEdit"] as? [String: Any],
-               let newText = textEdit["newText"] as? String {
-                rawInsert = newText
-                if let rangeDict = textEdit["range"] as? [String: Any] {
-                    textEditRange = parseRange(rangeDict)
-                } else if let replaceDict = textEdit["replace"] as? [String: Any] {
-                    textEditRange = parseRange(replaceDict)
+    static func parseSingleCompletionItem(_ dict: [String: Any]) -> LSPCompletionItem? {
+        guard let label = dict["label"] as? String, !label.isEmpty else { return nil }
+        let rawKind = dict["kind"] as? Int ?? 1
+        let kind = LSPCompletionKind(rawValue: rawKind) ?? .text
+        let detail = dict["detail"] as? String
+        let doc: String?
+        if let strDoc = dict["documentation"] as? String {
+            doc = strDoc
+        } else if let objDoc = dict["documentation"] as? [String: Any] {
+            doc = objDoc["value"] as? String
+        } else {
+            doc = nil
+        }
+
+        let rawInsert: String
+        var textEditRange: LSPRange?
+        var insertReplaceInsert: LSPRange?
+        var insertReplaceReplace: LSPRange?
+        if let textEdit = dict["textEdit"] as? [String: Any],
+           let newText = textEdit["newText"] as? String {
+            rawInsert = newText
+            if let rangeDict = textEdit["range"] as? [String: Any] {
+                textEditRange = parseRange(rangeDict)
+            } else {
+                if let insDict = textEdit["insert"] as? [String: Any] {
+                    insertReplaceInsert = parseRange(insDict)
                 }
-            } else if let insertText = dict["insertText"] as? String, !insertText.isEmpty {
-                rawInsert = insertText
-            } else {
-                rawInsert = label
+                if let repDict = textEdit["replace"] as? [String: Any] {
+                    insertReplaceReplace = parseRange(repDict)
+                }
+                textEditRange = insertReplaceReplace ?? insertReplaceInsert
             }
-
-            let sanitizedInsert = sanitizeSnippetPlaceholders(rawInsert)
-            let filterText = (dict["filterText"] as? String) ?? label
-            let sortText = (dict["sortText"] as? String) ?? label
-            return LSPCompletionItem(
-                label: label,
-                kind: kind,
-                detail: detail,
-                documentation: doc,
-                insertText: sanitizedInsert,
-                filterText: filterText,
-                sortText: sortText,
-                isLocalFallback: false,
-                textEditRange: textEditRange
-            )
+        } else if let insertText = dict["insertText"] as? String, !insertText.isEmpty {
+            rawInsert = insertText
+        } else {
+            rawInsert = label
         }
+
+        let formatRaw = dict["insertTextFormat"] as? Int ?? LSPInsertTextFormat.plainText.rawValue
+        let format = LSPInsertTextFormat(rawValue: formatRaw) ?? .plainText
+        let sanitizedInsert = sanitizeSnippetPlaceholders(rawInsert)
+        let filterText = (dict["filterText"] as? String) ?? label
+        let sortText = (dict["sortText"] as? String) ?? label
+        let additionalEdits = parseTextEdits(from: dict["additionalTextEdits"])
+        let deprecated = (dict["deprecated"] as? Bool) ?? ((dict["tags"] as? [Int])?.contains(1) ?? false)
+        let rawPayload = try? JSONSerialization.data(withJSONObject: dict)
+
+        return LSPCompletionItem(
+            label: label,
+            kind: kind,
+            detail: detail,
+            documentation: doc,
+            insertText: sanitizedInsert,
+            filterText: filterText,
+            sortText: sortText,
+            isLocalFallback: false,
+            textEditRange: textEditRange,
+            rawSnippetText: format == .snippet ? rawInsert : nil,
+            insertTextFormat: format,
+            sourceLabel: "LSP",
+            insertReplaceInsertRange: insertReplaceInsert,
+            insertReplaceReplaceRange: insertReplaceReplace,
+            additionalTextEdits: additionalEdits,
+            deprecated: deprecated,
+            rawPayload: rawPayload
+        )
+    }
+
+    static func parseCompletionItems(from result: Any?) -> [LSPCompletionItem] {
+        parseCompletionList(from: result).items
     }
 
     static func parseLocations(from result: Any?) -> [LSPLocation] {
@@ -269,7 +315,21 @@ enum LSPPayloadParser {
                   let newText = dict["newText"] as? String else {
                 return nil
             }
-            return LSPTextEdit(range: range, newText: newText)
+            let annotationId = dict["annotationId"] as? String
+            return LSPTextEdit(range: range, newText: newText, annotationId: annotationId)
+        }
+    }
+
+    static func parseDocumentHighlights(from result: Any?) -> [LSPDocumentHighlight] {
+        guard let items = result as? [[String: Any]] else { return [] }
+        return items.compactMap { dict in
+            guard let rangeDict = dict["range"] as? [String: Any],
+                  let range = parseRange(rangeDict) else {
+                return nil
+            }
+            let rawKind = dict["kind"] as? Int ?? LSPDocumentHighlightKind.text.rawValue
+            let kind = LSPDocumentHighlightKind(rawValue: rawKind) ?? .text
+            return LSPDocumentHighlight(range: range, kind: kind)
         }
     }
 
@@ -422,11 +482,112 @@ enum LSPPayloadParser {
         return .full
     }
 
+    static func parseCapabilities(from initializeResult: Any?) -> LSPServerCapabilities {
+        guard let dict = initializeResult as? [String: Any],
+              let caps = dict["capabilities"] as? [String: Any] else {
+            return .empty
+        }
+        var parsed = LSPServerCapabilities()
+        parsed.textDocumentSync = parseTextDocumentSyncKind(from: initializeResult)
+
+        func isSupported(_ key: String) -> Bool {
+            guard let raw = caps[key] else { return false }
+            if let b = raw as? Bool { return b }
+            if raw is [String: Any] { return true }
+            return false
+        }
+
+        if let comp = caps["completionProvider"] as? [String: Any] {
+            parsed.completionProvider = true
+            parsed.completionTriggerCharacters = (comp["triggerCharacters"] as? [String]) ?? []
+            parsed.completionResolveProvider = (comp["resolveProvider"] as? Bool) ?? false
+        } else if let b = caps["completionProvider"] as? Bool {
+            parsed.completionProvider = b
+        }
+
+        parsed.hoverProvider = isSupported("hoverProvider")
+
+        if let sig = caps["signatureHelpProvider"] as? [String: Any] {
+            parsed.signatureHelpProvider = true
+            parsed.signatureHelpTriggerCharacters = (sig["triggerCharacters"] as? [String]) ?? []
+            parsed.signatureHelpRetriggerCharacters = (sig["retriggerCharacters"] as? [String]) ?? []
+        } else if let b = caps["signatureHelpProvider"] as? Bool {
+            parsed.signatureHelpProvider = b
+        }
+
+        parsed.definitionProvider = isSupported("definitionProvider")
+        parsed.declarationProvider = isSupported("declarationProvider")
+        parsed.typeDefinitionProvider = isSupported("typeDefinitionProvider")
+        parsed.implementationProvider = isSupported("implementationProvider")
+        parsed.referencesProvider = isSupported("referencesProvider")
+        parsed.documentHighlightProvider = isSupported("documentHighlightProvider")
+        parsed.documentSymbolProvider = isSupported("documentSymbolProvider")
+        parsed.workspaceSymbolProvider = isSupported("workspaceSymbolProvider")
+
+        if let ca = caps["codeActionProvider"] as? [String: Any] {
+            parsed.codeActionProvider = true
+            parsed.codeActionResolveProvider = (ca["resolveProvider"] as? Bool) ?? false
+        } else if let b = caps["codeActionProvider"] as? Bool {
+            parsed.codeActionProvider = b
+        }
+
+        parsed.documentFormattingProvider = isSupported("documentFormattingProvider")
+        parsed.documentRangeFormattingProvider = isSupported("documentRangeFormattingProvider")
+
+        if let rename = caps["renameProvider"] as? [String: Any] {
+            parsed.renameProvider = true
+            parsed.renamePrepareProvider = (rename["prepareProvider"] as? Bool) ?? false
+        } else if let b = caps["renameProvider"] as? Bool {
+            parsed.renameProvider = b
+            parsed.renamePrepareProvider = false
+        }
+
+        let sem = parseSemanticTokensCapability(from: initializeResult)
+        parsed.semanticTokensLegend = sem.legend
+        parsed.supportsSemanticTokensRange = sem.supportsRange
+        return parsed
+    }
+
     static func parseWorkspaceEdit(from raw: Any?) -> LSPWorkspaceEdit? {
         guard let dict = raw as? [String: Any] else { return nil }
         var byURI: [String: [LSPTextEdit]] = [:]
+        var orderedOps: [LSPTextDocumentEditOperation] = []
+        var annotations: [String: LSPChangeAnnotation] = [:]
+        var unsupportedOps: [String] = []
+        var usesDocChanges = false
 
-        if let changes = dict["changes"] as? [String: Any] {
+        if let rawAnnotations = dict["changeAnnotations"] as? [String: [String: Any]] {
+            for (annID, annDict) in rawAnnotations {
+                guard let label = annDict["label"] as? String else { continue }
+                annotations[annID] = LSPChangeAnnotation(
+                    label: label,
+                    needsConfirmation: annDict["needsConfirmation"] as? Bool,
+                    description: annDict["description"] as? String
+                )
+            }
+        }
+
+        if let docChanges = dict["documentChanges"] as? [[String: Any]] {
+            usesDocChanges = true
+            for item in docChanges {
+                if let kind = item["kind"] as? String, ["create", "rename", "delete"].contains(kind) {
+                    let target = (item["uri"] as? String) ?? (item["oldUri"] as? String) ?? ""
+                    unsupportedOps.append("\(kind):\(target)")
+                    continue
+                }
+                guard let textDoc = item["textDocument"] as? [String: Any],
+                      let uri = textDoc["uri"] as? String else {
+                    unsupportedOps.append("unknownDocumentChange")
+                    continue
+                }
+                let version = textDoc["version"] as? Int
+                let edits = parseTextEdits(from: item["edits"])
+                if !edits.isEmpty {
+                    orderedOps.append(LSPTextDocumentEditOperation(uri: uri, version: version, edits: edits))
+                    byURI[uri, default: []].append(contentsOf: edits)
+                }
+            }
+        } else if let changes = dict["changes"] as? [String: Any] {
             for (uri, rawList) in changes {
                 let edits = parseTextEdits(from: rawList)
                 if !edits.isEmpty {
@@ -435,21 +596,14 @@ enum LSPPayloadParser {
             }
         }
 
-        if let docChanges = dict["documentChanges"] as? [[String: Any]] {
-            for item in docChanges {
-                guard let textDoc = item["textDocument"] as? [String: Any],
-                      let uri = textDoc["uri"] as? String else {
-                    continue
-                }
-                let edits = parseTextEdits(from: item["edits"])
-                if !edits.isEmpty {
-                    byURI[uri, default: []].append(contentsOf: edits)
-                }
-            }
-        }
-
-        guard !byURI.isEmpty else { return nil }
-        return LSPWorkspaceEdit(changesByURI: byURI)
+        guard !byURI.isEmpty || !orderedOps.isEmpty || !unsupportedOps.isEmpty else { return nil }
+        return LSPWorkspaceEdit(
+            changesByURI: byURI,
+            orderedOperations: orderedOps,
+            changeAnnotations: annotations,
+            unsupportedOperations: unsupportedOps,
+            usesOrderedDocumentChanges: usesDocChanges
+        )
     }
 
     static func parseCodeActions(from result: Any?) -> [LSPCodeAction] {
@@ -458,19 +612,56 @@ enum LSPPayloadParser {
         actions.reserveCapacity(items.count)
         for item in items {
             guard let title = item["title"] as? String, !title.isEmpty else { continue }
+            // Legacy Command object (no `kind` / `edit` / `disabled`, has top-level `command` string)
+            if let cmdString = item["command"] as? String, item["edit"] == nil {
+                actions.append(LSPCodeAction(
+                    title: title,
+                    kind: nil,
+                    isPreferred: false,
+                    edit: nil,
+                    disabledReason: nil,
+                    commandID: cmdString,
+                    commandTitle: title,
+                    needsResolve: false,
+                    rawPayload: nil
+                ))
+                continue
+            }
+
             let kind = item["kind"] as? String
             let isPreferred = (item["isPreferred"] as? Bool) ?? false
             let edit = parseWorkspaceEdit(from: item["edit"])
-            if edit != nil {
-                actions.append(LSPCodeAction(title: title, kind: kind, isPreferred: isPreferred, edit: edit))
-            }
+            let disabledReason = (item["disabled"] as? [String: Any])?["reason"] as? String
+            let commandDict = item["command"] as? [String: Any]
+            let commandID = commandDict?["command"] as? String
+            let commandTitle = commandDict?["title"] as? String
+            let hasData = item["data"] != nil
+            let needsResolve = (edit == nil && hasData && disabledReason == nil)
+            let rawPayload = needsResolve ? (try? JSONSerialization.data(withJSONObject: item)) : nil
+
+            actions.append(LSPCodeAction(
+                title: title,
+                kind: kind,
+                isPreferred: isPreferred,
+                edit: edit,
+                disabledReason: disabledReason,
+                commandID: commandID,
+                commandTitle: commandTitle,
+                needsResolve: needsResolve,
+                rawPayload: rawPayload
+            ))
         }
         return actions.sorted { lhs, rhs in
-            if lhs.isPreferred != rhs.isPreferred {
-                return lhs.isPreferred && !rhs.isPreferred
-            }
+            if lhs.isDisabled != rhs.isDisabled { return !lhs.isDisabled && rhs.isDisabled }
+            if lhs.isPreferred != rhs.isPreferred { return lhs.isPreferred && !rhs.isPreferred }
+            if lhs.categoryOrder != rhs.categoryOrder { return lhs.categoryOrder < rhs.categoryOrder }
             return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
+    }
+
+    static func parseSingleCodeAction(from result: Any?) -> LSPCodeAction? {
+        guard let item = result as? [String: Any] else { return nil }
+        return parseCodeActions(from: [item]).first
     }
 
     static func parsePrepareRename(from result: Any?) -> LSPPrepareRenameResult? {
@@ -576,38 +767,59 @@ enum LSPPayloadParser {
               !signatures.isEmpty else {
             return nil
         }
-        let activeSigIdx = min(max(0, (dict["activeSignature"] as? Int) ?? 0), signatures.count - 1)
-        let sig = signatures[activeSigIdx]
-        guard let label = sig["label"] as? String, !label.isEmpty else { return nil }
+        let globalActiveParam = dict["activeParameter"] as? Int
+        var parsedSigs: [LSPSignatureInformation] = []
+        parsedSigs.reserveCapacity(signatures.count)
 
-        let rawParams = (sig["parameters"] as? [[String: Any]]) ?? []
-        let params: [LSPSignatureParameter] = rawParams.compactMap { p in
-            if let strLabel = p["label"] as? String {
-                return LSPSignatureParameter(label: strLabel)
+        for sig in signatures {
+            guard let label = sig["label"] as? String, !label.isEmpty else { continue }
+            let rawParams = (sig["parameters"] as? [[String: Any]]) ?? []
+            let params: [LSPSignatureParameter] = rawParams.compactMap { p in
+                let pDoc: String?
+                if let strDoc = p["documentation"] as? String {
+                    pDoc = strDoc
+                } else if let objDoc = p["documentation"] as? [String: Any] {
+                    pDoc = objDoc["value"] as? String
+                } else {
+                    pDoc = nil
+                }
+                if let strLabel = p["label"] as? String {
+                    return LSPSignatureParameter(label: strLabel, documentation: pDoc?.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                if let offsets = p["label"] as? [Int], offsets.count == 2 {
+                    let ns = label as NSString
+                    let start = max(0, min(offsets[0], ns.length))
+                    let end = max(start, min(offsets[1], ns.length))
+                    return LSPSignatureParameter(label: ns.substring(with: NSRange(location: start, length: end - start)), documentation: pDoc?.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                return nil
             }
-            if let offsets = p["label"] as? [Int], offsets.count == 2 {
-                let ns = label as NSString
-                let start = max(0, min(offsets[0], ns.length))
-                let end = max(start, min(offsets[1], ns.length))
-                return LSPSignatureParameter(label: ns.substring(with: NSRange(location: start, length: end - start)))
+            let activeParam = (sig["activeParameter"] as? Int) ?? globalActiveParam
+            let doc: String?
+            if let strDoc = sig["documentation"] as? String {
+                doc = strDoc
+            } else if let objDoc = sig["documentation"] as? [String: Any] {
+                doc = objDoc["value"] as? String
+            } else {
+                doc = nil
             }
-            return nil
+            parsedSigs.append(LSPSignatureInformation(
+                label: label,
+                parameters: params,
+                activeParameter: activeParam,
+                documentation: doc?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ))
         }
-
-        let activeParam = (sig["activeParameter"] as? Int) ?? (dict["activeParameter"] as? Int)
-        let doc: String?
-        if let strDoc = sig["documentation"] as? String {
-            doc = strDoc
-        } else if let objDoc = sig["documentation"] as? [String: Any] {
-            doc = objDoc["value"] as? String
-        } else {
-            doc = nil
-        }
+        guard !parsedSigs.isEmpty else { return nil }
+        let activeSigIdx = min(max(0, (dict["activeSignature"] as? Int) ?? 0), parsedSigs.count - 1)
+        let active = parsedSigs[activeSigIdx]
         return LSPSignatureHelp(
-            label: label,
-            parameters: params,
-            activeParameter: activeParam,
-            documentation: doc?.trimmingCharacters(in: .whitespacesAndNewlines)
+            label: active.label,
+            parameters: active.parameters,
+            activeParameter: active.activeParameter,
+            documentation: active.documentation,
+            signatures: parsedSigs,
+            activeSignature: activeSigIdx
         )
     }
 
@@ -654,8 +866,10 @@ enum LSPClientError: LocalizedError, Sendable {
 }
 
 final class LSPServerConnection: @unchecked Sendable {
+    let sessionID = UUID()
     let serverID: String
     let workspaceRoot: URL
+    let startedAt: Date = Date()
     private let process: Process
     private let stdinHandle: FileHandle
     private let stdoutHandle: FileHandle
@@ -670,9 +884,13 @@ final class LSPServerConnection: @unchecked Sendable {
     private var cancelledRequestIDs: Set<Int> = []
     private var isClosedFlag = false
     private var isInitializedFlag = false
+    private var capabilitiesValue: LSPServerCapabilities = .empty
     private var textDocumentSyncKindValue: LSPTextDocumentSyncKind = .full
     private var semanticTokensLegendValue: LSPSemanticTokensLegend?
     private var supportsSemanticTokensRangeFlag = false
+    private var stderrRingBuffer: [String] = []
+    private var stderrLineDecoder = IncrementalLineDecoder()
+    private var lastExitCodeValue: Int32?
 
     private var diagnosticsCallback: (@Sendable (String, [LSPDiagnostic]) -> Void)?
     private var terminatedCallback: (@Sendable () -> Void)?
@@ -682,6 +900,24 @@ final class LSPServerConnection: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isInitializedFlag && !isClosedFlag && process.isRunning
+    }
+
+    var capabilities: LSPServerCapabilities {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return capabilitiesValue
+    }
+
+    var sanitizedRecentStderr: [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stderrRingBuffer
+    }
+
+    var lastExitCode: Int32? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return lastExitCodeValue
     }
 
     var textDocumentSyncKind: LSPTextDocumentSyncKind {
@@ -800,11 +1036,24 @@ final class LSPServerConnection: @unchecked Sendable {
                 }
             }
         }
-        stderrHandle.readabilityHandler = { handle in
+        stderrHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
+                return
             }
+            guard let self else { return }
+            self.stateLock.lock()
+            let lines = self.stderrLineDecoder.append(data)
+            for raw in lines {
+                let scrubbed = LSPTextUtilities.sanitizeLogMessage(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+                guard !scrubbed.isEmpty else { continue }
+                self.stderrRingBuffer.append(scrubbed)
+                if self.stderrRingBuffer.count > 20 {
+                    self.stderrRingBuffer.removeFirst(self.stderrRingBuffer.count - 20)
+                }
+            }
+            self.stateLock.unlock()
         }
     }
 
@@ -821,6 +1070,9 @@ final class LSPServerConnection: @unchecked Sendable {
             return
         }
         isClosedFlag = true
+        if !process.isRunning {
+            lastExitCodeValue = process.terminationStatus
+        }
         let pending = pendingRequests
         pendingRequests.removeAll()
         cancelledRequestIDs.removeAll()
@@ -1029,17 +1281,33 @@ final class LSPServerConnection: @unchecked Sendable {
                     ],
                     "completion": [
                         "completionItem": [
-                            "snippetSupport": false,
-                            "documentationFormat": ["plaintext", "markdown"]
+                            "snippetSupport": true,
+                            "insertReplaceSupport": true,
+                            "deprecatedSupport": true,
+                            "documentationFormat": ["plaintext", "markdown"],
+                            "resolveSupport": [
+                                "properties": ["documentation", "detail", "additionalTextEdits"]
+                            ]
                         ]
                     ],
                     "definition": [
                         "linkSupport": true
                     ],
+                    "declaration": [
+                        "linkSupport": true
+                    ],
+                    "typeDefinition": [
+                        "linkSupport": true
+                    ],
+                    "implementation": [
+                        "linkSupport": true
+                    ],
+                    "documentHighlight": [:],
                     "hover": [
                         "contentFormat": ["markdown", "plaintext"]
                     ],
                     "signatureHelp": [
+                        "contextSupport": true,
                         "signatureInformation": [
                             "documentationFormat": ["markdown", "plaintext"],
                             "parameterInformation": ["labelOffsetSupport": true]
@@ -1047,10 +1315,24 @@ final class LSPServerConnection: @unchecked Sendable {
                     ],
                     "references": [:],
                     "formatting": [:],
+                    "rangeFormatting": [:],
                     "codeAction": [
+                        "disabledSupport": true,
+                        "resolveSupport": [
+                            "properties": ["edit", "command"]
+                        ],
                         "codeActionLiteralSupport": [
                             "codeActionKind": [
-                                "valueSet": ["quickfix", "refactor", "source"]
+                                "valueSet": [
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll"
+                                ]
                             ]
                         ]
                     ],
@@ -1077,7 +1359,7 @@ final class LSPServerConnection: @unchecked Sendable {
                         "formats": ["relative"]
                     ],
                     "publishDiagnostics": [
-                        "relatedInformation": false
+                        "relatedInformation": true
                     ]
                 ]
             ]
@@ -1098,12 +1380,12 @@ final class LSPServerConnection: @unchecked Sendable {
 
         let initPayload = try await sendRequestPayload(method: "initialize", params: params, timeoutSeconds: 12.0)
         let initResult = Self.extractResult(from: initPayload)
-        let negotiatedSync = LSPPayloadParser.parseTextDocumentSyncKind(from: initResult)
-        let semanticCap = LSPPayloadParser.parseSemanticTokensCapability(from: initResult)
+        let negotiatedCaps = LSPPayloadParser.parseCapabilities(from: initResult)
         stateLock.withLock {
-            textDocumentSyncKindValue = negotiatedSync
-            semanticTokensLegendValue = semanticCap.legend
-            supportsSemanticTokensRangeFlag = semanticCap.supportsRange
+            capabilitiesValue = negotiatedCaps
+            textDocumentSyncKindValue = negotiatedCaps.textDocumentSync
+            semanticTokensLegendValue = negotiatedCaps.semanticTokensLegend
+            supportsSemanticTokensRangeFlag = negotiatedCaps.supportsSemanticTokensRange
             isInitializedFlag = true
         }
         sendNotification(method: "initialized", params: [:])
@@ -1173,20 +1455,62 @@ final class LSPServerConnection: @unchecked Sendable {
     }
 
     func completion(url: URL, line: Int, character: Int) async throws -> [LSPCompletionItem] {
+        try await completionList(url: url, line: line, character: character, triggerCharacter: nil).items
+    }
+
+    func completionList(
+        url: URL,
+        line: Int,
+        character: Int,
+        triggerCharacter: String? = nil
+    ) async throws -> LSPCompletionList {
+        var context: [String: Any] = ["triggerKind": triggerCharacter != nil ? 2 : 1]
+        if let triggerCharacter {
+            context["triggerCharacter"] = triggerCharacter
+        }
         let payload = try await sendRequestPayload(
             method: "textDocument/completion",
             params: [
                 "textDocument": ["uri": url.absoluteString],
-                "position": ["line": line, "character": character]
+                "position": ["line": line, "character": character],
+                "context": context
             ],
             timeoutSeconds: 6.0
         )
-        return LSPPayloadParser.parseCompletionItems(from: Self.extractResult(from: payload))
+        return LSPPayloadParser.parseCompletionList(from: Self.extractResult(from: payload))
+    }
+
+    func completionResolve(item: LSPCompletionItem) async throws -> LSPCompletionItem? {
+        guard capabilities.completionResolveProvider,
+              let raw = item.rawPayload,
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return nil
+        }
+        let payload = try await sendRequestPayload(
+            method: "completionItem/resolve",
+            params: obj,
+            timeoutSeconds: 3.0
+        )
+        guard let resolvedDict = Self.extractResult(from: payload) as? [String: Any] else {
+            return nil
+        }
+        return LSPPayloadParser.parseSingleCompletionItem(resolvedDict)
     }
 
     func definition(url: URL, line: Int, character: Int) async throws -> [LSPLocation] {
+        try await navigate(kind: .definition, url: url, line: line, character: character)
+    }
+
+    func navigate(kind: LSPNavigationKind, url: URL, line: Int, character: Int) async throws -> [LSPLocation] {
+        let method: String
+        switch kind {
+        case .definition: method = "textDocument/definition"
+        case .declaration: method = "textDocument/declaration"
+        case .typeDefinition: method = "textDocument/typeDefinition"
+        case .implementation: method = "textDocument/implementation"
+        }
         let payload = try await sendRequestPayload(
-            method: "textDocument/definition",
+            method: method,
             params: [
                 "textDocument": ["uri": url.absoluteString],
                 "position": ["line": line, "character": character]
@@ -1194,6 +1518,19 @@ final class LSPServerConnection: @unchecked Sendable {
             timeoutSeconds: 4.0
         )
         return LSPPayloadParser.parseLocations(from: Self.extractResult(from: payload))
+    }
+
+    func documentHighlight(url: URL, line: Int, character: Int) async throws -> [LSPDocumentHighlight] {
+        guard capabilities.documentHighlightProvider else { return [] }
+        let payload = try await sendRequestPayload(
+            method: "textDocument/documentHighlight",
+            params: [
+                "textDocument": ["uri": url.absoluteString],
+                "position": ["line": line, "character": character]
+            ],
+            timeoutSeconds: 3.0
+        )
+        return LSPPayloadParser.parseDocumentHighlights(from: Self.extractResult(from: payload))
     }
 
     func hover(url: URL, line: Int, character: Int) async throws -> LSPHover? {
@@ -1236,6 +1573,38 @@ final class LSPServerConnection: @unchecked Sendable {
             timeoutSeconds: 8.0
         )
         return LSPPayloadParser.parseTextEdits(from: Self.extractResult(from: payload))
+    }
+
+    func rangeFormatting(url: URL, range: LSPRange, tabSize: Int = 4, insertSpaces: Bool = true) async throws -> [LSPTextEdit] {
+        let payload = try await sendRequestPayload(
+            method: "textDocument/rangeFormatting",
+            params: [
+                "textDocument": ["uri": url.absoluteString],
+                "range": LSPPayloadParser.serializeRange(range),
+                "options": [
+                    "tabSize": tabSize,
+                    "insertSpaces": insertSpaces,
+                    "trimTrailingWhitespace": true,
+                    "insertFinalNewline": true
+                ]
+            ],
+            timeoutSeconds: 8.0
+        )
+        return LSPPayloadParser.parseTextEdits(from: Self.extractResult(from: payload))
+    }
+
+    func codeActionResolve(_ action: LSPCodeAction) async throws -> LSPCodeAction? {
+        guard capabilities.codeActionResolveProvider,
+              let raw = action.rawPayload,
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            return nil
+        }
+        let payload = try await sendRequestPayload(
+            method: "codeAction/resolve",
+            params: obj,
+            timeoutSeconds: 4.0
+        )
+        return LSPPayloadParser.parseSingleCodeAction(from: Self.extractResult(from: payload))
     }
 
     func documentSymbols(url: URL) async throws -> [LSPDocumentSymbol] {

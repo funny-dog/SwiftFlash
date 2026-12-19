@@ -10,6 +10,15 @@ struct PersistedTabRecord: Codable, Equatable, Sendable {
     var pinned: Bool? = nil
 }
 
+struct PersistedTerminalLayout: Codable, Equatable, Sendable {
+    let tabDirectories: [String]
+    var tabTitles: [String]? = nil
+    var activeTabIndex: Int? = nil
+    var splitAxis: String? = nil
+    var splitRatio: Double? = nil
+    var secondaryDirectory: String? = nil
+}
+
 struct PersistedProjectSession: Codable, Equatable, Sendable {
     let projectPath: String
     let openTabs: [PersistedTabRecord]
@@ -21,6 +30,13 @@ struct PersistedProjectSession: Codable, Equatable, Sendable {
     let sidebarModeRaw: String
     let bottomPanelTabRaw: String
     let updatedAt: TimeInterval
+    // Phase 3 backward-compatible optional fields (layout & state ONLY, never terminal commands)
+    var sidebarWidth: Double? = nil
+    var bottomPanelHeight: Double? = nil
+    var expandedFolderPaths: [String]? = nil
+    var lastRunTaskID: String? = nil
+    var lastTestTaskID: String? = nil
+    var terminalLayout: PersistedTerminalLayout? = nil
 }
 
 struct PersistedWindowFrame: Codable, Equatable, Sendable {

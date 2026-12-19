@@ -52,6 +52,12 @@ struct EditorWorkspaceView: View {
             }
         }
         .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.background))
+        .sheet(item: $workspace.pendingRefactorPlan) { plan in
+            RefactorPreviewSheetView(workspace: workspace, plan: plan)
+        }
+        .sheet(item: $workspace.activeLocationPicker) { picker in
+            MultiLocationPickerSheetView(workspace: workspace, picker: picker)
+        }
     }
 
     // MARK: - Primary Tab Bar
@@ -214,8 +220,17 @@ struct EditorWorkspaceView: View {
                         .layoutPriority(1)
                 }
 
+                if tab.virtualKey == nil && (tab.content.contains("<<<<<<<") || tab.content.contains(">>>>>>>")) {
+                    MergeConflictBannerView(workspace: workspace, tab: tab, pane: pane)
+                        .layoutPriority(1)
+                }
+
                 if tab.isMarkdownPreview {
                     MarkdownPreviewView(workspace: workspace, tab: tab, pane: pane)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                } else if tab.virtualKey != nil && tab.language == .diff {
+                    GitDiffViewerView(workspace: workspace, tab: tab, pane: pane)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                 } else {

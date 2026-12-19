@@ -484,6 +484,7 @@ private struct FileTreeNodeView: View {
                 Button(L10n("menu.edit.cut")) { actions.workspace.copyFiles(selection, cut: true) }
                 Button(L10n("menu.edit.paste")) { actions.workspace.pasteFiles(into: targetDirectory) }
                 Button(L10n("tree.terminal")) { actions.workspace.onOpenTerminalAt?(targetDirectory) }
+                Button(L10n("search.context.findInFolder")) { actions.workspace.searchInFolder(targetDirectory) }
                 Divider()
                 Button(L10n("explorer.context.rename")) {
                     DispatchQueue.main.async {

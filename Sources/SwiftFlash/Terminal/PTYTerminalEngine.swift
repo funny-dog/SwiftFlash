@@ -196,6 +196,12 @@ struct UTF8StreamDecoder: Sendable {
     }
 }
 
+struct TerminalSearchMatch: Equatable, Sendable {
+    let combinedRow: Int
+    let startCol: Int
+    let endCol: Int // inclusive
+}
+
 // MARK: - VT100 / xterm Terminal Emulator Buffer
 
 final class VT100TerminalEmulator: @unchecked Sendable {
@@ -255,6 +261,55 @@ final class VT100TerminalEmulator: @unchecked Sendable {
 
     private static func makeBlankGrid(rows: Int, cols: Int) -> [[TerminalCell]] {
         Array(repeating: makeBlankRow(cols: cols), count: rows)
+    }
+
+    func clearScrollback() {
+        scrollback.removeAll(keepingCapacity: false)
+    }
+
+    func search(query: String, caseSensitive: Bool) -> [TerminalSearchMatch] {
+        guard !query.isEmpty else { return [] }
+        let total = totalHistoryRows
+        let needle = caseSensitive ? query : query.lowercased()
+        guard !needle.isEmpty else { return [] }
+        var results: [TerminalSearchMatch] = []
+        results.reserveCapacity(32)
+
+        for r in 0..<total {
+            let row = rowAtCombinedIndex(r)
+            var chars: [Character] = []
+            var colMap: [Int] = []
+            chars.reserveCapacity(row.count)
+            colMap.reserveCapacity(row.count)
+            for (colIdx, cell) in row.enumerated() where cell.width != 0 {
+                chars.append(cell.char)
+                colMap.append(colIdx)
+            }
+            while chars.last == " " {
+                chars.removeLast()
+                colMap.removeLast()
+            }
+            guard !chars.isEmpty else { continue }
+            let rawLine = String(chars)
+            let haystack = caseSensitive ? rawLine : rawLine.lowercased()
+            var searchStart = haystack.startIndex
+            while searchStart < haystack.endIndex,
+                  let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+                let startOffset = haystack.distance(from: haystack.startIndex, to: range.lowerBound)
+                let matchLen = haystack.distance(from: range.lowerBound, to: range.upperBound)
+                let endOffset = startOffset + max(1, matchLen) - 1
+                if startOffset < colMap.count && endOffset < colMap.count {
+                    results.append(TerminalSearchMatch(
+                        combinedRow: r,
+                        startCol: colMap[startOffset],
+                        endCol: colMap[endOffset]
+                    ))
+                    if results.count >= 2000 { return results }
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return results
     }
 
     func reset() {
@@ -1044,6 +1099,18 @@ final class PTYProcessController: @unchecked Sendable {
         return !isClosed && masterFD >= 0 && childPID > 0
     }
 
+    /// Returns true if a foreground child process group other than the login shell is attached to the PTY.
+    var hasActiveForegroundProcess: Bool {
+        lock.lock()
+        let fd = masterFD
+        let shellPID = childPID
+        let closed = isClosed
+        lock.unlock()
+        guard !closed, fd >= 0, shellPID > 0 else { return false }
+        let fgPGID = tcgetpgrp(fd)
+        return fgPGID > 0 && fgPGID != shellPID
+    }
+
     func start(workingDirectory: URL, cols: Int, rows: Int) throws {
         stop()
 
@@ -1366,14 +1433,27 @@ final class PTYProcessController: @unchecked Sendable {
 final class PTYTerminalTabSession: Identifiable, ObservableObject {
     let id = UUID()
     @Published var title: String
+    @Published var isCustomTitle: Bool = false
     @Published var currentDirectory: URL
     @Published var isAlive: Bool = false
+    @Published var lastExitCode: Int32? = nil
     @Published var renderTick: UInt64 = 0
+
+    // C3: Terminal inline search state
+    @Published var isSearchVisible: Bool = false
+    @Published var searchQuery: String = ""
+    @Published var searchCaseSensitive: Bool = false
+    @Published var searchMatches: [TerminalSearchMatch] = []
+    @Published var activeSearchIndex: Int = 0
+    @Published var searchFocusNonce: Int = 0
+    @Published var scrollToBottomNonce: Int = 0
+    @Published var restoreTerminalFocusNonce: Int = 0
 
     let emulator: VT100TerminalEmulator
     private let pty = PTYProcessController()
     private var hasStarted = false
     var hasStartedProcess: Bool { hasStarted }
+    var hasActiveForegroundTask: Bool { pty.hasActiveForegroundProcess }
     private var generation: UInt64 = 0
     private var pendingOutputBuffer = Data()
     private var outputFlushTask: Task<Void, Never>?
@@ -1381,6 +1461,7 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     init(workingDirectory: URL, title: String? = nil) {
         self.currentDirectory = workingDirectory.standardized
         self.title = title ?? workingDirectory.lastPathComponent
+        self.isCustomTitle = (title != nil)
         self.emulator = VT100TerminalEmulator(cols: 100, rows: 24)
 
         emulator.onWriteBack = { [weak pty] data in
@@ -1390,7 +1471,8 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
             let cleaned = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { return }
             Task { @MainActor [weak self] in
-                self?.title = cleaned
+                guard let self, !self.isCustomTitle else { return }
+                self.title = cleaned
             }
         }
         emulator.onWorkingDirectoryChanged = { [weak self] newURL in
@@ -1398,6 +1480,65 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
                 self?.currentDirectory = newURL
             }
         }
+    }
+
+    func rename(to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        title = trimmed
+        isCustomTitle = true
+    }
+
+    func clearScrollback() {
+        emulator.clearScrollback()
+        if isSearchVisible { updateSearchMatches() }
+        renderTick &+= 1
+    }
+
+    func scrollToBottom() {
+        scrollToBottomNonce &+= 1
+    }
+
+    func openSearch() {
+        isSearchVisible = true
+        searchFocusNonce &+= 1
+        updateSearchMatches()
+    }
+
+    func closeSearch() {
+        isSearchVisible = false
+        searchMatches = []
+        activeSearchIndex = 0
+        restoreTerminalFocusNonce &+= 1
+        renderTick &+= 1
+    }
+
+    func updateSearchMatches() {
+        guard !searchQuery.isEmpty else {
+            searchMatches = []
+            activeSearchIndex = 0
+            renderTick &+= 1
+            return
+        }
+        searchMatches = emulator.search(query: searchQuery, caseSensitive: searchCaseSensitive)
+        if searchMatches.isEmpty {
+            activeSearchIndex = 0
+        } else if activeSearchIndex >= searchMatches.count {
+            activeSearchIndex = searchMatches.count - 1
+        }
+        renderTick &+= 1
+    }
+
+    func nextSearchMatch() {
+        guard !searchMatches.isEmpty else { return }
+        activeSearchIndex = (activeSearchIndex + 1) % searchMatches.count
+        renderTick &+= 1
+    }
+
+    func previousSearchMatch() {
+        guard !searchMatches.isEmpty else { return }
+        activeSearchIndex = (activeSearchIndex - 1 + searchMatches.count) % searchMatches.count
+        renderTick &+= 1
     }
 
     private func bindPTYCallbacks(forGeneration expectedGen: UInt64) {
@@ -1421,6 +1562,7 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
                 guard let self, self.generation == expectedGen else { return }
                 self.flushPendingOutput()
                 self.isAlive = false
+                self.lastExitCode = code
                 let msg = "\r\n\u{1B}[33m" + L10n("terminal.exitCodeFormat", Int(code)) + "\u{1B}[0m\r\n"
                 self.emulator.feed(string: msg)
                 self.renderTick &+= 1
@@ -1460,9 +1602,11 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
         do {
             try pty.start(workingDirectory: currentDirectory, cols: targetCols, rows: targetRows)
             isAlive = true
+            lastExitCode = nil
             renderTick &+= 1
         } catch {
             isAlive = false
+            lastExitCode = -1
             emulator.feed(string: "\u{1B}[31m" + L10n("terminal.failedExecuteFormat", error.localizedDescription) + "\u{1B}[0m\r\n")
             renderTick &+= 1
         }
@@ -1512,18 +1656,42 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     }
 }
 
-// MARK: - Multi-Tab Terminal Manager
+// MARK: - Multi-Tab Terminal Manager (with Stable 2-Pane Split)
+
+enum TerminalSplitAxis: String, Codable, Equatable, Sendable {
+    case single
+    case horizontal // left / right
+    case vertical   // top / bottom
+}
+
+enum TerminalSplitPane: Equatable, Sendable {
+    case primary
+    case secondary
+}
 
 @MainActor
 final class TerminalTabManager: ObservableObject {
     @Published var tabs: [PTYTerminalTabSession] = []
     @Published var activeTabID: UUID?
 
+    // C2: Stable 2-pane split layout
+    @Published var splitAxis: TerminalSplitAxis = .single
+    @Published var splitRatio: CGFloat = 0.5
+    @Published var secondarySession: PTYTerminalTabSession? = nil
+    @Published var focusedPane: TerminalSplitPane = .primary
+
     var activeTab: PTYTerminalTabSession? {
         if let activeTabID, let found = tabs.first(where: { $0.id == activeTabID }) {
             return found
         }
         return tabs.first
+    }
+
+    var focusedSession: PTYTerminalTabSession? {
+        if splitAxis != .single, focusedPane == .secondary, let secondarySession {
+            return secondarySession
+        }
+        return activeTab
     }
 
     init(workingDirectory: URL) {
@@ -1533,15 +1701,37 @@ final class TerminalTabManager: ObservableObject {
     }
 
     @discardableResult
-    func createTab(in directory: URL) -> PTYTerminalTabSession {
-        let tab = PTYTerminalTabSession(workingDirectory: directory)
+    func createTab(in directory: URL, title: String? = nil) -> PTYTerminalTabSession {
+        let tab = PTYTerminalTabSession(workingDirectory: directory, title: title)
         tabs.append(tab)
         activeTabID = tab.id
+        focusedPane = .primary
         return tab
     }
 
-    func closeTab(id: UUID, fallbackDirectory: URL) {
+    @discardableResult
+    func duplicateTabDirectory(id: UUID, fallbackDirectory: URL) -> PTYTerminalTabSession {
+        let dir = tabs.first(where: { $0.id == id })?.currentDirectory ?? fallbackDirectory
+        return createTab(in: dir)
+    }
+
+    func renameTab(id: UUID, to newTitle: String) {
+        tabs.first(where: { $0.id == id })?.rename(to: newTitle)
+    }
+
+    func moveTab(id: UUID, to targetID: UUID) {
+        guard let from = tabs.firstIndex(where: { $0.id == id }),
+              let to = tabs.firstIndex(where: { $0.id == targetID }),
+              from != to else { return }
+        let moved = tabs.remove(at: from)
+        tabs.insert(moved, at: to)
+    }
+
+    func closeTab(id: UUID, fallbackDirectory: URL, confirmActiveTask: Bool = false) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if confirmActiveTask && tabs[idx].hasActiveForegroundTask {
+            guard Self.confirmClosingActiveTerminal(title: tabs[idx].title) else { return }
+        }
         tabs[idx].shutdown()
         tabs.remove(at: idx)
         if tabs.isEmpty {
@@ -1553,6 +1743,143 @@ final class TerminalTabManager: ObservableObject {
         }
     }
 
+    func closeOtherTabs(keeping keepID: UUID, fallbackDirectory: URL) {
+        let toClose = tabs.filter { $0.id != keepID }
+        if toClose.contains(where: \.hasActiveForegroundTask) {
+            guard Self.confirmClosingActiveTerminal(title: "\(toClose.count)") else { return }
+        }
+        for tab in toClose {
+            tab.shutdown()
+        }
+        tabs.removeAll { $0.id != keepID }
+        if tabs.isEmpty {
+            let fresh = PTYTerminalTabSession(workingDirectory: fallbackDirectory)
+            tabs = [fresh]
+            activeTabID = fresh.id
+        } else {
+            activeTabID = keepID
+        }
+    }
+
+    func closeAllTabs(fallbackDirectory: URL) {
+        if tabs.contains(where: \.hasActiveForegroundTask) || (secondarySession?.hasActiveForegroundTask == true) {
+            guard Self.confirmClosingActiveTerminal(title: L10n("terminal.allTabs")) else { return }
+        }
+        for tab in tabs { tab.shutdown() }
+        closeSecondarySplit(confirmActiveTask: false)
+        let fresh = PTYTerminalTabSession(workingDirectory: fallbackDirectory)
+        tabs = [fresh]
+        activeTabID = fresh.id
+    }
+
+    // C2: Dual split operations
+    func splitTerminal(axis: TerminalSplitAxis, fallbackDirectory: URL) {
+        guard axis != .single else {
+            closeSecondarySplit(confirmActiveTask: false)
+            return
+        }
+        let dir = focusedSession?.currentDirectory ?? fallbackDirectory
+        if secondarySession == nil {
+            secondarySession = PTYTerminalTabSession(workingDirectory: dir)
+        }
+        splitAxis = axis
+        focusedPane = .secondary
+    }
+
+    func closeSecondarySplit(confirmActiveTask: Bool = true) {
+        if confirmActiveTask, let sec = secondarySession, sec.hasActiveForegroundTask {
+            guard Self.confirmClosingActiveTerminal(title: sec.title) else { return }
+        }
+        secondarySession?.shutdown()
+        secondarySession = nil
+        splitAxis = .single
+        focusedPane = .primary
+    }
+
+    func closeFocusedPane(fallbackDirectory: URL) {
+        if splitAxis != .single && focusedPane == .secondary {
+            closeSecondarySplit(confirmActiveTask: true)
+        } else if let id = activeTabID {
+            if splitAxis != .single, let sec = secondarySession {
+                // Promote secondary pane into primary so closing the last split restores cleanly.
+                tabs.first(where: { $0.id == id })?.shutdown()
+                tabs.removeAll { $0.id == id }
+                tabs.insert(sec, at: 0)
+                activeTabID = sec.id
+                secondarySession = nil
+                splitAxis = .single
+                focusedPane = .primary
+            } else {
+                closeTab(id: id, fallbackDirectory: fallbackDirectory, confirmActiveTask: true)
+            }
+        }
+    }
+
+    private static func confirmClosingActiveTerminal(title: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = L10n("terminal.closeActive.titleFormat", title)
+        alert.informativeText = L10n("terminal.closeActive.message")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: L10n("terminal.closeActive.confirm"))
+        alert.addButton(withTitle: L10n("common.cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func exportPersistedLayout() -> PersistedTerminalLayout {
+        let activeIdx = activeTabID.flatMap { id in tabs.firstIndex(where: { $0.id == id }) }
+        return PersistedTerminalLayout(
+            tabDirectories: tabs.map { $0.currentDirectory.standardized.path },
+            tabTitles: tabs.map { $0.isCustomTitle ? $0.title : "" },
+            activeTabIndex: activeIdx,
+            splitAxis: splitAxis.rawValue,
+            splitRatio: Double(splitRatio),
+            secondaryDirectory: secondarySession?.currentDirectory.standardized.path
+        )
+    }
+
+    /// Restores layout & valid directories ONLY — never persists or replays commands.
+    func restoreLayout(_ layout: PersistedTerminalLayout, fallbackDirectory: URL) {
+        let fm = FileManager.default
+        var validTabs: [PTYTerminalTabSession] = []
+        for (idx, path) in layout.tabDirectories.enumerated() {
+            var isDir: ObjCBool = false
+            let dirURL: URL
+            if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                dirURL = URL(fileURLWithPath: path).standardized
+            } else {
+                dirURL = fallbackDirectory.standardized
+            }
+            let customTitle: String? = {
+                guard let titles = layout.tabTitles, idx < titles.count, !titles[idx].isEmpty else { return nil }
+                return titles[idx]
+            }()
+            validTabs.append(PTYTerminalTabSession(workingDirectory: dirURL, title: customTitle))
+        }
+        guard !validTabs.isEmpty else { return }
+        for old in tabs { old.shutdown() }
+        secondarySession?.shutdown()
+        tabs = validTabs
+        let activeIdx = min(max(0, layout.activeTabIndex ?? 0), validTabs.count - 1)
+        activeTabID = validTabs[activeIdx].id
+
+        if let axisRaw = layout.splitAxis,
+           let axis = TerminalSplitAxis(rawValue: axisRaw),
+           axis != .single,
+           let secPath = layout.secondaryDirectory {
+            var isDir: ObjCBool = false
+            let secURL = (fm.fileExists(atPath: secPath, isDirectory: &isDir) && isDir.boolValue)
+                ? URL(fileURLWithPath: secPath).standardized
+                : fallbackDirectory.standardized
+            secondarySession = PTYTerminalTabSession(workingDirectory: secURL)
+            splitAxis = axis
+            splitRatio = max(0.2, min(0.8, CGFloat(layout.splitRatio ?? 0.5)))
+        } else {
+            secondarySession = nil
+            splitAxis = .single
+        }
+        focusedPane = .primary
+    }
+
     func syncWorkspaceDirectory(_ url: URL) {
         guard let tab = activeTab else { return }
         // Only update unstarted sessions whose shell has not spawned yet.
@@ -1561,7 +1888,9 @@ final class TerminalTabManager: ObservableObject {
         let std = url.standardized
         if tab.currentDirectory.standardized.path != std.path {
             tab.currentDirectory = std
-            tab.title = std.lastPathComponent
+            if !tab.isCustomTitle {
+                tab.title = std.lastPathComponent
+            }
         }
     }
 
@@ -1569,6 +1898,9 @@ final class TerminalTabManager: ObservableObject {
         for tab in tabs {
             tab.shutdown()
         }
+        secondarySession?.shutdown()
+        secondarySession = nil
+        splitAxis = .single
     }
 }
 
@@ -1587,7 +1919,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
-    private var sessionCancellable: AnyCancellable?
+    private var sessionCancellables: Set<AnyCancellable> = []
     private var themeCancellables: Set<AnyCancellable> = []
 
     private var terminalFont: NSFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -1604,6 +1936,8 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     private var markedTextStorage = NSMutableAttributedString()
     var workspaceRootURL: URL?
     var onOpenFileLocation: ((ParsedOutputLocation) -> Void)?
+    var onBecameFocused: (() -> Void)?
+    var multilinePasteConfirmHandler: ((_ lineCount: Int) -> Bool)? = nil
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -1612,6 +1946,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        registerForDraggedTypes([.fileURL])
         updateFontMetrics()
         observeTheme()
     }
@@ -1658,17 +1993,37 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func rebindSession() {
-        sessionCancellable?.cancel()
+        sessionCancellables.removeAll()
         guard let session else { return }
-        sessionCancellable = session.$renderTick
+        session.$renderTick
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
                 if self.session?.emulator.isUsingAlternateScreen == true {
                     self.scrollOffsetRows = 0
                 }
+                self.autoScrollToActiveSearchMatchIfNeeded()
                 self.needsDisplay = true
             }
+            .store(in: &sessionCancellables)
+        session.$scrollToBottomNonce
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.scrollOffsetRows = 0
+                self.needsDisplay = true
+            }
+            .store(in: &sessionCancellables)
+        session.$restoreTerminalFocusNonce
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.window?.makeFirstResponder(self)
+                self.needsDisplay = true
+            }
+            .store(in: &sessionCancellables)
         DispatchQueue.main.async { [weak self, weak session] in
             guard let self, let session, self.session === session else { return }
             self.syncGridSizeToBounds()
@@ -1676,6 +2031,21 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             session.startIfNeeded(cols: cols, rows: rows)
         }
         needsDisplay = true
+    }
+
+    private func autoScrollToActiveSearchMatchIfNeeded() {
+        guard let session,
+              session.isSearchVisible,
+              !session.searchMatches.isEmpty,
+              session.activeSearchIndex < session.searchMatches.count else { return }
+        let emulator = session.emulator
+        let match = session.searchMatches[session.activeSearchIndex]
+        let topCombinedRow = max(0, emulator.scrollback.count - scrollOffsetRows)
+        let bottomCombinedRow = topCombinedRow + emulator.rows - 1
+        if match.combinedRow < topCombinedRow || match.combinedRow > bottomCombinedRow {
+            let desiredTop = max(0, match.combinedRow - emulator.rows / 2)
+            scrollOffsetRows = max(0, min(emulator.scrollback.count, emulator.scrollback.count - desiredTop))
+        }
     }
 
     private func updateFontMetrics() {
@@ -1728,6 +2098,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func becomeFirstResponder() -> Bool {
+        onBecameFocused?()
         needsDisplay = true
         return true
     }
@@ -1741,12 +2112,18 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        onBecameFocused?()
         let pt = convert(event.locationInWindow, from: nil)
         let coord = cellCoordinate(at: pt)
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command), event.clickCount == 1, let session {
             let lineText = session.emulator.logicalLineText(atCombinedRow: coord.row)
+            // C5: Support Cmd+Click on HTTP/HTTPS URLs as well as file paths
+            if let url = Self.extractWebURL(in: lineText) {
+                NSWorkspace.shared.open(url)
+                return
+            }
             let location = OutputLocationParser.parseLocation(from: lineText, workspaceRoot: session.currentDirectory)
                 ?? workspaceRootURL.flatMap { OutputLocationParser.parseLocation(from: lineText, workspaceRoot: $0) }
             if let location {
@@ -1755,9 +2132,75 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             }
         }
 
+        // C4: Double-click selects word, triple-click selects entire row
+        if event.clickCount == 2, let emulator = session?.emulator {
+            let row = emulator.rowAtCombinedIndex(coord.row)
+            let range = Self.wordRange(at: coord.col, in: row)
+            selectionStart = (coord.row, range.lowerBound)
+            selectionEnd = (coord.row, range.upperBound)
+            needsDisplay = true
+            return
+        }
+        if event.clickCount >= 3, let emulator = session?.emulator {
+            selectionStart = (coord.row, 0)
+            selectionEnd = (coord.row, max(0, emulator.cols - 1))
+            needsDisplay = true
+            return
+        }
+
         selectionStart = coord
         selectionEnd = coord
         needsDisplay = true
+    }
+
+    static func wordRange(at col: Int, in row: [TerminalCell]) -> ClosedRange<Int> {
+        guard !row.isEmpty else { return 0...0 }
+        let clamped = max(0, min(col, row.count - 1))
+        func isWordChar(_ ch: Character) -> Bool {
+            ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "." || ch == "/"
+        }
+        guard isWordChar(row[clamped].char) else { return clamped...clamped }
+        var left = clamped
+        while left > 0 && isWordChar(row[left - 1].char) { left -= 1 }
+        var right = clamped
+        while right + 1 < row.count && isWordChar(row[right + 1].char) { right += 1 }
+        return left...right
+    }
+
+    static func extractWebURL(in text: String) -> URL? {
+        guard text.contains("http://") || text.contains("https://") else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\"'\)\]]+"#),
+              let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else {
+            return nil
+        }
+        var raw = (text as NSString).substring(with: match.range)
+        while let last = raw.last, ".,;:!?".contains(last) {
+            raw.removeLast()
+        }
+        return URL(string: raw)
+    }
+
+    // C4: Finder file drag-and-drop with POSIX shell escaping
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let pb = sender.draggingPasteboard
+        guard pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else {
+            return []
+        }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        guard let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else {
+            return false
+        }
+        let escaped = urls.map { ProjectTaskDetector.shellQuoted($0.path) }.joined(separator: " ") + " "
+        if let data = escaped.data(using: .utf8) {
+            session?.sendInput(data)
+        }
+        window?.makeFirstResponder(self)
+        return true
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1839,6 +2282,14 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
 
     // MARK: - Keyboard & Clipboard
 
+    override func selectAll(_ sender: Any?) {
+        guard let emulator = session?.emulator else { return }
+        let lastRow = max(0, emulator.totalHistoryRows - 1)
+        selectionStart = (0, 0)
+        selectionEnd = (lastRow, max(0, emulator.cols - 1))
+        needsDisplay = true
+    }
+
     @objc func copy(_ sender: Any?) {
         if let text = selectedPlainText() {
             NSPasteboard.general.clearContents()
@@ -1846,13 +2297,34 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
+    static func requiresMultilinePasteConfirmation(_ text: String) -> Bool {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let trimmed = normalized.hasSuffix("\n") ? String(normalized.dropLast()) : normalized
+        return trimmed.contains("\n")
+    }
+
     @objc func paste(_ sender: Any?) {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+        if Self.requiresMultilinePasteConfirmation(text) {
+            let lineCount = text.components(separatedBy: .newlines).count
+            let allowed: Bool
+            if let handler = multilinePasteConfirmHandler {
+                allowed = handler(lineCount)
+            } else {
+                let alert = NSAlert()
+                alert.messageText = L10n("terminal.pasteMultiline.titleFormat", lineCount)
+                alert.informativeText = L10n("terminal.pasteMultiline.message")
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: L10n("menu.edit.paste"))
+                alert.addButton(withTitle: L10n("common.cancel"))
+                allowed = (alert.runModal() == .alertFirstButtonReturn)
+            }
+            guard allowed else { return }
+        }
         scrollOffsetRows = 0
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
         let payload: String
         if session?.emulator.bracketedPasteMode == true {
-            // Strip bracketed-paste end/start markers so pasted text cannot break out and execute commands.
             let safeText = normalized
                 .replacingOccurrences(of: "\u{1B}[201~", with: "")
                 .replacingOccurrences(of: "\u{1B}[200~", with: "")
@@ -1877,6 +2349,14 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             }
             if chars == "v" {
                 paste(nil)
+                return true
+            }
+            if chars == "a" {
+                selectAll(nil)
+                return true
+            }
+            if chars == "f" {
+                session?.openSearch()
                 return true
             }
             if chars == "k" {
@@ -2062,13 +2542,28 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             let rowCells = emulator.rowAtCombinedIndex(combinedIdx)
             let colCount = min(emulator.cols, rowCells.count)
 
-            // 1. Background & Selection cells
+            // 1. Background, Search Highlights & Selection cells
+            let rowSearchMatches: [TerminalSearchMatch] = {
+                guard let s = session, s.isSearchVisible, !s.searchMatches.isEmpty else { return [] }
+                return s.searchMatches.filter { $0.combinedRow == combinedIdx }
+            }()
+            let activeSearchMatch: TerminalSearchMatch? = {
+                guard let s = session, s.isSearchVisible, s.activeSearchIndex < s.searchMatches.count else { return nil }
+                return s.searchMatches[s.activeSearchIndex]
+            }()
+
             for col in 0..<colCount {
                 let cell = rowCells[col]
                 let isSelected = Self.isCellSelected(row: combinedIdx, col: col, selection: sel)
+                let matchedActive = activeSearchMatch.map { $0.combinedRow == combinedIdx && col >= $0.startCol && col <= $0.endCol } ?? false
+                let matchedOther = !matchedActive && rowSearchMatches.contains { col >= $0.startCol && col <= $0.endCol }
                 let cellBg: NSColor
                 if isSelected {
                     cellBg = ZedTheme.selectionBackground
+                } else if matchedActive {
+                    cellBg = ZedTheme.cursor.withAlphaComponent(0.55)
+                } else if matchedOther {
+                    cellBg = ZedTheme.typeName.withAlphaComponent(0.32)
                 } else if cell.attrs.inverse {
                     cellBg = cell.attrs.fg.resolveNSColor(isForeground: true)
                 } else if cell.attrs.bg != .defaultBackground {
@@ -2188,12 +2683,14 @@ struct PTYTerminalRepresentable: NSViewRepresentable {
     @ObservedObject var session: PTYTerminalTabSession
     var workspaceRootURL: URL? = nil
     var onOpenFileLocation: ((ParsedOutputLocation) -> Void)? = nil
+    var onBecameFocused: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> PTYTerminalNSView {
         let view = PTYTerminalNSView()
         view.session = session
         view.workspaceRootURL = workspaceRootURL
         view.onOpenFileLocation = onOpenFileLocation
+        view.onBecameFocused = onBecameFocused
         return view
     }
 
@@ -2203,5 +2700,6 @@ struct PTYTerminalRepresentable: NSViewRepresentable {
         }
         nsView.workspaceRootURL = workspaceRootURL
         nsView.onOpenFileLocation = onOpenFileLocation
+        nsView.onBecameFocused = onBecameFocused
     }
 }

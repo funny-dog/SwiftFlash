@@ -517,25 +517,52 @@ enum EditorPane: String, Equatable, Hashable, Sendable {
 }
 
 struct SearchMatch: Identifiable, Hashable, Sendable {
-    let id = UUID()
+    let id: UUID
     let url: URL
     let relativePath: String
     let lineNumber: Int
+    let column: Int
     let linePreview: String
     let matchCount: Int
+    /// UTF-16 range inside `linePreview` of the first match (when available).
+    let previewMatchRange: NSRange?
+    let contextBefore: [String]
+    let contextAfter: [String]
+    /// True when matched against an unsaved in-memory editor buffer rather than disk.
+    let isMemoryContent: Bool
 
     init(
+        id: UUID = UUID(),
         url: URL,
         relativePath: String,
         lineNumber: Int,
+        column: Int = 1,
         linePreview: String,
-        matchCount: Int = 1
+        matchCount: Int = 1,
+        previewMatchRange: NSRange? = nil,
+        contextBefore: [String] = [],
+        contextAfter: [String] = [],
+        isMemoryContent: Bool = false
     ) {
+        self.id = id
         self.url = url
         self.relativePath = relativePath
         self.lineNumber = lineNumber
+        self.column = max(1, column)
         self.linePreview = linePreview
         self.matchCount = max(1, matchCount)
+        self.previewMatchRange = previewMatchRange
+        self.contextBefore = contextBefore
+        self.contextAfter = contextAfter
+        self.isMemoryContent = isMemoryContent
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    static func == (lhs: SearchMatch, rhs: SearchMatch) -> Bool {
+        lhs.id == rhs.id
     }
 }
 
@@ -548,12 +575,14 @@ enum SidebarMode: String, CaseIterable, Sendable {
 enum GitPanelTab: String, CaseIterable, Sendable {
     case changes = "Changes"
     case history = "History"
+    case stash = "Stash"
 
     @MainActor
     var localizedTitle: String {
         switch self {
         case .changes: return L10n("git.tab.changes")
         case .history: return L10n("git.tab.history")
+        case .stash: return L10n("git.tab.stash")
         }
     }
 }
@@ -563,6 +592,7 @@ enum GitChangeFilter: String, CaseIterable, Sendable {
     case staged = "Staged"
     case unstaged = "Unstaged"
     case untracked = "Untracked"
+    case conflicts = "Conflicts"
 
     @MainActor
     var localizedTitle: String {
@@ -571,6 +601,7 @@ enum GitChangeFilter: String, CaseIterable, Sendable {
         case .staged: return L10n("git.filter.staged")
         case .unstaged: return L10n("git.filter.unstaged")
         case .untracked: return L10n("git.filter.untracked")
+        case .conflicts: return L10n("git.filter.conflicts")
         }
     }
 }
@@ -603,6 +634,7 @@ struct GitChangedFileItem: Identifiable, Equatable, Sendable {
     let hasUnstagedChanges: Bool
     let isUntracked: Bool
     let displayStatus: String
+    var isConflicted: Bool = false
 }
 
 struct GitCommitLogItem: Identifiable, Equatable, Sendable {
@@ -652,6 +684,9 @@ struct GitBranchItem: Identifiable, Equatable, Sendable {
     let isCheckedOutElsewhere: Bool
     let isRemote: Bool
     let commitShort: String
+    var upstream: String = ""
+    var ahead: Int = 0
+    var behind: Int = 0
 }
 
 struct ExternalOpenTarget: Equatable, Sendable {

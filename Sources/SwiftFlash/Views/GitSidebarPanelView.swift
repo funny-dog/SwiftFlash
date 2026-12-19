@@ -7,6 +7,8 @@ struct ZedGitPanelView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isCommitExpanded = false
+    @State private var newStashMessage = ""
+    @State private var stashIncludeUntracked = true
 
     private var hasUnstagedOrUntracked: Bool {
         workspace.gitChanges.contains { $0.hasUnstagedChanges || $0.isUntracked }
@@ -36,17 +38,13 @@ struct ZedGitPanelView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         VStack(spacing: 0) {
-            // 1. Top Tabs: Changes | History
+            // 1. Top Tabs: Changes | History | Stash
             HStack(spacing: 0) {
                 panelTabButton(.changes)
-                if themeManager.windowLayoutStyle == .floatingIslands {
-                    Rectangle()
-                        .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
-                        .frame(width: 1)
-                } else {
-                    ChromeHairline(axis: .vertical)
-                }
+                tabDivider
                 panelTabButton(.history)
+                tabDivider
+                panelTabButton(.stash)
             }
             .frame(height: 30)
             .overlay(alignment: .bottom) {
@@ -65,9 +63,11 @@ struct ZedGitPanelView: View {
                 if workspace.gitPanelTab == .changes {
                     changesToolbar
                     changesListArea
-                } else {
+                } else if workspace.gitPanelTab == .history {
                     historyToolbar
                     historyListArea
+                } else {
+                    stashSection
                 }
 
                 branchAndFetchBar
@@ -82,12 +82,26 @@ struct ZedGitPanelView: View {
         }
     }
 
+    private var tabDivider: some View {
+        Group {
+            if themeManager.windowLayoutStyle == .floatingIslands {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(width: 1)
+            } else {
+                ChromeHairline(axis: .vertical)
+            }
+        }
+    }
+
     private func panelTabButton(_ tab: GitPanelTab) -> some View {
         let isActive = workspace.gitPanelTab == tab
         return Button {
             workspace.gitPanelTab = tab
             if tab == .history {
                 workspace.refreshGitMetadata()
+            } else if tab == .stash {
+                workspace.refreshGitStashes()
             }
         } label: {
             Text(tab.localizedTitle)
@@ -268,7 +282,27 @@ struct ZedGitPanelView: View {
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 1) {
-                            ForEach(items) { item in
+                            let conflicts = items.filter(\.isConflicted)
+                            let regular = items.filter { !$0.isConflicted }
+                            if !conflicts.isEmpty && workspace.gitChangeFilter == .all {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                                    Text(L10n("git.section.conflictsFormat", conflicts.count))
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(Color(nsColor: ZedTheme.attribute).opacity(0.10))
+
+                                ForEach(conflicts) { item in
+                                    GitChangedFileRowView(item: item, workspace: workspace)
+                                }
+                            }
+                            ForEach(workspace.gitChangeFilter == .all ? regular : items) { item in
                                 GitChangedFileRowView(item: item, workspace: workspace)
                             }
                         }
@@ -340,22 +374,70 @@ struct ZedGitPanelView: View {
     // MARK: History Toolbar & List
 
     private var historyToolbar: some View {
-        HStack(spacing: 6) {
-            Text(L10n("git.history.recentCommitsFormat", workspace.gitCommitHistory.count))
-                .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
-                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-
-            Spacer()
-
-            Button {
-                workspace.refreshGitMetadata()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.10, minimum: 13)))
+        @Bindable var wf = workspace.gitWorkflow
+        return VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(L10n("git.history.recentCommitsFormat", workspace.gitCommitHistory.count))
+                    .font(themeManager.uiSwiftUIFont(size: compactSize, weight: .medium))
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+
+                Spacer()
+
+                Button {
+                    workspace.toggleHistoryCurrentFileFilter()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 10))
+                        Text(L10n("git.history.currentFile"))
+                            .font(.system(size: 9.5, weight: wf.historyFileFilterPath != nil ? .semibold : .regular))
+                    }
+                    .foregroundColor(Color(nsColor: wf.historyFileFilterPath != nil ? ZedTheme.pillText : ZedTheme.secondaryText))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(wf.historyFileFilterPath != nil ? Color(nsColor: ZedTheme.pillBackground) : Color.clear))
+                }
+                .buttonStyle(.plain)
+                .help(L10n("git.history.currentFileHelp"))
+
+                Button {
+                    workspace.loadGitCommitHistory(reset: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: compactSize, ratio: 1.10, minimum: 13)))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                .buttonStyle(.plain)
+                .help(L10n("git.history.refreshHelp"))
             }
-            .buttonStyle(.plain)
-            .help(L10n("git.history.refreshHelp"))
+
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                TextField(L10n("git.history.searchPlaceholder"), text: $wf.historySearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                    .onSubmit {
+                        workspace.loadGitCommitHistory(reset: true)
+                    }
+                if !wf.historySearchQuery.isEmpty {
+                    Button {
+                        wf.historySearchQuery = ""
+                        workspace.loadGitCommitHistory(reset: true)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .background(Color(nsColor: ZedTheme.background).opacity(0.8))
+            .cornerRadius(5)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -381,12 +463,83 @@ struct ZedGitPanelView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(workspace.gitCommitHistory) { commit in
-                            GitCommitHistoryRowView(commit: commit) {
-                                workspace.openGitCommitDiffInEditor(
-                                    commitHash: commit.hash,
-                                    shortHash: commit.shortHash
+                            VStack(alignment: .leading, spacing: 0) {
+                                GitCommitHistoryRowView(
+                                    commit: commit,
+                                    isExpanded: workspace.gitWorkflow.expandedCommitHash == commit.hash,
+                                    onTap: {
+                                        workspace.openGitCommitDiffInEditor(
+                                            commitHash: commit.hash,
+                                            shortHash: commit.shortHash
+                                        )
+                                    },
+                                    onToggleFiles: {
+                                        workspace.toggleCommitFilesExpansion(for: commit.hash)
+                                    },
+                                    onCopyHash: {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(commit.hash, forType: .string)
+                                    },
+                                    onCopyMessage: {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(commit.subject, forType: .string)
+                                    },
+                                    onCreateBranchHere: {
+                                        workspace.promptCreateBranch(startPoint: commit.hash)
+                                    }
                                 )
+                                if workspace.gitWorkflow.expandedCommitHash == commit.hash,
+                                   let files = workspace.gitWorkflow.commitFilesByHash[commit.hash] {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        ForEach(files) { file in
+                                            Button {
+                                                workspace.openGitCommitDiffInEditor(
+                                                    commitHash: commit.hash,
+                                                    shortHash: commit.shortHash,
+                                                    filePath: file.path
+                                                )
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Text(file.status)
+                                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                        .foregroundColor(Color(nsColor: file.status == "A" ? ZedTheme.string : (file.status == "D" ? ZedTheme.attribute : ZedTheme.function)))
+                                                        .frame(width: 12)
+                                                    Text(file.path)
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                                                        .lineLimit(1)
+                                                        .truncationMode(.head)
+                                                    Spacer()
+                                                }
+                                                .padding(.leading, 24)
+                                                .padding(.trailing, 10)
+                                                .padding(.vertical, 2.5)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.bottom, 4)
+                                }
                             }
+                        }
+                        if workspace.gitWorkflow.historyHasMore {
+                            Button {
+                                workspace.loadGitCommitHistory(reset: false)
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    if workspace.gitWorkflow.isLoadingHistory {
+                                        ProgressView().scaleEffect(0.55)
+                                    }
+                                    Text(L10n("git.history.loadMore"))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.vertical, 4)
@@ -396,6 +549,131 @@ struct ZedGitPanelView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    // MARK: B2 Stash Section
+
+    private var stashSection: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    TextField(L10n("git.stash.messagePlaceholder"), text: $newStashMessage)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4.5)
+                        .background(Color(nsColor: ZedTheme.background))
+                        .cornerRadius(5)
+
+                    Button {
+                        workspace.createGitStash(message: newStashMessage, includeUntracked: stashIncludeUntracked)
+                        newStashMessage = ""
+                    } label: {
+                        Text(L10n("git.stash.save"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(workspace.isGitOperationInProgress)
+                }
+
+                HStack {
+                    Toggle(isOn: $stashIncludeUntracked) {
+                        Text(L10n("git.stash.includeUntracked"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    }
+                    .toggleStyle(.checkbox)
+                    Spacer()
+                    Button {
+                        workspace.refreshGitStashes()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(8)
+            .overlay(alignment: .bottom) { ChromeHairline(opacity: 0.5) }
+
+            if workspace.gitWorkflow.stashes.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(L10n("git.stash.empty"))
+                        .font(themeManager.uiSwiftUIFont(size: uiSize))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(workspace.gitWorkflow.stashes) { stash in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(stash.refName)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                                    Spacer()
+                                    Text(stash.relativeDate)
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                }
+                                Text(stash.subject)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    stashMiniBtn(L10n("git.action.viewDiff")) {
+                                        workspace.openGitStashDiff(stash)
+                                    }
+                                    stashMiniBtn(L10n("git.stash.apply")) {
+                                        workspace.applyGitStash(stash, pop: false)
+                                    }
+                                    stashMiniBtn(L10n("git.stash.pop")) {
+                                        workspace.applyGitStash(stash, pop: true)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        workspace.dropGitStash(stash)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.background).opacity(0.45)))
+                            .padding(.horizontal, 6)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func stashMiniBtn(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.hoverBackground)))
+        }
+        .buttonStyle(.plain)
+        .disabled(workspace.isGitOperationInProgress)
     }
 
     // MARK: Branch & Fetch Bar
@@ -928,7 +1206,12 @@ private struct GitChangedFileRowView: View {
 
 private struct GitCommitHistoryRowView: View {
     let commit: GitCommitLogItem
+    let isExpanded: Bool
     let onTap: () -> Void
+    let onToggleFiles: () -> Void
+    let onCopyHash: () -> Void
+    let onCopyMessage: () -> Void
+    let onCreateBranchHere: () -> Void
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
 
@@ -937,49 +1220,71 @@ private struct GitCommitHistoryRowView: View {
         let uiSize = themeManager.uiFontSize
         let metaSize = max(9.5, uiSize - 2)
         let badgeSize = max(9, uiSize - 2.5)
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(commit.subject)
-                    .font(themeManager.uiSwiftUIFont(size: uiSize, weight: .medium))
-                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                HStack(spacing: 6) {
-                    Text(commit.shortHash)
-                        .font(.system(size: badgeSize, weight: .semibold, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.pillText))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color(nsColor: ZedTheme.pillBackground))
-                        )
-
-                    Text(commit.author)
-                        .font(themeManager.uiSwiftUIFont(size: metaSize))
-                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    Text(commit.relativeDate)
-                        .font(themeManager.uiSwiftUIFont(size: metaSize))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .lineLimit(1)
-                }
+        HStack(alignment: .top, spacing: 4) {
+            Button(action: onToggleFiles) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .frame(width: 12, height: 16)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear)
-                    .padding(.horizontal, 4)
-            )
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+
+            Button(action: onTap) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(commit.subject)
+                        .font(themeManager.uiSwiftUIFont(size: uiSize, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    HStack(spacing: 6) {
+                        Text(commit.shortHash)
+                            .font(.system(size: badgeSize, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(Color(nsColor: ZedTheme.pillBackground))
+                            )
+
+                        Text(commit.author)
+                            .font(themeManager.uiSwiftUIFont(size: metaSize))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        Text(commit.relativeDate)
+                            .font(themeManager.uiSwiftUIFont(size: metaSize))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear)
+                .padding(.horizontal, 4)
+        )
         .onHover { isHovered = $0 }
+        .contextMenu {
+            Button(L10n("git.action.viewDiff"), action: onTap)
+            Button(L10n("git.history.toggleFiles"), action: onToggleFiles)
+            Divider()
+            Button(L10n("git.history.copyHash"), action: onCopyHash)
+            Button(L10n("git.history.copyMessage"), action: onCopyMessage)
+            Divider()
+            Button(L10n("git.branch.createFromCommit"), action: onCreateBranchHere)
+        }
     }
 }
 

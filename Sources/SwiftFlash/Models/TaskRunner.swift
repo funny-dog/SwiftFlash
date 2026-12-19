@@ -6,6 +6,7 @@ enum ProjectTaskKind: String, Equatable, Sendable {
     case run
     case test
     case build
+    case custom
 }
 
 struct ProjectTask: Identifiable, Equatable, Sendable {
@@ -14,6 +15,12 @@ struct ProjectTask: Identifiable, Equatable, Sendable {
     let command: String
     let kind: ProjectTaskKind
     let sourceLabel: String
+    var executable: String? = nil
+    var arguments: [String] = []
+    var cwd: URL? = nil
+    var env: [String: String] = [:]
+    var usesShell: Bool = true
+    var isCustom: Bool = false
 }
 
 struct SwiftPMTargetInfo: Equatable, Sendable {
@@ -409,55 +416,89 @@ enum OutputLocationParser {
 
     private static let patterns: [PatternEntry] = {
         var list: [PatternEntry] = []
-        // 1. Python traceback: File "/path/foo.py", line 42
+        // 1. Python traceback: File "/path with spaces/中文.py", line 42
         if let r = try? NSRegularExpression(pattern: #"File "([^"]+)", line (\d+)"#) {
             list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: nil))
         }
-        // 2. Rust arrow: --> src/main.rs:12:5
-        if let r = try? NSRegularExpression(pattern: #"-->\s*([^\s:]+):(\d+):(\d+)"#) {
+        // 2. Node.js stack frame: at foo (/path/to/file.js:12:5) or at /path/to/file.ts:12:5
+        if let r = try? NSRegularExpression(pattern: #"\(([^()]+):(\d+):(\d+)\)"#) {
             list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: 3))
         }
-        // 3. TypeScript/MSBuild: src/app.ts(12,5)
-        if let r = try? NSRegularExpression(pattern: #"([^\s(:]+)\((\d+),(\d+)\)"#) {
+        // 3. Rust arrow: --> src/my file.rs:12:5
+        if let r = try? NSRegularExpression(pattern: #"-->\s*(.+?):(\d+):(\d+)"#) {
             list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: 3))
         }
-        // 4. Generic path:line:col or path:line (Swift, Clang, Go, Jest, etc.)
-        if let r = try? NSRegularExpression(pattern: #"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?"#) {
+        // 4. TypeScript/MSBuild: src/my app.ts(12,5)
+        if let r = try? NSRegularExpression(pattern: #"([^\(]+?)\((\d+),(\d+)\)"#) {
+            list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: 3))
+        }
+        // 5. Generic path:line:col or path:line (supports spaces, CJK, and colons inside paths via lazy right-anchored match)
+        if let r = try? NSRegularExpression(pattern: #"(?:^|\s)((?:/|\./|[A-Za-z0-9_\p{Han}]).*?):(\d+)(?::(\d+))?(?::|\s|$)"#) {
+            list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: 3))
+        }
+        // 6. Strict compact path fallback
+        if let r = try? NSRegularExpression(pattern: #"([A-Za-z0-9_./\-\p{Han}]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?"#) {
             list.append(PatternEntry(regex: r, fileGroup: 1, lineGroup: 2, colGroup: 3))
         }
         return list
     }()
 
     static func parseLocation(from rawLine: String, workspaceRoot: URL) -> ParsedOutputLocation? {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = TaskOutputTextSanitizer.stripANSI(rawLine)
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let nsLine = trimmed as NSString
         let fullRange = NSRange(location: 0, length: nsLine.length)
 
         for entry in patterns {
-            guard let match = entry.regex.firstMatch(in: trimmed, range: fullRange) else { continue }
-            let rawPath = nsLine.substring(with: match.range(at: entry.fileGroup))
-            let lineStr = nsLine.substring(with: match.range(at: entry.lineGroup))
-            guard let lineNum = Int(lineStr), lineNum > 0 else { continue }
+            let matches = entry.regex.matches(in: trimmed, range: fullRange)
+            for match in matches {
+                let rawPath = nsLine.substring(with: match.range(at: entry.fileGroup)).trimmingCharacters(in: .whitespaces)
+                guard !rawPath.isEmpty else { continue }
+                let lineStr = nsLine.substring(with: match.range(at: entry.lineGroup))
+                guard let lineNum = Int(lineStr), lineNum > 0 else { continue }
 
-            var colNum: Int? = nil
-            if let cGroup = entry.colGroup,
-               cGroup < match.numberOfRanges,
-               match.range(at: cGroup).location != NSNotFound {
-                colNum = Int(nsLine.substring(with: match.range(at: cGroup)))
-            }
+                var colNum: Int? = nil
+                if let cGroup = entry.colGroup,
+                   cGroup < match.numberOfRanges,
+                   match.range(at: cGroup).location != NSNotFound {
+                    colNum = Int(nsLine.substring(with: match.range(at: cGroup)))
+                }
 
-            let candidateURL: URL
-            if rawPath.hasPrefix("/") {
-                candidateURL = URL(fileURLWithPath: rawPath).standardized
-            } else {
-                candidateURL = workspaceRoot.appendingPathComponent(rawPath).standardized
-            }
-            if FileManager.default.fileExists(atPath: candidateURL.path) {
-                return ParsedOutputLocation(url: candidateURL, line: lineNum, column: colNum)
+                // Try candidate as-is and progressively trimmed left prefixes (handles "error: path:1:2" or prose prefixes).
+                let candidates = candidatePaths(from: rawPath)
+                for candidate in candidates {
+                    let candidateURL: URL
+                    if candidate.hasPrefix("/") {
+                        candidateURL = URL(fileURLWithPath: candidate).standardized
+                    } else {
+                        candidateURL = workspaceRoot.appendingPathComponent(candidate).standardized
+                    }
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDir), !isDir.boolValue {
+                        return ParsedOutputLocation(url: candidateURL, line: lineNum, column: colNum)
+                    }
+                }
             }
         }
         return nil
+    }
+
+    private static func candidatePaths(from raw: String) -> [String] {
+        var list = [raw]
+        if let slashIdx = raw.firstIndex(of: "/") {
+            let fromSlash = String(raw[slashIdx...])
+            if fromSlash != raw {
+                list.append(fromSlash)
+            }
+        }
+        let parts = raw.split(separator: " ").map(String.init)
+        if parts.count > 1 {
+            for start in 1..<parts.count {
+                list.append(parts[start...].joined(separator: " "))
+            }
+        }
+        return list
     }
 }
 
@@ -467,18 +508,45 @@ struct TaskOutputLine: Identifiable, Equatable, Sendable {
     let id = UUID()
     let text: String
     let isError: Bool
+    let severity: TaskOutputSeverity
     let location: ParsedOutputLocation?
+
+    init(
+        text: String,
+        isError: Bool,
+        severity: TaskOutputSeverity? = nil,
+        location: ParsedOutputLocation?
+    ) {
+        self.text = text
+        self.isError = isError
+        self.severity = severity ?? TaskOutputTextSanitizer.classifySeverity(text: text, isStderr: isError)
+        self.location = location
+    }
 }
 
 @MainActor
 final class TaskRunnerState: ObservableObject {
+    static let maxOutputLines = 2500
+
     @Published var detectedTasks: [ProjectTask] = []
     @Published var selectedTaskID: String?
+    @Published var defaultRunTaskID: String?
+    @Published var defaultTestTaskID: String?
+    @Published var lastRunTask: ProjectTask?
+    @Published var configErrors: [String] = []
     @Published var isRunning: Bool = false
     @Published var activeTaskName: String = ""
+    @Published var activeTaskCwd: String = ""
+    @Published var activeTaskStartTime: Date? = nil
     @Published var lastExitCode: Int32?
     @Published var outputLines: [TaskOutputLine] = []
+    @Published var isOutputTruncated: Bool = false
+    @Published var autoScrollEnabled: Bool = true
+    @Published var outputSearchQuery: String = ""
     @Published private(set) var outputRevision: Int = 0
+
+    var onTaskDiagnosticDetected: ((ParsedOutputLocation, String, LSPDiagnosticSeverity) -> Void)?
+    var onClearTaskDiagnostics: (() -> Void)?
 
     private var activeProcess: Process?
     private var activeRunToken: UUID?
@@ -495,7 +563,7 @@ final class TaskRunnerState: ObservableObject {
         return detectedTasks.first
     }
 
-    func refreshTasks(in rootURL: URL, activeFileURL: URL?, hasWorkspaceOpen: Bool) {
+    func refreshTasks(in rootURL: URL, activeFileURL: URL?, hasWorkspaceOpen: Bool, userDefaults: UserDefaults = .standard) {
         guard hasWorkspaceOpen else {
             swiftPMDumpTask?.cancel()
             swiftPMDumpTask = nil
@@ -503,7 +571,10 @@ final class TaskRunnerState: ObservableObject {
             activeRefreshRootKey = ""
             activeRefreshFilePath = nil
             detectedTasks = []
+            configErrors = []
             selectedTaskID = nil
+            defaultRunTaskID = nil
+            defaultTestTaskID = nil
             return
         }
         let rootKey = rootURL.standardized.path
@@ -512,19 +583,26 @@ final class TaskRunnerState: ObservableObject {
             swiftPMDumpTask?.cancel()
             swiftPMDumpTask = nil
             swiftPMDumpGeneration &+= 1
+            defaultRunTaskID = ProjectTaskPreferencesStore.loadDefaultRunTaskID(for: rootURL, userDefaults: userDefaults)
+            defaultTestTaskID = ProjectTaskPreferencesStore.loadDefaultTestTaskID(for: rootURL, userDefaults: userDefaults)
         }
         activeRefreshRootKey = rootKey
         activeRefreshFilePath = filePath
 
         let cachedTargets = swiftPMTargetsCache[rootKey] ?? []
-        let tasks = ProjectTaskDetector.detectTasks(
+        let autoTasks = ProjectTaskDetector.detectTasks(
             in: rootURL,
             activeFileURL: activeFileURL,
             swiftPMTargets: cachedTargets
         )
+        let customResult = CustomTaskLoader.loadCustomTasks(in: rootURL, activeFileURL: activeFileURL)
+        configErrors = customResult.errors
+        let tasks = customResult.tasks + autoTasks
         detectedTasks = tasks
         if let current = selectedTaskID, tasks.contains(where: { $0.id == current }) {
             // Keep existing selection
+        } else if let defRun = defaultRunTaskID, tasks.contains(where: { $0.id == defRun }) {
+            selectedTaskID = defRun
         } else {
             selectedTaskID = tasks.first(where: { $0.kind == .run })?.id ?? tasks.first?.id
         }
@@ -546,11 +624,14 @@ final class TaskRunnerState: ObservableObject {
                     self.swiftPMTargetsCache[rootKey] = dumped
                     guard !dumped.isEmpty else { return }
                     let currentFileURL = self.activeRefreshFilePath.map { URL(fileURLWithPath: $0).standardized } ?? capturedFile
-                    let merged = ProjectTaskDetector.detectTasks(
+                    let autoMerged = ProjectTaskDetector.detectTasks(
                         in: capturedRoot,
                         activeFileURL: currentFileURL,
                         swiftPMTargets: dumped
                     )
+                    let customLatest = CustomTaskLoader.loadCustomTasks(in: capturedRoot, activeFileURL: currentFileURL)
+                    self.configErrors = customLatest.errors
+                    let merged = customLatest.tasks + autoMerged
                     self.detectedTasks = merged
                     if let current = self.selectedTaskID, merged.contains(where: { $0.id == current }) {
                         return
@@ -561,18 +642,39 @@ final class TaskRunnerState: ObservableObject {
         }
     }
 
+    func setDefaultTask(_ task: ProjectTask, forKind kind: ProjectTaskKind, in rootURL: URL, userDefaults: UserDefaults = .standard) {
+        if kind == .run {
+            defaultRunTaskID = task.id
+            selectedTaskID = task.id
+            ProjectTaskPreferencesStore.saveDefaultRunTaskID(task.id, for: rootURL, userDefaults: userDefaults)
+        } else if kind == .test {
+            defaultTestTaskID = task.id
+            ProjectTaskPreferencesStore.saveDefaultTestTaskID(task.id, for: rootURL, userDefaults: userDefaults)
+        }
+    }
+
     @discardableResult
     func runDefault(kind: ProjectTaskKind, in workspaceRoot: URL, activeFileURL: URL?) -> Bool {
         _ = activeFileURL
         switch kind {
         case .test:
-            // Strict test semantics: never fall back to a regular script/run/build task.
+            if let defTest = defaultTestTaskID,
+               let match = detectedTasks.first(where: { $0.id == defTest }) {
+                run(task: match, in: workspaceRoot)
+                return true
+            }
             guard let match = detectedTasks.first(where: { $0.kind == .test }) else {
                 return false
             }
             run(task: match, in: workspaceRoot)
             return true
         case .run:
+            if let defRun = defaultRunTaskID,
+               let match = detectedTasks.first(where: { $0.id == defRun }) {
+                selectedTaskID = match.id
+                run(task: match, in: workspaceRoot)
+                return true
+            }
             if let selected = selectedTask {
                 run(task: selected, in: workspaceRoot)
                 return true
@@ -589,7 +691,19 @@ final class TaskRunnerState: ObservableObject {
             }
             run(task: match, in: workspaceRoot)
             return true
+        case .custom:
+            guard let match = detectedTasks.first(where: { $0.kind == .custom }) else {
+                return false
+            }
+            run(task: match, in: workspaceRoot)
+            return true
         }
+    }
+
+    func rerunLastTask(in workspaceRoot: URL) -> Bool {
+        guard let task = lastRunTask ?? selectedTask else { return false }
+        run(task: task, in: workspaceRoot)
+        return true
     }
 
     func run(task: ProjectTask, in workspaceRoot: URL) {
@@ -600,22 +714,45 @@ final class TaskRunnerState: ObservableObject {
         let runToken = UUID()
         activeRunToken = runToken
         selectedTaskID = task.id
+        lastRunTask = task
         isRunning = true
+        isOutputTruncated = false
         activeTaskName = task.name
+        let effectiveCwd = (task.cwd ?? workspaceRoot).standardized
+        activeTaskCwd = effectiveCwd.path
+        activeTaskStartTime = Date()
         lastExitCode = nil
+        onClearTaskDiagnostics?()
         outputLines = [
-            TaskOutputLine(text: "$ \(task.command)", isError: false, location: nil)
+            TaskOutputLine(text: "$ \(task.command)", isError: false, severity: .stdout, location: nil)
         ]
         outputRevision &+= 1
 
-        let root = workspaceRoot
+        let root = effectiveCwd
+        let capturedTask = task
         Task.detached(priority: .userInitiated) { [weak self] in
             let weakSelf = self
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            proc.arguments = ["-l", "-c", task.command]
+            if capturedTask.usesShell {
+                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                proc.arguments = ["-l", "-c", capturedTask.command]
+            } else {
+                let rawExec = capturedTask.executable ?? capturedTask.command
+                let execPath: String
+                if rawExec.hasPrefix("/") {
+                    execPath = rawExec
+                } else {
+                    execPath = LSPManager.findExecutableInCommonPaths(rawExec) ?? "/usr/bin/env"
+                }
+                proc.executableURL = URL(fileURLWithPath: execPath)
+                if execPath == "/usr/bin/env" && !rawExec.hasPrefix("/") {
+                    proc.arguments = [rawExec] + capturedTask.arguments
+                } else {
+                    proc.arguments = capturedTask.arguments
+                }
+            }
             proc.currentDirectoryURL = root
-            proc.environment = ToolchainEnvironment.augmentedEnvironment()
+            proc.environment = ToolchainEnvironment.augmentedEnvironment(extraVariables: capturedTask.env)
 
             let outPipe = Pipe()
             let errPipe = Pipe()
@@ -635,11 +772,13 @@ final class TaskRunnerState: ObservableObject {
                     let rawLines = isError ? errDecoder.append(data) : outDecoder.append(data)
                     lock.unlock()
                     guard !rawLines.isEmpty else { return }
-                    let parsed = rawLines.map { line in
-                        TaskOutputLine(
-                            text: line,
+                    let parsed = rawLines.map { raw in
+                        let clean = TaskOutputTextSanitizer.stripANSI(raw)
+                        return TaskOutputLine(
+                            text: clean,
                             isError: isError,
-                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                            severity: TaskOutputTextSanitizer.classifySeverity(text: clean, isStderr: isError),
+                            location: OutputLocationParser.parseLocation(from: clean, workspaceRoot: root)
                         )
                     }
                     lock.lock()
@@ -670,18 +809,22 @@ final class TaskRunnerState: ObservableObject {
                     flushScheduled = false
                     lock.unlock()
 
-                    for line in outTail {
+                    for raw in outTail {
+                        let clean = TaskOutputTextSanitizer.stripANSI(raw)
                         batch.append(TaskOutputLine(
-                            text: line,
+                            text: clean,
                             isError: false,
-                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                            severity: TaskOutputTextSanitizer.classifySeverity(text: clean, isStderr: false),
+                            location: OutputLocationParser.parseLocation(from: clean, workspaceRoot: root)
                         ))
                     }
-                    for line in errTail {
+                    for raw in errTail {
+                        let clean = TaskOutputTextSanitizer.stripANSI(raw)
                         batch.append(TaskOutputLine(
-                            text: line,
+                            text: clean,
                             isError: true,
-                            location: OutputLocationParser.parseLocation(from: line, workspaceRoot: root)
+                            severity: TaskOutputTextSanitizer.classifySeverity(text: clean, isStderr: true),
+                            location: OutputLocationParser.parseLocation(from: clean, workspaceRoot: root)
                         ))
                     }
                     return batch
@@ -797,7 +940,9 @@ final class TaskRunnerState: ObservableObject {
 
     func clear() {
         outputLines.removeAll()
+        isOutputTruncated = false
         lastExitCode = nil
+        onClearTaskDiagnostics?()
         outputRevision &+= 1
     }
 
@@ -858,9 +1003,15 @@ final class TaskRunnerState: ObservableObject {
 
     private func appendLines(_ newLines: [TaskOutputLine], for runToken: UUID) {
         guard activeRunToken == runToken, !newLines.isEmpty else { return }
+        for line in newLines {
+            if let loc = line.location, (line.severity == .error || line.severity == .warning) {
+                onTaskDiagnosticDetected?(loc, line.text, line.severity == .error ? .error : .warning)
+            }
+        }
         outputLines.append(contentsOf: newLines)
-        if outputLines.count > 2500 {
-            outputLines.removeFirst(outputLines.count - 2500)
+        if outputLines.count > Self.maxOutputLines {
+            outputLines.removeFirst(outputLines.count - Self.maxOutputLines)
+            isOutputTruncated = true
         }
         outputRevision &+= 1
     }

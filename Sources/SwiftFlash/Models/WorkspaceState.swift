@@ -33,6 +33,17 @@ final class GlobalSearchState {
     var searchRegexError: String? = nil
     var isResultTruncated: Bool = false
     var lastCompletedSearch: CompletedGlobalSearchSignature? = nil
+    // Phase 3 additions
+    var searchScope: WorkspaceSearchScope = .workspace
+    var respectGitIgnore: Bool = true
+    var includeHidden: Bool = false
+    var includeExcluded: Bool = false
+    var status: WorkspaceSearchStatus = .idle
+    var selectedMatchID: UUID? = nil
+    var historyEntries: [WorkspaceSearchHistoryEntry] = []
+    var activeReplacePlan: ReplacePreviewPlan? = nil
+    var isReplacePreviewVisible: Bool = false
+    var lastReplaceReport: ReplaceExecutionReport? = nil
 
     var totalOccurrenceCount: Int {
         searchResults.reduce(0) { $0 + max(1, $1.matchCount) }
@@ -56,6 +67,10 @@ struct EditorPaneHandlers {
     var focusEditor: (() -> Void)?
     var requestCompletion: (() -> Void)?
     var goToDefinition: (() -> Void)?
+    var goToDeclaration: (() -> Void)?
+    var goToTypeDefinition: (() -> Void)?
+    var goToImplementation: (() -> Void)?
+    var peekDefinition: (() -> Void)?
     var findReferences: (() -> Void)?
     var showHover: (() -> Void)?
     var formatDocument: (() -> Void)?
@@ -72,6 +87,7 @@ struct EditorPaneHandlers {
     var syncBufferExternally: ((UUID, String) -> Void)?
     var showDiagnosticPopover: ((LSPDiagnostic) -> Void)?
     var requestCodeActions: (() -> Void)?
+    var requestCodeActionsForDiagnostic: ((LSPDiagnostic) -> Void)?
     var requestRename: (() -> Void)?
     var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
     var runTestAtCursor: (() -> Void)?
@@ -104,6 +120,7 @@ final class WorkspaceState: ObservableObject {
     @Published var revealRequest = UUID()
     var cutChangeCount: Int?
     var onOpenTerminalAt: ((URL) -> Void)?
+    var onRunCommandInTerminal: ((String, URL) -> Void)?
     @Published var rootItems: [FileItem] = []
     @Published var allWorkspaceFiles: [URL] = []
     @Published var openTabs: [EditorTab] = []
@@ -140,6 +157,7 @@ final class WorkspaceState: ObservableObject {
     @Published var gitPanelTab: GitPanelTab = .changes
     @Published var gitChangeFilter: GitChangeFilter = .all
     let gitDraft = GitDraftState()
+    let gitWorkflow = GitWorkflowState()
     var gitCommitActionMode: GitCommitActionMode {
         get { gitDraft.commitActionMode }
         set { gitDraft.commitActionMode = newValue }
@@ -228,6 +246,14 @@ final class WorkspaceState: ObservableObject {
 
     // Non-published per-tab scroll/selection cache (0 redraws while scrolling or moving caret)
     var configCache = EditorConfigCache()
+    var projectSettingsCache = ProjectSettingsCache()
+    var onQuerySidebarWidth: (() -> Double?)?
+    var onApplySidebarWidth: ((Double) -> Void)?
+    var onQueryBottomPanelHeight: (() -> Double?)?
+    var onApplyBottomPanelHeight: ((Double) -> Void)?
+    var onExportTerminalLayout: (() -> PersistedTerminalLayout?)?
+    var onRestoreTerminalLayout: ((PersistedTerminalLayout) -> Void)?
+    var onOpenProjectInNewWindowRequested: ((URL) -> Void)?
     var closedFiles: [String: [ClosedFile]] = [:]
     var tabHistory: [UUID] = []
     var cyclingTabs: [UUID] = []
@@ -250,13 +276,17 @@ final class WorkspaceState: ObservableObject {
     @Published var bottomPanelTab: BottomPanelTab = .terminal
     @Published var preferredSettingsSection: SettingsSection = .appearance
     @Published var diagnosticsByFile: [String: [LSPDiagnostic]] = [:]
+    private var latestDiagnosticSessionByFile: [String: UUID] = [:]
 
-    // LSP References & Document Symbols
+    // LSP References, Document Symbols & Phase 4 Refactor/Navigation Sheets
     @Published var referenceResults: [WorkspaceReferenceEntry] = []
     @Published var referenceTargetTitle: String = ""
     @Published var isLoadingReferences: Bool = false
     @Published var activeDocumentSymbols: [LSPDocumentSymbol] = []
     @Published var currentBreadcrumbSymbol: LSPDocumentSymbol?
+    @Published var pendingRefactorPlan: RefactorPreviewPlan?
+    @Published var activeLocationPicker: MultiLocationPickerState?
+    @Published var activeNavigationOrigin: (pane: EditorPane, line: Int, column: Int)?
 
     // Split-aware Editor Pane Handlers
     private var paneHandlers: [EditorPane: EditorPaneHandlers] = [:]
@@ -281,6 +311,22 @@ final class WorkspaceState: ObservableObject {
     var onGoToDefinitionAction: (() -> Void)? {
         get { activePaneHandlers?.goToDefinition }
         set { setLegacyHandler(\.goToDefinition, newValue) }
+    }
+    var onGoToDeclarationAction: (() -> Void)? {
+        get { activePaneHandlers?.goToDeclaration }
+        set { setLegacyHandler(\.goToDeclaration, newValue) }
+    }
+    var onGoToTypeDefinitionAction: (() -> Void)? {
+        get { activePaneHandlers?.goToTypeDefinition }
+        set { setLegacyHandler(\.goToTypeDefinition, newValue) }
+    }
+    var onGoToImplementationAction: (() -> Void)? {
+        get { activePaneHandlers?.goToImplementation }
+        set { setLegacyHandler(\.goToImplementation, newValue) }
+    }
+    var onPeekDefinitionAction: (() -> Void)? {
+        get { activePaneHandlers?.peekDefinition }
+        set { setLegacyHandler(\.peekDefinition, newValue) }
     }
     var onFindReferencesAction: (() -> Void)? {
         get { activePaneHandlers?.findReferences }
@@ -351,6 +397,10 @@ final class WorkspaceState: ObservableObject {
     var onRequestCodeActionsAction: (() -> Void)? {
         get { activePaneHandlers?.requestCodeActions }
         set { setLegacyHandler(\.requestCodeActions, newValue) }
+    }
+    var onRequestCodeActionsForDiagnosticAction: ((LSPDiagnostic) -> Void)? {
+        get { activePaneHandlers?.requestCodeActionsForDiagnostic }
+        set { setLegacyHandler(\.requestCodeActionsForDiagnostic, newValue) }
     }
     var onRequestRenameAction: (() -> Void)? {
         get { activePaneHandlers?.requestRename }
@@ -509,11 +559,22 @@ final class WorkspaceState: ObservableObject {
                       let url = note.userInfo?["url"] as? URL,
                       let diagnostics = note.userInfo?["diagnostics"] as? [LSPDiagnostic] else { return }
                 let incomingRoot = (note.userInfo?["workspaceRoot"] as? URL)?.standardized
+                let incomingSession = note.userInfo?["sessionID"] as? UUID
                 let key = url.standardized.path
                 let matchesWorkspace = (incomingRoot == nil) || (incomingRoot?.path == self.rootURL.standardized.path)
                 let isOpenHere = self.openTabs.contains { $0.url?.standardized.path == key }
                 guard matchesWorkspace || isOpenHere else { return }
 
+                if let incomingSession {
+                    if diagnostics.isEmpty {
+                        if let existingSession = self.latestDiagnosticSessionByFile[key], existingSession != incomingSession {
+                            return
+                        }
+                        self.latestDiagnosticSessionByFile.removeValue(forKey: key)
+                    } else {
+                        self.latestDiagnosticSessionByFile[key] = incomingSession
+                    }
+                }
                 if diagnostics.isEmpty {
                     self.diagnosticsByFile.removeValue(forKey: key)
                 } else {
@@ -625,6 +686,13 @@ final class WorkspaceState: ObservableObject {
 
         if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.editorconfig") }) || (batch.structureChanged && configCache.hasChanges) {
             refreshEditingRules()
+        }
+        if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/settings.json") }) || (batch.structureChanged && projectSettingsCache.hasDiskChange(for: rootURL)) {
+            reloadProjectSettings()
+            reloadWorkspace(refreshGit: false)
+        }
+        if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/tasks.json") }) {
+            refreshTasksForCurrentContext()
         }
         if batch.structureChanged {
             reloadWorkspace(refreshGit: false)
@@ -1138,6 +1206,7 @@ final class WorkspaceState: ObservableObject {
                 pinned: tab.isPinned ? true : nil
             )
         }
+        let expandedPaths = Array(Self.collectExpandedPaths(from: rootItems)).sorted()
         let session = PersistedProjectSession(
             projectPath: rootURL.standardized.path,
             openTabs: records,
@@ -1148,7 +1217,13 @@ final class WorkspaceState: ObservableObject {
             isTerminalVisible: isTerminalVisible,
             sidebarModeRaw: sidebarMode.rawValue,
             bottomPanelTabRaw: bottomPanelTab.rawValue,
-            updatedAt: Date().timeIntervalSince1970
+            updatedAt: Date().timeIntervalSince1970,
+            sidebarWidth: onQuerySidebarWidth?(),
+            bottomPanelHeight: onQueryBottomPanelHeight?(),
+            expandedFolderPaths: expandedPaths,
+            lastRunTaskID: taskRunner.defaultRunTaskID ?? taskRunner.lastRunTask?.id,
+            lastTestTaskID: taskRunner.defaultTestTaskID,
+            terminalLayout: onExportTerminalLayout?()
         )
         SessionPersistence.saveSession(session, userDefaults: userDefaults)
     }
@@ -1167,6 +1242,25 @@ final class WorkspaceState: ObservableObject {
         }
         isSidebarVisible = persisted.isSidebarVisible
         isTerminalVisible = persisted.isTerminalVisible
+        if let sw = persisted.sidebarWidth, sw >= 160 && sw <= 600 {
+            onApplySidebarWidth?(sw)
+        }
+        if let bh = persisted.bottomPanelHeight, bh >= 100 && bh <= 700 {
+            onApplyBottomPanelHeight?(bh)
+        }
+        if let expanded = persisted.expandedFolderPaths, !expanded.isEmpty {
+            Self.restoreExpandedPaths(Set(expanded), in: rootItems)
+        }
+        if let lastRun = persisted.lastRunTaskID {
+            taskRunner.defaultRunTaskID = lastRun
+            taskRunner.selectedTaskID = lastRun
+        }
+        if let lastTest = persisted.lastTestTaskID {
+            taskRunner.defaultTestTaskID = lastTest
+        }
+        if let termLayout = persisted.terminalLayout {
+            onRestoreTerminalLayout?(termLayout)
+        }
 
         var restoredTabs: [EditorTab] = []
         var restoredViewStates: [UUID: TabViewState] = [:]
@@ -1354,6 +1448,7 @@ final class WorkspaceState: ObservableObject {
                 }
             }
             diagnosticsByFile.removeAll()
+            latestDiagnosticSessionByFile.removeAll()
             referenceResults.removeAll()
             referenceTargetTitle = ""
             activeDocumentSymbols = []
@@ -1390,6 +1485,7 @@ final class WorkspaceState: ObservableObject {
             tabHistory.removeAll()
             cyclingTabs.removeAll()
             configCache = EditorConfigCache()
+            projectSettingsCache.invalidate()
             rootURL = target
             if isProductionDefaults {
                 LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
@@ -1535,7 +1631,7 @@ final class WorkspaceState: ObservableObject {
             }
         }
 
-        let rootItem = FileItem(url: rootURL, isDirectory: true, filter: preferences.filter)
+        let rootItem = FileItem(url: rootURL, isDirectory: true, filter: effectiveExplorerFilter)
         rootItem.loadChildrenIfNeeded()
         let newItems = rootItem.children ?? []
 
@@ -1595,7 +1691,7 @@ final class WorkspaceState: ObservableObject {
     func rebuildFileIndex() {
         fileIndexTask?.cancel()
         let root = rootURL
-        let filter = preferences.filter
+        let filter = effectiveExplorerFilter
         fileIndexTask = Task.detached(priority: .utility) {
             let indexed = Self.scanAllFiles(under: root, limit: 8000, filter: filter)
             guard !Task.isCancelled else { return }
@@ -2116,85 +2212,241 @@ final class WorkspaceState: ObservableObject {
         return targetEntry
     }
 
-    /// Applies an LSP `WorkspaceEdit` across open tabs (preserving editor Undo where mounted)
-    /// and unopened files on disk (preserving original file encoding).
+    /// Applies an LSP `WorkspaceEdit` through full preflight validation, UTF-16 safety checks,
+    /// workspace/symlink boundary checks, and safe per-file atomic execution.
     @discardableResult
     func applyWorkspaceEdit(_ edit: LSPWorkspaceEdit, description: String? = nil) -> Int {
         guard !edit.isEmpty else { return 0 }
-        let resolvedWorkspaceRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let workspacePrefix = resolvedWorkspaceRoot == "/" ? "/" : resolvedWorkspaceRoot + "/"
-        var touchedFiles = 0
+        let title = description ?? L10n("lsp.refactor.title")
+        switch preflightWorkspaceEdit(edit, title: title) {
+        case .success(let plan):
+            let report = executeRefactorPlan(plan)
+            return report.modifiedFiles.count
+        case .failure(let error):
+            statusMessage = error.localizedDescription
+            return 0
+        }
+    }
 
-        for (uri, edits) in edit.changesByURI where !edits.isEmpty {
-            guard let rawURL = URL(string: uri)?.standardized, rawURL.isFileURL else { continue }
-            let url = rawURL.resolvingSymlinksInPath().standardizedFileURL
-            let targetPath = rawURL.path
-            // Block untrusted workspace/applyEdit writes outside the active workspace directory.
-            guard url.path.hasPrefix(workspacePrefix) else { continue }
+    /// Unified navigation entrypoint supporting Definition, Declaration, Type Definition,
+    /// Implementation, and Peek Definition. Single result jumps directly (unless peeking);
+    /// multiple results present a filterable preview picker without polluting history.
+    func navigate(
+        kind: LSPNavigationKind,
+        isPeek: Bool,
+        from tab: EditorTab,
+        line: Int,
+        character: Int,
+        originatingPane: EditorPane
+    ) {
+        guard let fileURL = tab.url else { return }
+        let content = tab.content
+        let language = tab.language
+        let root = rootURL
+        let originLine = line + 1
+        let originCol = character + 1
+        activeNavigationOrigin = (originatingPane, originLine, originCol)
 
-            if let tabIdx = openTabs.firstIndex(where: {
-                $0.url?.standardized.path == targetPath || $0.url?.resolvingSymlinksInPath().standardized.path == url.path
-            }) {
-                let tab = openTabs[tabIdx]
-                // Prefer applying through a mounted editor view so the edit is undoable with Cmd+Z.
-                var appliedInEditor = false
-                for pane in [focusedEditorPane, focusedEditorPane == .primary ? .secondary : .primary] {
-                    if let applyHandler = handlers(for: pane)?.applyTextEdits,
-                       applyHandler(tab.id, edits) {
-                        appliedInEditor = true
+        var openBuffersByPath: [String: String] = [:]
+        for openTab in openTabs {
+            if let openURL = openTab.url {
+                openBuffersByPath[openURL.standardized.path] = openTab.content
+            }
+        }
+        let bufferSnapshot = openBuffersByPath
+
+        Task { [weak self] in
+            let scoped = await LSPManager.shared.requestNavigation(
+                kind: kind,
+                url: fileURL,
+                language: language,
+                content: content,
+                line: line,
+                character: character,
+                workspaceRoot: root
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard let scoped else {
+                    self.statusMessage = L10n("lsp.error.noServer")
+                    return
+                }
+                switch scoped.outcome {
+                case .empty:
+                    self.statusMessage = L10n("lsp.definition.notFound")
+                case .failure(let reason):
+                    switch reason {
+                    case .unsupported:
+                        self.statusMessage = L10n("lsp.navigation.unsupported", kind.rawValue)
+                    case .timedOut:
+                        self.statusMessage = L10n("lsp.error.timeout")
+                    case .cancelled:
                         break
+                    case .serverExited:
+                        self.statusMessage = L10n("lsp.error.serverExited")
+                    case .serverError(let detail):
+                        self.statusMessage = detail
                     }
-                }
-                if appliedInEditor {
-                    touchedFiles += 1
-                } else {
-                    let updated = LSPPayloadParser.applyTextEdits(edits, to: tab.content)
-                    if updated != tab.content {
-                        _ = openTabs[tabIdx].updateBufferContent(updated)
-                        openTabs[tabIdx].externalReloadRevision += 1
-                        touchedFiles += 1
-                        if isProductionDefaults {
-                            LSPManager.shared.notifyDocumentChanged(
-                                url: rawURL,
-                                language: tab.language,
-                                content: updated,
-                                workspaceRoot: rootURL
-                            )
-                        }
+                case .success(let locations):
+                    if locations.count == 1 && !isPeek,
+                       let first = locations.first,
+                       let targetURL = LSPTextUtilities.fileURL(fromURI: first.uri) {
+                        self.openFile(
+                            url: targetURL,
+                            atLine: first.range.start.line + 1,
+                            atColumn: first.range.start.character + 1,
+                            recordHistory: true,
+                            targetPane: originatingPane
+                        )
+                        return
                     }
-                }
-            } else {
-                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                      values.isRegularFile == true,
-                      let size = values.fileSize,
-                      size <= Self.maxEditableFileSizeBytes,
-                      let data = try? Data(contentsOf: url),
-                      let decoded = Self.decodeTextFileWithEncoding(data) else {
-                    continue
-                }
-                let updated = LSPPayloadParser.applyTextEdits(edits, to: decoded.text)
-                guard updated != decoded.text,
-                      let encoded = Self.encodeText(updated, encoding: decoded.encoding) else {
-                    continue
-                }
-                do {
-                    try encoded.write(to: url, options: .atomic)
-                    touchedFiles += 1
-                } catch {
-                    statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
+                    let items = Self.buildNavigationPreviewItems(
+                        from: locations,
+                        workspaceRoot: root,
+                        openBuffersByPath: bufferSnapshot
+                    )
+                    guard !items.isEmpty else {
+                        self.statusMessage = L10n("lsp.definition.notFound")
+                        return
+                    }
+                    let titleKey: String
+                    switch kind {
+                    case .definition: titleKey = isPeek ? "lsp.navigation.peekDefinition" : "menu.edit.goToDefinition"
+                    case .declaration: titleKey = "menu.go.declaration"
+                    case .typeDefinition: titleKey = "menu.go.typeDefinition"
+                    case .implementation: titleKey = "menu.go.implementation"
+                    }
+                    self.activeLocationPicker = MultiLocationPickerState(
+                        title: L10n(titleKey),
+                        kind: kind,
+                        items: items,
+                        originatingPane: originatingPane,
+                        originatingURL: fileURL,
+                        originatingLine: originLine,
+                        originatingColumn: originCol,
+                        isPeekMode: isPeek
+                    )
                 }
             }
         }
+    }
 
-        if touchedFiles > 0 {
-            if let description, !description.isEmpty {
-                statusMessage = L10n("lsp.edit.appliedNamedFormat", description, touchedFiles)
+    nonisolated static func buildNavigationPreviewItems(
+        from locations: [LSPLocation],
+        workspaceRoot: URL,
+        openBuffersByPath: [String: String] = [:]
+    ) -> [NavigationPreviewItem] {
+        var fileLinesCache: [String: [String]] = [:]
+        var items: [NavigationPreviewItem] = []
+        var seen = Set<String>()
+        let rootPath = workspaceRoot.standardized.path
+
+        for loc in locations {
+            guard let url = LSPTextUtilities.fileURL(fromURI: loc.uri) else { continue }
+            let path = url.path
+            let lineIdx = max(0, loc.range.start.line)
+            let colIdx = max(0, loc.range.start.character)
+            let dedupe = "\(path):\(lineIdx):\(colIdx)"
+            guard seen.insert(dedupe).inserted else { continue }
+
+            let lines: [String]
+            if let cached = fileLinesCache[path] {
+                lines = cached
+            } else if let mem = openBuffersByPath[path] {
+                let split = mem.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
+                fileLinesCache[path] = split
+                lines = split
+            } else if let data = try? Data(contentsOf: url),
+                      let text = Self.decodeTextFile(data) {
+                let split = text.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
+                fileLinesCache[path] = split
+                lines = split
             } else {
-                statusMessage = L10n("lsp.edit.appliedFormat", touchedFiles)
+                lines = []
             }
-            refreshGitMetadata()
+
+            let startIdx = max(0, lineIdx - 4)
+            let endIdx = min(lines.count, lineIdx + 9)
+            let contextLines = startIdx < endIdx ? Array(lines[startIdx..<endIdx]) : []
+            let previewLine = lineIdx < lines.count ? lines[lineIdx].trimmingCharacters(in: .whitespaces) : ""
+            let relPath = path.hasPrefix(rootPath + "/")
+                ? String(path.dropFirst(rootPath.count + 1))
+                : url.lastPathComponent
+
+            items.append(NavigationPreviewItem(
+                fileURL: url,
+                relativePath: relPath,
+                line: lineIdx + 1,
+                column: colIdx + 1,
+                previewLine: previewLine,
+                contextLines: contextLines,
+                contextStartLine: startIdx + 1
+            ))
         }
-        return touchedFiles
+        return items
+    }
+
+    func formatSelectionOrDocument() {
+        guard let tab = focusedTab, tab.virtualKey == nil, let url = tab.url else {
+            formatActiveDocument()
+            return
+        }
+        let sel = activePaneHandlers?.selectedRange?() ?? NSRange(location: 0, length: 0)
+        guard sel.length > 0 else {
+            formatActiveDocument()
+            return
+        }
+        let originalContent = tab.content
+        let ns = originalContent as NSString
+        let startPos = LSPTextUtilities.lspPosition(forUTF16Offset: sel.location, in: ns)
+        let endPos = LSPTextUtilities.lspPosition(forUTF16Offset: sel.location + sel.length, in: ns)
+        let lspRange = LSPRange(start: startPos, end: endPos)
+        let tabID = tab.id
+        let language = tab.language
+        let root = rootURL
+
+        Task { [weak self] in
+            let outcome = await LSPManager.shared.requestRangeFormattingOutcome(
+                url: url,
+                language: language,
+                content: originalContent,
+                range: lspRange,
+                workspaceRoot: root,
+                tabSize: tab.indentStyle.tabWidth,
+                insertSpaces: tab.indentStyle.insertSpaces
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch outcome {
+                case .success(let edits):
+                    guard let current = self.openTabs.first(where: { $0.id == tabID }),
+                          current.content == originalContent else {
+                        self.statusMessage = L10n("lsp.format.staleRejected")
+                        return
+                    }
+                    let formatted = LSPPayloadParser.applyTextEdits(edits, to: originalContent)
+                    if formatted != originalContent {
+                        self.applyFormattedText(formatted, toTabID: tabID)
+                        self.statusMessage = L10n("status.formattedFormat", current.title)
+                    } else {
+                        self.statusMessage = L10n("status.alreadyFormatted")
+                    }
+                case .empty:
+                    self.statusMessage = L10n("status.alreadyFormatted")
+                case .failure(.unsupported):
+                    // Never silently rewrite the entire document when range formatting is unsupported!
+                    self.statusMessage = L10n("lsp.format.selectionUnsupported")
+                case .failure(.timedOut):
+                    self.statusMessage = L10n("lsp.error.timeout")
+                case .failure(.cancelled):
+                    break
+                case .failure(.serverExited):
+                    self.statusMessage = L10n("lsp.error.serverExited")
+                case .failure(.serverError(let detail)):
+                    self.statusMessage = detail
+                }
+            }
+        }
     }
 
     func refreshActiveDocumentSymbols() {
@@ -2305,7 +2557,7 @@ final class WorkspaceState: ObservableObject {
         let rootPath = workspaceRoot.standardized.path
 
         for loc in locations {
-            guard let url = URL(string: loc.uri)?.standardized, url.isFileURL else { continue }
+            guard let url = LSPTextUtilities.fileURL(fromURI: loc.uri) else { continue }
             let path = url.path
             let lineIdx = max(0, loc.range.start.line)
             let colIdx = max(0, loc.range.start.character)
@@ -2374,7 +2626,9 @@ final class WorkspaceState: ObservableObject {
                 url: url,
                 language: language,
                 content: originalContent,
-                workspaceRoot: root
+                workspaceRoot: root,
+                tabSize: tab.indentStyle.tabWidth,
+                insertSpaces: tab.indentStyle.insertSpaces
             ), !edits.isEmpty {
                 formattedText = LSPPayloadParser.applyTextEdits(edits, to: originalContent)
             } else {
@@ -2417,11 +2671,71 @@ final class WorkspaceState: ObservableObject {
     }
 
     func refreshTasksForCurrentContext() {
-        taskRunner.refreshTasks(in: rootURL, activeFileURL: focusedTab?.url, hasWorkspaceOpen: hasWorkspaceOpen)
+        taskRunner.onTaskDiagnosticDetected = { [weak self] loc, message, severity in
+            guard let self else { return }
+            let key = loc.url.standardized.path
+            let line0 = max(0, loc.line - 1)
+            let col0 = max(0, (loc.column ?? 1) - 1)
+            let diag = LSPDiagnostic(
+                range: LSPRange(
+                    start: LSPPosition(line: line0, character: col0),
+                    end: LSPPosition(line: line0, character: col0 + 1)
+                ),
+                severity: severity,
+                code: nil,
+                source: "Task",
+                message: message
+            )
+            var list = self.diagnosticsByFile[key] ?? []
+            if !list.contains(where: { $0.source == "Task" && $0.range.start.line == line0 && $0.message == message }) {
+                list.append(diag)
+                self.diagnosticsByFile[key] = list
+                self.onDiagnosticsUpdated?()
+            }
+        }
+        taskRunner.onClearTaskDiagnostics = { [weak self] in
+            guard let self else { return }
+            var changed = false
+            for (k, list) in self.diagnosticsByFile {
+                let kept = list.filter { $0.source != "Task" }
+                if kept.count != list.count {
+                    changed = true
+                    if kept.isEmpty {
+                        self.diagnosticsByFile.removeValue(forKey: k)
+                    } else {
+                        self.diagnosticsByFile[k] = kept
+                    }
+                }
+            }
+            if changed { self.onDiagnosticsUpdated?() }
+        }
+        taskRunner.refreshTasks(
+            in: rootURL,
+            activeFileURL: focusedTab?.url,
+            hasWorkspaceOpen: hasWorkspaceOpen,
+            userDefaults: userDefaults
+        )
+    }
+
+    func confirmCustomTaskTrustIfNeeded(_ task: ProjectTask) -> Bool {
+        guard task.isCustom else { return true }
+        if ProjectTaskTrustStore.isTrusted(task: task, in: rootURL, userDefaults: userDefaults) {
+            return true
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n("runner.untrusted.titleFormat", task.name)
+        alert.informativeText = L10n("runner.untrusted.messageFormat", task.command)
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: L10n("runner.untrusted.trustAndRun"))
+        alert.addButton(withTitle: L10n("common.cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        ProjectTaskTrustStore.markTrusted(task: task, in: rootURL, userDefaults: userDefaults)
+        return true
     }
 
     func runTask(_ task: ProjectTask) {
         guard hasWorkspaceOpen else { return }
+        guard confirmCustomTaskTrustIfNeeded(task) else { return }
         if focusedTab?.isDirty == true {
             guard saveActiveTab() else {
                 statusMessage = L10n("runner.saveRequiredFailed")
@@ -2430,6 +2744,23 @@ final class WorkspaceState: ObservableObject {
         }
         showBottomPanel(.run)
         taskRunner.run(task: task, in: rootURL)
+    }
+
+    func rerunLastTask() {
+        guard hasWorkspaceOpen else { return }
+        guard let task = taskRunner.lastRunTask ?? taskRunner.selectedTask else {
+            statusMessage = L10n("runner.noRunTask")
+            return
+        }
+        runTask(task)
+    }
+
+    func runTaskInTerminal(_ task: ProjectTask) {
+        guard hasWorkspaceOpen else { return }
+        guard confirmCustomTaskTrustIfNeeded(task) else { return }
+        showBottomPanel(.terminal)
+        let dir = (task.cwd ?? rootURL).standardized
+        onRunCommandInTerminal?(task.command, dir)
     }
 
     func runDefaultRunTask() {

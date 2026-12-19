@@ -35,6 +35,7 @@ enum PluginStorage {
 enum PluginType: String, Codable, Sendable {
     case language
     case theme
+    case syntax
     case unknown
 
     init(from decoder: Decoder) throws {
@@ -58,6 +59,20 @@ struct ThemeContribution: Codable, Equatable, Sendable {
 struct PluginContributions: Codable, Equatable, Sendable {
     let localization: LocalizationContribution?
     let theme: ThemeContribution?
+    let languagesFile: String?
+    let snippetsFile: String?
+
+    init(
+        localization: LocalizationContribution? = nil,
+        theme: ThemeContribution? = nil,
+        languagesFile: String? = nil,
+        snippetsFile: String? = nil
+    ) {
+        self.localization = localization
+        self.theme = theme
+        self.languagesFile = languagesFile
+        self.snippetsFile = snippetsFile
+    }
 }
 
 struct PluginManifest: Codable, Identifiable, Equatable, Sendable {
@@ -108,26 +123,48 @@ final class PluginManager: ObservableObject {
     static let shared = PluginManager()
 
     static let officialRegistryURL = "https://raw.githubusercontent.com/funny-dog/swiftflash-plugins/refs/heads/main/index.json"
+    private static let disabledPluginIDsKey = "swiftflash.plugins.disabledIDs.v1"
 
     private let registryURL: URL
+    private let userDefaults: UserDefaults
+    private let pluginsRootDirectory: URL
 
     @Published private(set) var remotePlugins: [RemotePluginEntry] = []
     @Published private(set) var installedPlugins: [InstalledPlugin] = []
+    @Published private(set) var disabledPluginIDs: Set<String> = []
+    @Published private(set) var pluginErrors: [String: String] = [:]
     @Published private(set) var isFetchingRegistry: Bool = false
     @Published private(set) var installingPluginIDs: Set<String> = []
     @Published var registryError: String?
 
-    private init() {
-        let envOverride = ProcessInfo.processInfo.environment["SWIFTFLASH_PLUGIN_REGISTRY_URL"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let envOverride, !envOverride.isEmpty, let overrideURL = URL(string: envOverride) {
-            self.registryURL = overrideURL
+    private convenience init() {
+        self.init(
+            pluginsDirectory: PluginStorage.pluginsDirectory,
+            userDefaults: .standard
+        )
+    }
+
+    /// Designated initializer allowing isolated UserDefaults and plugin root directory in tests.
+    init(pluginsDirectory: URL, userDefaults: UserDefaults, registryURLOverride: URL? = nil) {
+        self.pluginsRootDirectory = pluginsDirectory.standardizedFileURL
+        self.userDefaults = userDefaults
+        if let registryURLOverride {
+            self.registryURL = registryURLOverride
         } else {
-            self.registryURL = URL(string: Self.officialRegistryURL)!
+            let envOverride = ProcessInfo.processInfo.environment["SWIFTFLASH_PLUGIN_REGISTRY_URL"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let envOverride, !envOverride.isEmpty, let overrideURL = URL(string: envOverride) {
+                self.registryURL = overrideURL
+            } else {
+                self.registryURL = URL(string: Self.officialRegistryURL)!
+            }
+        }
+        if let saved = userDefaults.stringArray(forKey: Self.disabledPluginIDsKey) {
+            self.disabledPluginIDs = Set(saved)
         }
 
         try? FileManager.default.createDirectory(
-            at: PluginStorage.pluginsDirectory,
+            at: self.pluginsRootDirectory,
             withIntermediateDirectories: true
         )
         reloadInstalledPlugins()
@@ -146,7 +183,52 @@ final class PluginManager: ObservableObject {
         }
     }
 
+    /// Validates simple semantic version strings (`X.Y.Z` with optional `-prerelease`).
+    nonisolated static func isValidVersion(_ version: String) -> Bool {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
+        let base = trimmed.split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
+        let parts = base.split(separator: ".")
+        guard parts.count >= 2, parts.count <= 4 else { return false }
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { ch in ch.isASCII && ch.isNumber } }
+    }
+
+    /// Compares semantic versions (`-1` if lhs < rhs, `0` if equal, `1` if lhs > rhs).
+    nonisolated static func compareVersions(_ lhs: String, _ rhs: String) -> Int {
+        func nums(_ v: String) -> [Int] {
+            let base = v.split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
+            return base.split(separator: ".").compactMap { Int($0) }
+        }
+        let a = nums(lhs)
+        let b = nums(rhs)
+        let count = max(a.count, b.count)
+        for i in 0..<count {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av < bv { return -1 }
+            if av > bv { return 1 }
+        }
+        return 0
+    }
+
+    func isPluginEnabled(id: String) -> Bool {
+        !disabledPluginIDs.contains(id)
+    }
+
+    func hasUpdateAvailable(for plugin: InstalledPlugin) -> RemotePluginEntry? {
+        guard let remote = remotePlugins.first(where: { $0.id == plugin.id }),
+              Self.isValidVersion(remote.version),
+              Self.compareVersions(remote.version, plugin.manifest.version) > 0 else {
+            return nil
+        }
+        return remote
+    }
+
     var installedLanguagePlugins: [InstalledPlugin] {
+        installedPlugins.filter { $0.manifest.type == .language && isPluginEnabled(id: $0.id) }
+    }
+
+    var allInstalledLanguagePlugins: [InstalledPlugin] {
         installedPlugins.filter { $0.manifest.type == .language }
     }
 
@@ -155,6 +237,10 @@ final class PluginManager: ObservableObject {
     }
 
     var installedThemePlugins: [InstalledPlugin] {
+        installedPlugins.filter { $0.manifest.type == .theme && isPluginEnabled(id: $0.id) }
+    }
+
+    var allInstalledThemePlugins: [InstalledPlugin] {
         installedPlugins.filter { $0.manifest.type == .theme }
     }
 
@@ -166,9 +252,30 @@ final class PluginManager: ObservableObject {
         installedPlugins.first { $0.id == id }
     }
 
+    func setPluginEnabled(id: String, enabled: Bool) {
+        if enabled {
+            disabledPluginIDs.remove(id)
+        } else {
+            disabledPluginIDs.insert(id)
+        }
+        userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
+
+        // Safely fall back when disabling the currently active language or theme plugin.
+        if !enabled {
+            if LocalizationManager.shared.selectedLanguagePluginID == id {
+                LocalizationManager.shared.selectLanguagePlugin(id: LocalizationManager.builtInEnglishID)
+            }
+            if ThemeManager.shared.activeThemePluginID == id {
+                ThemeManager.shared.activeThemePluginID = nil
+            }
+        }
+        ThemeManager.shared.reloadInstalledThemePlugins()
+        syncDeclarativeLanguageContributions()
+    }
+
     func reloadInstalledPlugins() {
         let fm = FileManager.default
-        let root = PluginStorage.pluginsDirectory
+        let root = pluginsRootDirectory
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
 
         guard let dirs = try? fm.contentsOfDirectory(
@@ -177,23 +284,144 @@ final class PluginManager: ObservableObject {
             options: [.skipsHiddenFiles]
         ) else {
             installedPlugins = []
+            syncDeclarativeLanguageContributions()
             return
         }
 
         var loaded: [InstalledPlugin] = []
+        var seenIDs = Set<String>()
+        var errors: [String: String] = [:]
         let decoder = JSONDecoder()
-        for dir in dirs {
+
+        for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
             let manifestURL = dir.appendingPathComponent("manifest.json")
-            guard let data = try? Data(contentsOf: manifestURL),
-                  let manifest = try? decoder.decode(PluginManifest.self, from: data),
-                  Self.isValidPluginID(manifest.id) else {
+            guard let data = try? Data(contentsOf: manifestURL) else {
+                errors[dir.lastPathComponent] = "Missing manifest.json"
+                continue
+            }
+            guard let manifest = try? decoder.decode(PluginManifest.self, from: data) else {
+                errors[dir.lastPathComponent] = "Invalid manifest.json"
+                continue
+            }
+            guard Self.isValidPluginID(manifest.id) else {
+                errors[dir.lastPathComponent] = "Invalid plugin ID: \(manifest.id)"
+                continue
+            }
+            guard Self.isValidVersion(manifest.version) else {
+                errors[manifest.id] = "Invalid plugin version: \(manifest.version)"
+                continue
+            }
+            guard seenIDs.insert(manifest.id).inserted else {
+                errors[manifest.id] = "Duplicate plugin ID ignored: \(dir.lastPathComponent)"
                 continue
             }
             loaded.append(InstalledPlugin(id: manifest.id, manifest: manifest, installURL: dir))
         }
         installedPlugins = loaded.sorted { $0.manifest.name < $1.manifest.name }
+        pluginErrors = errors
+        syncDeclarativeLanguageContributions()
+    }
+
+    /// Loads declarative `languagesFile` and `snippetsFile` from enabled plugins.
+    /// Individual malformed files are isolated as plugin errors without affecting other plugins.
+    func syncDeclarativeLanguageContributions() {
+        var collectedLanguages: [CustomLanguageConfig] = []
+        var collectedSnippets: [String: [DeclarativeSnippet]] = [:]
+        let decoder = JSONDecoder()
+        var newErrors = pluginErrors
+
+        for plugin in installedPlugins where isPluginEnabled(id: plugin.id) {
+            if let langRel = plugin.manifest.contributes?.languagesFile, !langRel.isEmpty {
+                guard let langURL = PluginStorage.validatedRelativeFile(langRel, inside: plugin.installURL),
+                      let data = try? Data(contentsOf: langURL) else {
+                    newErrors[plugin.id] = "Invalid languagesFile path: \(langRel)"
+                    continue
+                }
+                if let schema = try? decoder.decode(CustomLanguagesFileSchema.self, from: data) {
+                    collectedLanguages.append(contentsOf: schema.languages.filter { !$0.id.isEmpty })
+                    if let snips = schema.snippets {
+                        for (langID, list) in snips {
+                            collectedSnippets[langID.lowercased(), default: []].append(contentsOf: list.filter { !$0.prefix.isEmpty })
+                        }
+                    }
+                } else {
+                    newErrors[plugin.id] = "Malformed languages JSON in \(langRel)"
+                }
+            }
+            if let snipRel = plugin.manifest.contributes?.snippetsFile, !snipRel.isEmpty {
+                guard let snipURL = PluginStorage.validatedRelativeFile(snipRel, inside: plugin.installURL),
+                      let data = try? Data(contentsOf: snipURL) else {
+                    newErrors[plugin.id] = "Invalid snippetsFile path: \(snipRel)"
+                    continue
+                }
+                if let map = try? decoder.decode([String: [DeclarativeSnippet]].self, from: data) {
+                    for (langID, list) in map {
+                        collectedSnippets[langID.lowercased(), default: []].append(contentsOf: list.filter { !$0.prefix.isEmpty })
+                    }
+                } else {
+                    newErrors[plugin.id] = "Malformed snippets JSON in \(snipRel)"
+                }
+            }
+        }
+        pluginErrors = newErrors
+        CustomLanguageRegistry.shared.setPluginContributions(
+            languages: collectedLanguages,
+            snippetsByLanguage: collectedSnippets
+        )
+    }
+
+    /// Offline/test-friendly local archive install or upgrade with full validation and atomic rollback.
+    /// If upgrade fails, the previous installed version and its enabled state remain untouched.
+    @discardableResult
+    func installPluginArchiveData(
+        _ archiveData: Data,
+        expectedID: String,
+        expectedSHA256: String? = nil,
+        activateIfLanguage: Bool = false
+    ) -> Result<PluginManifest, PluginError> {
+        guard Self.isValidPluginID(expectedID) else {
+            let err = PluginError.invalidPluginPackage("Invalid plugin ID: \(expectedID)")
+            pluginErrors[expectedID] = err.localizedDescription
+            return .failure(err)
+        }
+        if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expected.isEmpty {
+            let actual = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+            guard actual == expected else {
+                let err = PluginError.checksumMismatch(expected: expected, actual: actual)
+                pluginErrors[expectedID] = err.localizedDescription
+                return .failure(err)
+            }
+        }
+
+        let wasEnabled = isPluginEnabled(id: expectedID)
+        do {
+            let manifest = try Self.stageAndInstallZip(
+                data: archiveData,
+                expectedID: expectedID,
+                pluginsRoot: pluginsRootDirectory
+            )
+            pluginErrors.removeValue(forKey: expectedID)
+            if wasEnabled {
+                disabledPluginIDs.remove(expectedID)
+            }
+            reloadInstalledPlugins()
+            if activateIfLanguage && manifest.type == .language && wasEnabled {
+                LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
+            } else if manifest.type == .theme && wasEnabled {
+                ThemeManager.shared.reloadInstalledThemePlugins()
+            }
+            return .success(manifest)
+        } catch let err as PluginError {
+            pluginErrors[expectedID] = err.localizedDescription
+            return .failure(err)
+        } catch {
+            let err = PluginError.invalidPluginPackage(error.localizedDescription)
+            pluginErrors[expectedID] = err.localizedDescription
+            return .failure(err)
+        }
     }
 
     func fetchRemoteRegistry() async {
@@ -240,30 +468,41 @@ final class PluginManager: ObservableObject {
             }
 
             let expectedID = entry.id
+            let targetRoot = pluginsRootDirectory
+            let wasEnabled = isPluginEnabled(id: expectedID)
             let manifest = try await Task.detached(priority: .userInitiated) {
-                try Self.stageAndInstallZip(data: archiveData, expectedID: expectedID)
+                try Self.stageAndInstallZip(data: archiveData, expectedID: expectedID, pluginsRoot: targetRoot)
             }.value
+            pluginErrors.removeValue(forKey: expectedID)
             reloadInstalledPlugins()
 
-            if activateIfLanguage && manifest.type == .language {
+            if activateIfLanguage && manifest.type == .language && wasEnabled {
                 LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
-            } else if manifest.type == .theme {
+            } else if manifest.type == .theme && wasEnabled {
                 ThemeManager.shared.reloadInstalledThemePlugins()
                 ThemeManager.shared.selectPluginTheme(pluginID: manifest.id)
             }
             return true
         } catch let err as PluginError {
             registryError = err.localizedDescription
+            pluginErrors[entry.id] = err.localizedDescription
             return false
         } catch {
             registryError = error.localizedDescription
+            pluginErrors[entry.id] = error.localizedDescription
             return false
         }
     }
 
     func uninstallPlugin(id: String) {
-        guard let targetDir = PluginStorage.validatedPluginDirectory(id: id) else { return }
+        guard Self.isValidPluginID(id) else { return }
+        let root = pluginsRootDirectory.standardizedFileURL
+        let targetDir = root.appendingPathComponent(id, isDirectory: true).standardizedFileURL
+        guard targetDir.path.hasPrefix(root.path + "/") else { return }
         try? FileManager.default.removeItem(at: targetDir)
+        disabledPluginIDs.remove(id)
+        pluginErrors.removeValue(forKey: id)
+        userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
         reloadInstalledPlugins()
 
         if LocalizationManager.shared.selectedLanguagePluginID == id {
@@ -384,10 +623,18 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Extraction & Validation
 
-    private nonisolated static func stageAndInstallZip(data: Data, expectedID: String) throws -> PluginManifest {
-        guard isValidPluginID(expectedID),
-              let destDir = PluginStorage.validatedPluginDirectory(id: expectedID) else {
+    private nonisolated static func stageAndInstallZip(
+        data: Data,
+        expectedID: String,
+        pluginsRoot: URL = PluginStorage.pluginsDirectory
+    ) throws -> PluginManifest {
+        guard isValidPluginID(expectedID) else {
             throw PluginError.invalidPluginPackage("Invalid plugin ID: \(expectedID)")
+        }
+        let normalizedRoot = pluginsRoot.standardizedFileURL
+        let destDir = normalizedRoot.appendingPathComponent(expectedID, isDirectory: true).standardizedFileURL
+        guard destDir.path.hasPrefix(normalizedRoot.path + "/") else {
+            throw PluginError.invalidPluginPackage("Invalid plugin directory path")
         }
 
         let fm = FileManager.default
@@ -432,6 +679,9 @@ final class PluginManager: ObservableObject {
         guard manifest.id == expectedID, isValidPluginID(manifest.id) else {
             throw PluginError.invalidPluginPackage("Plugin ID mismatch: \(manifest.id)")
         }
+        guard isValidVersion(manifest.version) else {
+            throw PluginError.invalidPluginPackage("Invalid plugin version: \(manifest.version)")
+        }
 
         if manifest.type == .language {
             guard let loc = manifest.contributes?.localization else {
@@ -457,12 +707,38 @@ final class PluginManager: ObservableObject {
             }
         }
 
-        let pluginsRoot = PluginStorage.pluginsDirectory
-        try fm.createDirectory(at: pluginsRoot, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: destDir.path) {
-            try fm.removeItem(at: destDir)
+        // Validate optional declarative languages/snippets contributions before swapping.
+        if let langRel = manifest.contributes?.languagesFile, !langRel.isEmpty {
+            guard let langURL = PluginStorage.validatedRelativeFile(langRel, inside: pluginSourceDir),
+                  let langData = try? Data(contentsOf: langURL),
+                  (try? JSONDecoder().decode(CustomLanguagesFileSchema.self, from: langData)) != nil else {
+                throw PluginError.invalidPluginPackage("Invalid \(langRel)")
+            }
         }
-        try fm.moveItem(at: pluginSourceDir, to: destDir)
+        if let snipRel = manifest.contributes?.snippetsFile, !snipRel.isEmpty {
+            guard let snipURL = PluginStorage.validatedRelativeFile(snipRel, inside: pluginSourceDir),
+                  let snipData = try? Data(contentsOf: snipURL),
+                  (try? JSONDecoder().decode([String: [DeclarativeSnippet]].self, from: snipData)) != nil else {
+                throw PluginError.invalidPluginPackage("Invalid \(snipRel)")
+            }
+        }
+
+        // Atomic backup swap so an upgrade failure preserves the previous installed version intact.
+        try fm.createDirectory(at: normalizedRoot, withIntermediateDirectories: true)
+        let backupDir = tempRoot.appendingPathComponent("previous-backup", isDirectory: true)
+        var movedOld = false
+        if fm.fileExists(atPath: destDir.path) {
+            try fm.moveItem(at: destDir, to: backupDir)
+            movedOld = true
+        }
+        do {
+            try fm.moveItem(at: pluginSourceDir, to: destDir)
+        } catch {
+            if movedOld && !fm.fileExists(atPath: destDir.path) {
+                try? fm.moveItem(at: backupDir, to: destDir)
+            }
+            throw error
+        }
         return manifest
     }
 }

@@ -184,11 +184,11 @@ enum GitService {
 
         async let branchTask = Task.detached(priority: .utility) {
             let res = runGit(
-                ["--no-optional-locks", "branch", "-a", "--format=%(refname)|%(refname:short)|%(HEAD)|%(objectname:short)"],
+                ["--no-optional-locks", "branch", "-a", "--format=%(refname)|%(refname:short)|%(HEAD)|%(objectname:short)|%(upstream:short)|%(upstream:track)"],
                 in: repoTopLevel,
                 timeoutSeconds: 8
             )
-            return parseBranches(res.stdout)
+            return parseBranchesDetailed(res.stdout)
         }.value
 
         async let historyTask = Task.detached(priority: .utility) {
@@ -283,8 +283,10 @@ enum GitService {
                 let relPath = unquoteGitPath(rawPath)
                 let isStaged = x != " " && x != "!"
                 let hasUnstaged = y != " " && y != "!"
+                let isConflicted = isUnmerged || x == "U" || y == "U"
+                    || (x == "A" && y == "A") || (x == "D" && y == "D")
                 let displayStatus: String
-                if isUnmerged || x == "U" || y == "U" {
+                if isConflicted {
                     displayStatus = "!"
                 } else if y != " " {
                     displayStatus = y
@@ -302,7 +304,8 @@ enum GitService {
                     isStaged: isStaged,
                     hasUnstagedChanges: hasUnstaged,
                     isUntracked: false,
-                    displayStatus: displayStatus
+                    displayStatus: displayStatus,
+                    isConflicted: isConflicted
                 ))
             } else if line.hasPrefix("? ") {
                 let relPath = unquoteGitPath(String(line.dropFirst(2)))
@@ -817,11 +820,13 @@ extension WorkspaceState {
         case .all:
             return gitChanges
         case .staged:
-            return gitChanges.filter { $0.isStaged }
+            return gitChanges.filter { $0.isStaged && !$0.isConflicted }
         case .unstaged:
-            return gitChanges.filter { $0.hasUnstagedChanges && !$0.isUntracked }
+            return gitChanges.filter { $0.hasUnstagedChanges && !$0.isUntracked && !$0.isConflicted }
         case .untracked:
             return gitChanges.filter { $0.isUntracked }
+        case .conflicts:
+            return gitChanges.filter { $0.isConflicted }
         }
     }
 
@@ -867,6 +872,7 @@ extension WorkspaceState {
         gitDraft.commitActionMode = restored?.mode ?? .commitTracked
         gitDraft.commitMessage = restored?.message ?? ""
         gitDraft.isGeneratingCommitMessage = false
+        gitWorkflow.reset()
         onGitDiffUpdated?()
     }
 
@@ -928,6 +934,7 @@ extension WorkspaceState {
                     self.gitWorktrees = snapshot.worktrees
                     self.gitBranches = snapshot.branches
                     self.gitCommitHistory = snapshot.commitHistory
+                    self.gitWorkflow.historyHasMore = snapshot.commitHistory.count >= GitService.historyPageSize
                     self.lastCommitShortHash = snapshot.lastCommitShortHash
                     self.lastCommitSubject = snapshot.lastCommitSubject
                 } else {
@@ -1043,12 +1050,15 @@ extension WorkspaceState {
 
     func switchGitBranch(to branchName: String, createNew: Bool = false, isRemote: Bool = false) {
         let trimmed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let currentRoot = verifiedGitRepoTopLevel() else {
-            if !trimmed.isEmpty && isGitRepository {
+        guard !trimmed.isEmpty, !isGitOperationInProgress, let currentRoot = verifiedGitRepoTopLevel() else {
+            if !trimmed.isEmpty && isGitRepository && !isGitOperationInProgress {
                 statusMessage = L10n("status.gitNotReady")
             }
             return
         }
+
+        // B1: Protect unsaved editor buffers before switching branches.
+        guard protectDirtyTabsBeforeGitCheckout() else { return }
 
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
@@ -1057,14 +1067,14 @@ extension WorkspaceState {
         Task.detached(priority: .userInitiated) {
             let args: [String]
             if createNew {
-                args = ["checkout", "-b", trimmed]
+                args = ["checkout", "-b", "--", trimmed]
             } else if isRemote {
                 let localCandidate = trimmed.split(separator: "/", maxSplits: 1).last.map(String.init) ?? trimmed
                 let checkLocal = GitService.runGit(["show-ref", "--verify", "--quiet", "refs/heads/\(localCandidate)"], in: currentRoot)
                 if checkLocal.exitCode == 0 {
                     args = ["checkout", localCandidate]
                 } else {
-                    args = ["checkout", "--track", trimmed]
+                    args = ["checkout", "-b", localCandidate, "--track", trimmed]
                 }
             } else {
                 args = ["checkout", trimmed]
@@ -1080,10 +1090,12 @@ extension WorkspaceState {
                     self.reloadWorkspace()
                     self.reloadUnmodifiedOpenTabs()
                     self.statusMessage = L10n("status.switchedBranchFormat", trimmed)
+                    self.gitWorkflow.lastGitError = nil
                     self.dismissOverlay()
                 } else {
-                    let errMsg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.statusMessage = errMsg.isEmpty ? L10n("status.gitCheckoutFailed") : errMsg
+                    let msg = GitErrorDiagnostics.friendlyMessage(for: res, fallbackKey: "status.gitCheckoutFailed")
+                    self.statusMessage = msg
+                    self.gitWorkflow.lastGitError = msg
                 }
             }
         }
@@ -1501,7 +1513,9 @@ extension WorkspaceState {
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
                 if res.timedOut {
-                    self.statusMessage = L10n("status.gitTimedOutFormat", normalized)
+                    let msg = L10n("status.gitTimedOutFormat", normalized)
+                    self.statusMessage = msg
+                    self.gitWorkflow.lastGitError = msg
                 } else if res.exitCode == 0 {
                     if normalized == "pull" {
                         self.reloadWorkspace()
@@ -1509,113 +1523,44 @@ extension WorkspaceState {
                     } else {
                         self.refreshGitMetadata()
                     }
-                    self.statusMessage = L10n("status.gitCompletedFormat", normalized)
+                    let msg = L10n("status.gitCompletedFormat", normalized)
+                    self.statusMessage = msg
+                    self.gitWorkflow.lastGitError = nil
+                    self.gitWorkflow.lastGitSuccess = msg
                 } else {
-                    let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.statusMessage = err.isEmpty ? L10n("status.gitFailedFormat", normalized) : err
+                    let msg = GitErrorDiagnostics.friendlyMessage(for: res, fallbackKey: "status.gitFailedFormat")
+                    self.statusMessage = msg
+                    self.gitWorkflow.lastGitError = msg
                 }
             }
         }
     }
 
     func openGitDiffInEditor(for item: GitChangedFileItem? = nil) {
-        guard isGitRepository else {
-            statusMessage = L10n("git.notARepo.title")
-            return
-        }
-        guard let repoDir = verifiedGitRepoTopLevel() else {
-            statusMessage = L10n("status.gitNotReady")
-            return
-        }
-        let expectedRoot = rootURL.standardized.path
-        let expectedContext = gitContextID
-        let hasHead = !lastCommitShortHash.isEmpty
-        let snapshotChanges = gitChanges
-
-        Task.detached(priority: .userInitiated) {
-            var diffChunks: [String] = []
-            if let item {
-                if item.isUntracked {
-                    let res = GitService.runGit(["--no-optional-locks", "diff", "--no-index", "--", "/dev/null", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
-                } else if hasHead {
-                    let res = GitService.runGit(["--no-optional-locks", "diff", "HEAD", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
-                } else {
-                    let staged = GitService.runGit(["--no-optional-locks", "diff", "--cached", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    let unstaged = GitService.runGit(["--no-optional-locks", "diff", "--", item.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !staged.stdout.isEmpty { diffChunks.append(staged.stdout) }
-                    if !unstaged.stdout.isEmpty { diffChunks.append(unstaged.stdout) }
-                }
-            } else {
-                if hasHead {
-                    let res = GitService.runGit(["--no-optional-locks", "diff", "HEAD"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
-                } else {
-                    let staged = GitService.runGit(["--no-optional-locks", "diff", "--cached"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    let unstaged = GitService.runGit(["--no-optional-locks", "diff"], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !staged.stdout.isEmpty { diffChunks.append(staged.stdout) }
-                    if !unstaged.stdout.isEmpty { diffChunks.append(unstaged.stdout) }
-                }
-
-                for untracked in snapshotChanges where untracked.isUntracked {
-                    // Cap untracked diff size so binary files don't blow up editor memory.
-                    let fileSize = (try? untracked.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                    guard fileSize <= 1_000_000 else { continue }
-                    let res = GitService.runGit(["--no-optional-locks", "diff", "--no-index", "--", "/dev/null", untracked.relativePath], in: repoDir, maxStdoutBytes: GitService.maxDiffOutputBytes)
-                    if !res.stdout.isEmpty { diffChunks.append(res.stdout) }
-                }
-            }
-
-            let combined = diffChunks.joined(separator: "\n")
-            await MainActor.run { [weak self] in
-                guard let self,
-                      self.rootURL.standardized.path == expectedRoot,
-                      self.gitContextID == expectedContext else { return }
-                if combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.statusMessage = item == nil ? L10n("status.noUncommittedDiff") : L10n("status.noFileDiffFormat", item!.fileName)
-                    return
-                }
-                let key = item.map { "diff:\($0.relativePath)" } ?? "diff:uncommitted"
-                let title = item.map { "Diff: \($0.fileName)" } ?? "Git Diff"
-                self.openVirtualDiffTab(key: key, title: title, content: combined)
-            }
+        if let item {
+            openStructuredDiffTab(
+                key: "diff:\(item.relativePath)",
+                title: "Diff: \(item.fileName)",
+                source: .uncommittedFile(relativePath: item.relativePath, isUntracked: item.isUntracked)
+            )
+        } else {
+            openStructuredDiffTab(
+                key: "diff:uncommitted",
+                title: "Git Diff",
+                source: .uncommittedAll
+            )
         }
     }
 
-    func openGitCommitDiffInEditor(commitHash: String, shortHash: String) {
-        guard !commitHash.isEmpty, let repoDir = verifiedGitRepoTopLevel() else {
-            if !commitHash.isEmpty && isGitRepository {
-                statusMessage = L10n("status.gitNotReady")
-            }
-            return
-        }
-        let expectedRoot = rootURL.standardized.path
-        let expectedContext = gitContextID
-
-        Task.detached(priority: .userInitiated) {
-            let res = GitService.runGit(
-                ["--no-optional-locks", "show", "--stat", "--patch", commitHash],
-                in: repoDir,
-                maxStdoutBytes: GitService.maxDiffOutputBytes,
-                timeoutSeconds: 20
-            )
-            await MainActor.run { [weak self] in
-                guard let self,
-                      self.rootURL.standardized.path == expectedRoot,
-                      self.gitContextID == expectedContext else { return }
-                if res.exitCode == 0, !res.stdout.isEmpty {
-                    self.openVirtualDiffTab(
-                        key: "commit:\(commitHash)",
-                        title: "Commit \(shortHash)",
-                        content: res.stdout
-                    )
-                } else {
-                    let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.statusMessage = err.isEmpty ? L10n("status.failedLoadCommitFormat", shortHash) : err
-                }
-            }
-        }
+    func openGitCommitDiffInEditor(commitHash: String, shortHash: String, filePath: String? = nil) {
+        guard !commitHash.isEmpty else { return }
+        let suffix = filePath.map { ":\($0)" } ?? ""
+        let label = filePath.map { "Commit \(shortHash) — \(($0 as NSString).lastPathComponent)" } ?? "Commit \(shortHash)"
+        openStructuredDiffTab(
+            key: "commit:\(commitHash)\(suffix)",
+            title: label,
+            source: .commit(hash: commitHash, shortHash: shortHash, filePath: filePath)
+        )
     }
 
     func openVirtualDiffTab(key: String, title: String, content: String) {

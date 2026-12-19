@@ -17,10 +17,11 @@ struct ZedProjectSwitcherView: View {
 
     private var recentMatches: [URL] {
         let windowPaths = Set(workspace.windowProjects.map { $0.standardized.path })
-        return workspace.recentProjects.filter { url in
+        let filtered = workspace.recentProjects.filter { url in
             !windowPaths.contains(url.standardized.path)
                 && switcherFuzzyMatches(query: query, candidate: url.lastPathComponent)
         }
+        return workspace.sortedRecentProjects(filtered)
     }
 
     private var combinedItems: [URL] {
@@ -51,7 +52,17 @@ struct ZedProjectSwitcherView: View {
                                     .overlay(Color(nsColor: ZedTheme.border).opacity(0.65))
                                     .padding(.vertical, 4)
                             }
-                            SwitcherSectionHeader(title: L10n("switcher.project.recentProjects"))
+                            HStack {
+                                SwitcherSectionHeader(title: L10n("switcher.project.recentProjects"))
+                                Spacer()
+                                Button(L10n("project.clearRecent")) {
+                                    workspace.clearRecentProjects(keepPinned: true)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                .padding(.trailing, 12)
+                            }
                             ForEach(Array(recentMatches.enumerated()), id: \.element.path) { offset, url in
                                 let globalIdx = windowMatches.count + offset
                                 projectRow(url: url, index: globalIdx)
@@ -106,16 +117,32 @@ struct ZedProjectSwitcherView: View {
 
     private func projectRow(url: URL, index: Int) -> some View {
         let isCurrent = url.standardized.path == workspace.rootURL.standardized.path
+        let isPinned = workspace.isProjectPinned(url)
+        let exists = WorkspaceState.isExistingDirectory(url)
         let isSelected = index == selectedIndex
         let isHovered = index == hoveredIndex
+        let displayTitle = workspace.displayNameForProject(url, among: combinedItems)
         return Button {
             workspace.switchProject(to: url)
         } label: {
             HStack(spacing: 8) {
-                Text(url.lastPathComponent)
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                }
+
+                Text(displayTitle)
                     .font(.system(size: 13.5, weight: isCurrent ? .medium : .regular))
-                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                    .foregroundColor(Color(nsColor: exists ? ZedTheme.primaryText : ZedTheme.mutedText))
                     .lineLimit(1)
+
+                if !exists {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                        .help(L10n("project.missingPath"))
+                }
 
                 if isCurrent {
                     Image(systemName: "checkmark")
@@ -153,6 +180,26 @@ struct ZedProjectSwitcherView: View {
                 hoveredIndex = index
             } else if hoveredIndex == index {
                 hoveredIndex = nil
+            }
+        }
+        .contextMenu {
+            Button(isPinned ? L10n("project.unpin") : L10n("project.pin")) {
+                workspace.togglePinProject(url)
+            }
+            if exists {
+                Button(L10n("project.openInNewWindow")) {
+                    workspace.dismissOverlay()
+                    workspace.onOpenProjectInNewWindowRequested?(url)
+                }
+                Button(L10n("explorer.context.revealInFinder")) {
+                    workspace.revealInFinder(url)
+                }
+            }
+            if !isCurrent {
+                Divider()
+                Button(L10n("project.removeFromRecent"), role: .destructive) {
+                    workspace.removeRecentProject(url)
+                }
             }
         }
     }
@@ -568,6 +615,19 @@ struct ZedBranchSwitcherView: View {
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
                     .lineLimit(1)
 
+                if !branch.upstream.isEmpty {
+                    Text("→ \(branch.upstream)")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .lineLimit(1)
+                }
+
+                if branch.ahead > 0 || branch.behind > 0 {
+                    Text("\(branch.ahead > 0 ? "↑\(branch.ahead)" : "")\(branch.ahead > 0 && branch.behind > 0 ? " " : "")\(branch.behind > 0 ? "↓\(branch.behind)" : "")")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                }
+
                 if branch.isCheckedOutElsewhere {
                     Text(L10n("switcher.branch.worktreeBadge"))
                         .font(.system(size: 10))
@@ -615,6 +675,26 @@ struct ZedBranchSwitcherView: View {
                 hoveredIndex = index
             } else if hoveredIndex == index {
                 hoveredIndex = nil
+            }
+        }
+        .contextMenu {
+            if branch.isRemote {
+                Button(L10n("git.branch.createTracking")) {
+                    workspace.switchGitBranch(to: branch.name, createNew: false, isRemote: true)
+                }
+            } else {
+                Button(L10n("git.branch.createFromHere")) {
+                    workspace.promptCreateBranch(startPoint: branch.name)
+                }
+                Button(L10n("git.branch.rename")) {
+                    workspace.promptRenameBranch(branch)
+                }
+                if !branch.isCurrent && !branch.isCheckedOutElsewhere {
+                    Divider()
+                    Button(L10n("git.branch.delete"), role: .destructive) {
+                        workspace.deleteGitBranch(branch, force: false)
+                    }
+                }
             }
         }
     }

@@ -486,10 +486,11 @@ enum LocalCompletionProvider {
         lspItems: [LSPCompletionItem],
         beforeCursorOnLine: String? = nil,
         prefixRange: NSRange? = nil,
+        documentURL: URL? = nil,
         maxItems: Int = 40
     ) -> [LSPCompletionItem] {
         var combined: [LSPCompletionItem] = []
-        var seenLabels = Set<String>()
+        var seenKeys = Set<String>()
 
         let pythonContext: PythonLineContext = (language == .python && beforeCursorOnLine != nil)
             ? detectPythonLineContext(beforeCursorOnLine: beforeCursorOnLine ?? "")
@@ -499,8 +500,35 @@ enum LocalCompletionProvider {
             if case .importModules = pythonContext, item.kind == .keyword {
                 continue
             }
-            if seenLabels.insert(item.label).inserted {
+            // Allow distinct overloads / snippet vs symbol with same label but different detail/kind.
+            let key = "\(item.label)|\(item.kind.rawValue)|\(item.detail ?? "")"
+            if seenKeys.insert(key).inserted {
                 combined.append(item)
+            }
+        }
+        var seenLabels = Set(combined.map(\.label))
+
+        // Declarative snippets (priority: plugin < user config via CustomLanguageRegistry).
+        let customLang = CustomLanguageRegistry.shared.config(forURL: documentURL)
+        let effectiveLangID = customLang?.id ?? language.rawValue
+        if case .general = pythonContext {
+            for snip in CustomLanguageRegistry.shared.snippets(forLanguageID: effectiveLangID, url: documentURL) {
+                let dedupeKey = "snippet|\(snip.prefix)|\(snip.label ?? snip.prefix)"
+                if seenKeys.insert(dedupeKey).inserted {
+                    combined.append(LSPCompletionItem(
+                        label: snip.label ?? snip.prefix,
+                        kind: .snippet,
+                        detail: snip.description ?? snip.prefix,
+                        documentation: snip.description,
+                        insertText: LSPPayloadParser.sanitizeSnippetPlaceholders(snip.body),
+                        filterText: snip.prefix,
+                        sortText: "za_\(snip.prefix)",
+                        isLocalFallback: true,
+                        rawSnippetText: snip.body,
+                        insertTextFormat: .snippet,
+                        sourceLabel: "Snippet"
+                    ))
+                }
             }
         }
 
@@ -573,8 +601,25 @@ enum LocalCompletionProvider {
                     insertText: kw,
                     filterText: kw,
                     sortText: "zk_\(kw)",
-                    isLocalFallback: true
+                    isLocalFallback: true,
+                    sourceLabel: "Local"
                 ))
+            }
+
+            if let customKeywords = customLang?.keywords {
+                for kw in customKeywords where !kw.isEmpty && seenLabels.insert(kw).inserted {
+                    combined.append(LSPCompletionItem(
+                        label: kw,
+                        kind: .keyword,
+                        detail: customLang?.name ?? effectiveLangID,
+                        documentation: nil,
+                        insertText: kw,
+                        filterText: kw,
+                        sortText: "zk_\(kw)",
+                        isLocalFallback: true,
+                        sourceLabel: "Local"
+                    ))
+                }
             }
 
             for ident in collectDocumentIdentifiers(
@@ -710,8 +755,12 @@ final class CompletionState: ObservableObject {
     @Published var selectedIndex: Int = 0
     @Published var prefixRange: NSRange = NSRange(location: 0, length: 0)
     @Published var renderRevision: Int = 0
+    @Published var isIncomplete: Bool = false
+    @Published var isResolving: Bool = false
 
-    func show(items: [LSPCompletionItem], prefixRange: NSRange) {
+    var onSelectionChanged: ((Int, LSPCompletionItem) -> Void)?
+
+    func show(items: [LSPCompletionItem], prefixRange: NSRange, isIncomplete: Bool = false) {
         guard !items.isEmpty else {
             dismiss()
             return
@@ -719,25 +768,59 @@ final class CompletionState: ObservableObject {
         self.items = items
         self.prefixRange = prefixRange
         self.selectedIndex = 0
+        self.isIncomplete = isIncomplete
+        self.isResolving = false
         self.renderRevision &+= 1
         self.isVisible = true
+        onSelectionChanged?(0, items[0])
+    }
+
+    func updateResolvedItem(_ resolved: LSPCompletionItem, matchingLabel label: String, atIndex idx: Int) {
+        guard isVisible, items.indices.contains(idx), items[idx].label == label else { return }
+        var updated = items
+        let orig = updated[idx]
+        updated[idx] = LSPCompletionItem(
+            label: orig.label,
+            kind: orig.kind,
+            detail: resolved.detail ?? orig.detail,
+            documentation: resolved.documentation ?? orig.documentation,
+            insertText: orig.insertText,
+            filterText: orig.filterText,
+            sortText: orig.sortText,
+            isLocalFallback: orig.isLocalFallback,
+            textEditRange: orig.textEditRange,
+            rawSnippetText: orig.rawSnippetText,
+            insertTextFormat: orig.insertTextFormat,
+            sourceLabel: orig.sourceLabel,
+            insertReplaceInsertRange: orig.insertReplaceInsertRange,
+            insertReplaceReplaceRange: orig.insertReplaceReplaceRange,
+            additionalTextEdits: resolved.additionalTextEdits.isEmpty ? orig.additionalTextEdits : resolved.additionalTextEdits,
+            deprecated: orig.deprecated || resolved.deprecated,
+            rawPayload: orig.rawPayload
+        )
+        items = updated
+        isResolving = false
     }
 
     func dismiss() {
         isVisible = false
         items = []
         selectedIndex = 0
+        isIncomplete = false
+        isResolving = false
         renderRevision &+= 1
     }
 
     func moveUp() {
         guard !items.isEmpty else { return }
         selectedIndex = (selectedIndex - 1 + items.count) % items.count
+        onSelectionChanged?(selectedIndex, items[selectedIndex])
     }
 
     func moveDown() {
         guard !items.isEmpty else { return }
         selectedIndex = (selectedIndex + 1) % items.count
+        onSelectionChanged?(selectedIndex, items[selectedIndex])
     }
 
     var selectedItem: LSPCompletionItem? {
@@ -751,7 +834,20 @@ struct CompletionPopupView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
     let onAccept: (LSPCompletionItem) -> Void
 
+    private var sanitizedSelectedDoc: String? {
+        guard let doc = state.selectedItem?.documentation?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !doc.isEmpty else {
+            return nil
+        }
+        return doc
+            .components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
+        let docText = sanitizedSelectedDoc
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -772,9 +868,10 @@ struct CompletionPopupView: View {
                                     Text(item.label)
                                         .font(.system(size: 12, weight: isSelected ? .semibold : .regular, design: .monospaced))
                                         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                        .strikethrough(item.deprecated)
                                         .lineLimit(1)
 
-                                    Spacer(minLength: 8)
+                                    Spacer(minLength: 6)
 
                                     if let detail = item.detail, !detail.isEmpty {
                                         Text(detail)
@@ -783,6 +880,14 @@ struct CompletionPopupView: View {
                                             .lineLimit(1)
                                             .truncationMode(.tail)
                                     }
+
+                                    Text(item.displaySourceBadge)
+                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(Color(nsColor: item.isLocalFallback ? ZedTheme.mutedText : ZedTheme.function))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color(nsColor: ZedTheme.background).opacity(0.75))
+                                        .cornerRadius(3)
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4.5)
@@ -802,8 +907,20 @@ struct CompletionPopupView: View {
                     proxy.scrollTo(newIdx, anchor: .center)
                 }
             }
+
+            if let docText, !docText.isEmpty {
+                Divider().overlay(Color(nsColor: ZedTheme.border).opacity(0.7))
+                Text(docText)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: ZedTheme.background).opacity(0.45))
+            }
         }
-        .frame(width: 340, height: min(230, CGFloat(max(1, state.items.count)) * 27 + 10))
+        .frame(width: 420, height: min(280, CGFloat(max(1, state.items.count)) * 27 + 10 + (docText != nil ? 48 : 0)))
         .background(Color(nsColor: ZedTheme.sidebarBackground))
         .cornerRadius(8)
         .overlay(

@@ -29,14 +29,20 @@ struct SymbolOutlineModalView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if isWorkspaceMode {
             if !workspaceResults.isEmpty {
-                return workspaceResults.map { sym in
-                    let url = URL(string: sym.location.uri)?.standardized
+                return workspaceResults.prefix(200).map { sym in
+                    let url = LSPTextUtilities.fileURL(fromURI: sym.location.uri)
                     let rel = workspace.relativePath(for: url)
+                    let disambiguation: String
+                    if let container = sym.containerName, !container.isEmpty {
+                        disambiguation = "\(container) • \(rel)"
+                    } else {
+                        disambiguation = rel
+                    }
                     return DisplayRow(
                         id: sym.id,
                         name: sym.name,
                         kind: sym.kind,
-                        secondaryLabel: sym.containerName ?? rel,
+                        secondaryLabel: disambiguation,
                         trailingLabel: "\(url?.lastPathComponent ?? ""):\(sym.location.range.start.line + 1)",
                         depth: 0,
                         fileURL: url,
@@ -254,7 +260,7 @@ struct SymbolOutlineModalView: View {
             let results = await LSPManager.shared.requestWorkspaceSymbols(query: q, workspaceRoot: root)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                workspaceResults = results
+                workspaceResults = Array(results.prefix(200))
                 selectedIndex = 0
                 countBox.count = displayRows.count
             }

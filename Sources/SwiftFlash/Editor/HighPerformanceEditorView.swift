@@ -57,6 +57,8 @@ private final class EditorResourceBag: @unchecked Sendable {
 final class HoverPopupState: ObservableObject {
     @Published var isVisible: Bool = false
     @Published var markdownText: String = ""
+    @Published var signatureHelp: LSPSignatureHelp?
+    @Published var isSignatureMode: Bool = false
 
     func show(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -64,12 +66,30 @@ final class HoverPopupState: ObservableObject {
             dismiss()
             return
         }
+        signatureHelp = nil
+        isSignatureMode = false
         markdownText = trimmed
         isVisible = true
     }
 
+    func showSignature(_ help: LSPSignatureHelp) {
+        signatureHelp = help
+        isSignatureMode = true
+        markdownText = help.formattedDisplayString()
+        isVisible = true
+    }
+
+    func switchSignature(delta: Int) {
+        guard let current = signatureHelp, current.signatures.count > 1 else { return }
+        let next = current.switchingSignature(delta: delta)
+        signatureHelp = next
+        markdownText = next.formattedDisplayString()
+    }
+
     func dismiss() {
         isVisible = false
+        isSignatureMode = false
+        signatureHelp = nil
         markdownText = ""
     }
 }
@@ -79,13 +99,36 @@ struct HoverPopupView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
 
     var body: some View {
-        ScrollView {
-            Text(renderedHoverText)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
+        VStack(alignment: .leading, spacing: 0) {
+            if state.isSignatureMode, let sig = state.signatureHelp, sig.signatures.count > 1 {
+                HStack(spacing: 6) {
+                    Button { state.switchSignature(delta: -1) } label: {
+                        Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    Text("\(sig.activeSignature + 1)/\(sig.signatures.count)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    Button { state.switchSignature(delta: 1) } label: {
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: ZedTheme.background).opacity(0.45))
+                Divider().overlay(Color(nsColor: ZedTheme.border).opacity(0.6))
+            }
+
+            ScrollView {
+                Text(renderedHoverText)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
         }
         .frame(maxWidth: 460, maxHeight: 220)
         .background(Color(nsColor: ZedTheme.sidebarBackground))
@@ -98,7 +141,7 @@ struct HoverPopupView: View {
     }
 
     private var renderedHoverText: String {
-        // Strip markdown fenced code markers cleanly so hover reads crisply in monospace.
+        // Safe plain-text rendering only: strip fenced code markers and never execute HTML or commands.
         state.markdownText
             .components(separatedBy: "\n")
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
@@ -432,12 +475,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var needsHighlightAfterIME = false
     private var highlightTask: Task<Void, Never>?
     private var completionTask: Task<Void, Never>?
+    private var completionResolveTask: Task<Void, Never>?
+    private var documentHighlightTask: Task<Void, Never>?
     private var hoverTask: Task<Void, Never>?
     private var completionRevision: Int = 0
     private var hoverRevision: Int = 0
+    private var documentHighlightRevision: Int = 0
     private var lastHoverOffset: Int = -1
     private var hoverTrackingArea: NSTrackingArea?
     private var pendingCompletionInsertedString: String?
+    private var activeSnippetSession: SnippetSession?
+    private var isApplyingSnippetMirrors = false
     private var gutterWidthConstraint: NSLayoutConstraint?
     private let resourceBag = EditorResourceBag()
     private var themeCancellables: Set<AnyCancellable> = []
@@ -502,6 +550,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
         setupUI()
         setupObservers()
+        self.completionState.onSelectionChanged = { [weak self] idx, item in
+            self?.scheduleCompletionResolve(index: idx, item: item)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -511,6 +562,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     deinit {
         highlightTask?.cancel()
         completionTask?.cancel()
+        completionResolveTask?.cancel()
+        documentHighlightTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
@@ -521,10 +574,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func teardown() {
         highlightTask?.cancel()
         completionTask?.cancel()
+        completionResolveTask?.cancel()
+        documentHighlightTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
         semanticTokensTask?.cancel()
+        activeSnippetSession?.cancel()
+        activeSnippetSession = nil
         resourceBag.teardown()
     }
 
@@ -770,11 +827,24 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
 
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Signature help overload switching with Up/Down when visible
+            if self.hoverState.isVisible && self.hoverState.isSignatureMode && !self.completionState.isVisible,
+               let sig = self.hoverState.signatureHelp, sig.signatures.count > 1,
+               modifiers.isEmpty {
+                if Int(event.keyCode) == 126 {
+                    self.hoverState.switchSignature(delta: -1)
+                    return nil
+                }
+                if Int(event.keyCode) == 125 {
+                    self.hoverState.switchSignature(delta: 1)
+                    return nil
+                }
+            }
             if self.hoverState.isVisible && Int(event.keyCode) == 53 {
                 self.dismissHover()
                 return nil
             }
-            if self.hoverState.isVisible {
+            if self.hoverState.isVisible && !self.hoverState.isSignatureMode {
                 self.dismissHover()
             }
 
@@ -801,6 +871,32 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     }
                 default:
                     break
+                }
+            }
+
+            // Active snippet session navigation: Tab / Shift+Tab / Esc
+            if let snippet = self.activeSnippetSession, snippet.isActive {
+                if Int(event.keyCode) == 53 && modifiers.isEmpty {
+                    snippet.cancel()
+                    self.activeSnippetSession = nil
+                    self.clearSnippetEmphases()
+                    return nil
+                }
+                if Int(event.keyCode) == 48 && !modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) {
+                    let target = modifiers.contains(.shift) ? snippet.retreat() : snippet.advance()
+                    if let target, let storage = self.textView.textStorage {
+                        let safeLoc = max(0, min(target.location, storage.length))
+                        let safeLen = max(0, min(target.length, storage.length - safeLoc))
+                        self.textView.selectionManager.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
+                        self.textView.scrollToRange(NSRange(location: safeLoc, length: safeLen), center: false)
+                    }
+                    if snippet.isActive {
+                        self.updateSnippetEmphases()
+                    } else {
+                        self.activeSnippetSession = nil
+                        self.clearSnippetEmphases()
+                    }
+                    return nil
                 }
             }
 
@@ -1016,7 +1112,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let options = ThemeManager.shared.editing
         guides.isHidden = !options.guides || isLargeFileMode
         guides.needsDisplay = true
-        let wrap = options.wrap && !isLargeFileMode
+        let desiredWrap = workspace?.effectiveWordWrap ?? options.wrap
+        let wrap = desiredWrap && !isLargeFileMode
         guard textView.wrapLines != wrap else { return }
         textView.wrapLines = wrap
         scrollView.hasHorizontalScroller = !wrap
@@ -1136,6 +1233,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             isProgrammaticUpdate = false
             dismissCompletion()
             dismissHover()
+            activeSnippetSession?.cancel()
+            activeSnippetSession = nil
+            clearSnippetEmphases()
+            documentHighlightTask?.cancel()
+            textView.emphasisManager?.removeEmphases(for: "lsp-doc-highlight")
             if workspace?.findState.isFindBarVisible == true,
                (workspace?.isSplitEditorActive != true || workspace?.focusedEditorPane == pane) {
                 let cursor = textView.selectionManager.textSelections.first?.range.location ?? 0
@@ -1552,12 +1654,50 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     nonisolated func textView(_ textView: TextView, didReplaceContentsIn range: NSRange, with string: String) {
         MainActor.assumeIsolated {
-            guard !isProgrammaticUpdate else {
+            guard !isProgrammaticUpdate, !isApplyingSnippetMirrors else {
                 pendingIncrementalChange = nil
                 return
             }
             let incremental = pendingIncrementalChange
             pendingIncrementalChange = nil
+            let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
+            if isUndoOrRedo {
+                activeSnippetSession?.cancel()
+                activeSnippetSession = nil
+                clearSnippetEmphases()
+            } else if let snippet = activeSnippetSession, snippet.isActive, let storage = textView.textStorage {
+                let mirrorEdits = snippet.handleUserEdit(
+                    editedRange: range,
+                    insertedText: string,
+                    fullTextAfterEdit: storage.string
+                )
+                if !mirrorEdits.isEmpty {
+                    isApplyingSnippetMirrors = true
+                    isProgrammaticUpdate = true
+                    let savedSel = textView.selectionManager.textSelections.first?.range
+                    var cursorDelta = 0
+                    for m in mirrorEdits {
+                        guard m.range.location >= 0, m.range.location + m.range.length <= storage.length else { continue }
+                        textView.replaceCharacters(in: m.range, with: m.replacement, skipUpdateSelection: true)
+                        if let sel = savedSel, m.range.location + m.range.length <= sel.location {
+                            cursorDelta += (m.replacement as NSString).length - m.range.length
+                        }
+                    }
+                    if let sel = savedSel {
+                        let newLoc = max(0, min(sel.location + cursorDelta, storage.length))
+                        let newLen = max(0, min(sel.length, storage.length - newLoc))
+                        textView.selectionManager.setSelectedRange(NSRange(location: newLoc, length: newLen))
+                    }
+                    isProgrammaticUpdate = false
+                    isApplyingSnippetMirrors = false
+                }
+                if snippet.isActive {
+                    updateSnippetEmphases()
+                } else {
+                    activeSnippetSession = nil
+                    clearSnippetEmphases()
+                }
+            }
             clampAllEmphasesToStorageLength()
             if let tabID = currentTabID {
                 if let workspace, workspace.findState.matchesTabID == tabID, workspace.findState.scope != nil {
@@ -1576,9 +1716,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             invalidateHighlightCache(fromUTF16Offset: range.location)
             scheduleFoldableRangesRecompute(debounceMs: 180)
             scheduleViewportHighlight(debounceMs: 18)
-            let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
             let isLikelyPasteOrBulk = (string as NSString).length > 1
-            if !isUndoOrRedo && !isLikelyPasteOrBulk {
+            if !isUndoOrRedo && !isLikelyPasteOrBulk && !textView.hasMarkedText() {
                 pendingCompletionInsertedString = string
             } else {
                 pendingCompletionInsertedString = nil
@@ -1591,7 +1730,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guard let emphasisManager = textView.emphasisManager,
               let storage = textView.textStorage else { return }
         let fullRange = NSRange(location: 0, length: storage.length)
-        for groupID in ["lsp-diagnostics", "find-matches", "bracket-pair"] {
+        for groupID in ["lsp-diagnostics", "lsp-doc-highlight", "lsp-snippet-stops", "find-matches", "bracket-pair"] {
             let existing = emphasisManager.getEmphases(for: groupID)
             guard !existing.isEmpty else { continue }
             var changed = false
@@ -1647,6 +1786,98 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
         }
         updateBracketPairEmphasis(at: offset)
+        // Dismiss signature help if cursor left the enclosing call arguments.
+        if hoverState.isVisible && hoverState.isSignatureMode, let storage = textView.textStorage {
+            if !CallContextDetector.isInsideCallArguments(in: storage.string, atUTF16Offset: offset, language: textView.currentLanguage) {
+                dismissHover()
+            }
+        }
+        scheduleDocumentHighlight(at: offset)
+    }
+
+    private func updateSnippetEmphases() {
+        guard let emphasisManager = textView.emphasisManager,
+              let storage = textView.textStorage,
+              let snippet = activeSnippetSession, snippet.isActive else {
+            clearSnippetEmphases()
+            return
+        }
+        let full = NSRange(location: 0, length: storage.length)
+        let color = ZedTheme.function.withAlphaComponent(0.75)
+        let emphases = snippet.activeRanges.compactMap { range -> Emphasis? in
+            guard let clamped = range.intersection(full), clamped.length > 0 else { return nil }
+            return Emphasis(range: clamped, style: .outline(color: color, fill: true), flash: false, inactive: false, selectInDocument: false)
+        }
+        emphasisManager.replaceEmphases(emphases, for: "lsp-snippet-stops")
+        emphasisManager.updateLayerBackgrounds()
+    }
+
+    private func clearSnippetEmphases() {
+        textView.emphasisManager?.removeEmphases(for: "lsp-snippet-stops")
+    }
+
+    private func scheduleDocumentHighlight(at offset: Int) {
+        documentHighlightTask?.cancel()
+        documentHighlightRevision &+= 1
+        let rev = documentHighlightRevision
+        guard !isLargeFileMode,
+              let workspace,
+              workspace.isProductionDefaults,
+              let tab = displayedTab,
+              tab.virtualKey == nil,
+              let fileURL = tab.url,
+              let pos = lspPosition(for: offset) else {
+            textView.emphasisManager?.removeEmphases(for: "lsp-doc-highlight")
+            return
+        }
+        let content = tab.content
+        let language = tab.language
+        let root = workspace.rootURL
+        let expectedTabID = tab.id
+
+        documentHighlightTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            let highlights = await LSPManager.shared.requestDocumentHighlights(
+                url: fileURL,
+                language: language,
+                content: content,
+                line: pos.line,
+                character: pos.character,
+                workspaceRoot: root
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.documentHighlightRevision == rev,
+                      self.currentTabID == expectedTabID,
+                      self.displayedTab?.content == content,
+                      let emphasisManager = self.textView.emphasisManager else {
+                    return
+                }
+                guard !highlights.isEmpty else {
+                    emphasisManager.removeEmphases(for: "lsp-doc-highlight")
+                    return
+                }
+                var emphases: [Emphasis] = []
+                for h in highlights.prefix(100) {
+                    guard let range = self.nsRange(for: h.range), range.length > 0 else { continue }
+                    let isWrite = (h.kind == .write)
+                    let baseColor = isWrite ? ZedTheme.typeName : ZedTheme.function
+                    emphases.append(
+                        Emphasis(
+                            range: range,
+                            style: .outline(color: baseColor.withAlphaComponent(isWrite ? 0.55 : 0.35), fill: true),
+                            flash: false,
+                            inactive: false,
+                            selectInDocument: false
+                        )
+                    )
+                }
+                emphasisManager.replaceEmphases(emphases, for: "lsp-doc-highlight")
+                emphasisManager.updateLayerBackgrounds()
+            }
+        }
     }
 
     private func updateBracketPairEmphasis(at offset: Int) {
@@ -1998,20 +2229,41 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
 
         if insertedString == "(" || insertedString == "," {
-            triggerSignatureHelp()
+            let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
+            if let storage = textView.textStorage,
+               CallContextDetector.isInsideCallArguments(in: storage.string, atUTF16Offset: offset, language: textView.currentLanguage) {
+                triggerSignatureHelp()
+            }
             return
         }
         if insertedString == ")" {
-            dismissHover()
+            let offset = textView.selectionManager.textSelections.first?.range.location ?? 0
+            if let storage = textView.textStorage,
+               !CallContextDetector.isInsideCallArguments(in: storage.string, atUTF16Offset: offset, language: textView.currentLanguage) {
+                dismissHover()
+            } else if hoverState.isVisible && hoverState.isSignatureMode {
+                triggerSignatureHelp()
+            }
             return
         }
         if insertedString == "." {
-            triggerCompletion(forceShow: false)
+            triggerCompletion(forceShow: false, triggerCharacter: ".")
             return
         }
         if insertedString == ":" {
-            triggerCompletion(forceShow: true)
+            triggerCompletion(forceShow: true, triggerCharacter: ":")
             return
+        }
+        if let workspace, let fileURL = displayedTab?.url {
+            let extraTriggers = LSPManager.shared.completionTriggerCharacters(
+                for: textView.currentLanguage,
+                url: fileURL,
+                workspaceRoot: workspace.rootURL
+            )
+            if extraTriggers.contains(insertedString) {
+                triggerCompletion(forceShow: false, triggerCharacter: insertedString)
+                return
+            }
         }
         if insertedString == " ",
            textView.currentLanguage == .python,
@@ -2037,9 +2289,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
     }
 
-    func triggerCompletion(forceShow: Bool) {
+    func triggerCompletion(forceShow: Bool, triggerCharacter: String? = nil) {
         completionTask?.cancel()
-        guard !isLargeFileMode else {
+        completionResolveTask?.cancel()
+        guard !isLargeFileMode, !textView.hasMarkedText() else {
             dismissCompletion()
             return
         }
@@ -2061,13 +2314,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
         let firstPrefixScalar = prefix.unicodeScalars.first
         let startsWithWordChar = firstPrefixScalar.map { CharacterSet.letters.contains($0) || $0 == "_" } ?? false
-        if !forceShow && !(startsWithWordChar && prefix.count >= 1) && prevChar != "." {
+        if !forceShow && triggerCharacter == nil && !(startsWithWordChar && prefix.count >= 1) && prevChar != "." {
             dismissCompletion()
             return
         }
 
         let language = textView.currentLanguage
         let content = storage.string
+        let expectedTabID = currentTabID
+        let fileURL = displayedTab?.url
 
         let localItems = LocalCompletionProvider.mergeAndRank(
             prefix: prefix,
@@ -2075,61 +2330,107 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             documentText: content,
             lspItems: [],
             beforeCursorOnLine: beforeCursorOnLine,
-            prefixRange: prefixRange
+            prefixRange: prefixRange,
+            documentURL: fileURL
         )
         if !localItems.isEmpty {
-            showCompletionPopup(items: localItems, prefixRange: prefixRange, cursorOffset: cursor)
+            showCompletionPopup(items: localItems, prefixRange: prefixRange, cursorOffset: cursor, isIncomplete: false)
         } else {
             dismissCompletion()
         }
 
         guard let workspace,
-              let fileURL = displayedTab?.url,
+              let fileURL,
               let pos = lspPosition(for: cursor) else {
             return
         }
         let root = workspace.rootURL
         completionTask = Task { [weak self] in
-            if !forceShow {
+            if !forceShow && triggerCharacter == nil {
                 try? await Task.sleep(nanoseconds: 70_000_000)
                 guard !Task.isCancelled else { return }
             }
-            let lspItems = await LSPManager.shared.requestCompletions(
+            let scoped = await LSPManager.shared.requestCompletionList(
                 url: fileURL,
                 language: language,
                 content: content,
                 line: pos.line,
                 character: pos.character,
+                triggerCharacter: triggerCharacter,
                 workspaceRoot: root
-            ) ?? []
+            )
+            guard !Task.isCancelled,
+                  let list = scoped?.outcome.value,
+                  !list.items.isEmpty else {
+                return
+            }
 
             await MainActor.run {
-                guard let self, self.completionRevision == rev else { return }
+                guard let self,
+                      self.completionRevision == rev,
+                      self.currentTabID == expectedTabID,
+                      !self.textView.hasMarkedText(),
+                      self.window?.firstResponder === self.textView,
+                      self.textView.string == content else {
+                    return
+                }
                 let currentCursor = self.textView.selectionManager.textSelections.first?.range.location ?? 0
                 guard currentCursor == cursor else { return }
-                guard !lspItems.isEmpty else { return }
                 let merged = LocalCompletionProvider.mergeAndRank(
                     prefix: prefix,
                     language: language,
                     documentText: content,
-                    lspItems: lspItems,
+                    lspItems: list.items,
                     beforeCursorOnLine: beforeCursorOnLine,
-                    prefixRange: prefixRange
+                    prefixRange: prefixRange,
+                    documentURL: fileURL
                 )
                 if !merged.isEmpty {
-                    self.showCompletionPopup(items: merged, prefixRange: prefixRange, cursorOffset: cursor)
+                    self.showCompletionPopup(items: merged, prefixRange: prefixRange, cursorOffset: cursor, isIncomplete: list.isIncomplete)
                 }
             }
         }
     }
 
-    private func showCompletionPopup(items: [LSPCompletionItem], prefixRange: NSRange, cursorOffset: Int) {
+    private func scheduleCompletionResolve(index: Int, item: LSPCompletionItem) {
+        completionResolveTask?.cancel()
+        guard !item.isLocalFallback,
+              item.rawPayload != nil,
+              item.documentation == nil || item.additionalTextEdits.isEmpty,
+              let workspace,
+              let fileURL = displayedTab?.url else {
+            return
+        }
+        let language = textView.currentLanguage
+        let root = workspace.rootURL
+        let expectedRev = completionRevision
+        let expectedLabel = item.label
+        completionResolveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else { return }
+            guard let resolved = await LSPManager.shared.resolveCompletionItem(
+                item,
+                url: fileURL,
+                language: language,
+                workspaceRoot: root
+            ) else {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.completionRevision == expectedRev else { return }
+                self.completionState.updateResolvedItem(resolved, matchingLabel: expectedLabel, atIndex: index)
+            }
+        }
+    }
+
+    private func showCompletionPopup(items: [LSPCompletionItem], prefixRange: NSRange, cursorOffset: Int, isIncomplete: Bool = false) {
         guard !items.isEmpty, let hosting = completionHostingView else {
             dismissCompletion()
             return
         }
         textView.layoutManager.layoutLines()
-        completionState.show(items: items, prefixRange: prefixRange)
+        completionState.show(items: items, prefixRange: prefixRange, isIncomplete: isIncomplete)
 
         let anchorOffset = prefixRange.length > 0 ? prefixRange.location : cursorOffset
         let caretRect: NSRect
@@ -2146,8 +2447,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let bottomPoint = textView.convert(NSPoint(x: caretRect.minX, y: caretRect.maxY), to: self)
         let topPoint = textView.convert(NSPoint(x: caretRect.minX, y: caretRect.minY), to: self)
 
-        let popupWidth: CGFloat = 340
-        let popupHeight = min(230, CGFloat(max(1, items.count)) * 27 + 10)
+        let popupWidth: CGFloat = 420
+        let hasDoc = items.first?.documentation?.isEmpty == false
+        let popupHeight = min(280, CGFloat(max(1, items.count)) * 27 + 10 + (hasDoc ? 48 : 0))
         let x = max(8, min(bottomPoint.x, max(8, bounds.width - popupWidth - 8)))
 
         var y = bottomPoint.y - popupHeight - 4
@@ -2165,6 +2467,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     func dismissCompletion() {
         completionTask?.cancel()
+        completionResolveTask?.cancel()
         completionState.dismiss()
         completionHostingView?.isHidden = true
     }
@@ -2190,27 +2493,76 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let fallbackRange = completionState.prefixRange
         dismissCompletion()
         guard textView.isEditable, let storage = textView.textStorage else { return }
-        let range: NSRange
-        if let editRange = item.textEditRange,
-           let resolved = exactNSRange(for: editRange),
-           resolved.max <= storage.length {
-            range = resolved
-        } else {
-            range = fallbackRange
+
+        let snapshotText = storage.string
+        let plan: CompletionEditApplicator.ValidatedCompletionPlan
+        switch CompletionEditApplicator.validate(
+            item: item,
+            fallbackRange: fallbackRange,
+            snapshotText: snapshotText
+        ) {
+        case .success(let validated):
+            plan = validated
+        case .failure(let reason):
+            workspace?.statusMessage = reason.localizedDescription
+            return
         }
-        guard range.location >= 0, range.max <= storage.length else { return }
+
+        // Compute leading indentation of target line for multi-line snippet expansion.
+        let nsSnapshot = snapshotText as NSString
+        let lineRange = nsSnapshot.lineRange(for: NSRange(location: min(plan.mainRange.location, nsSnapshot.length), length: 0))
+        let lineText = nsSnapshot.substring(with: lineRange)
+        let indent = SnippetParser.leadingIndent(of: lineText)
+        let lineEnding = displayedTab?.lineEnding.rawValue ?? "\n"
+
+        let parsedSnippet: ParsedSnippet?
+        if let template = plan.snippetTemplate, SnippetParser.containsSnippetSyntax(template) {
+            parsedSnippet = SnippetParser.parse(template, lineIndent: indent, lineEnding: lineEnding)
+        } else {
+            parsedSnippet = nil
+        }
+
+        let effectiveMainText = parsedSnippet?.expandedText ?? plan.mainReplacement
+
+        // Apply main edit + additionalTextEdits in a SINGLE undo grouping so one Cmd+Z restores everything cleanly.
         isProgrammaticUpdate = true
-        textView.replaceCharacters(in: range, with: item.insertText)
-        let newLoc = min(storage.length, range.location + (item.insertText as NSString).length)
-        textView.selectionManager.setSelectedRange(NSRange(location: newLoc, length: 0))
+        let undoMgr = textView._undoManager
+        undoMgr?.beginUndoGrouping()
+        for edit in plan.sortedEdits {
+            let replacement = (edit.order == item.additionalTextEdits.count) ? effectiveMainText : edit.newText
+            guard edit.range.location >= 0, edit.range.location + edit.range.length <= storage.length else {
+                continue
+            }
+            textView.replaceCharacters(in: edit.range, with: replacement, skipUpdateSelection: true)
+        }
+        undoMgr?.endUndoGrouping()
+
+        let insertionStart = min(plan.finalMainStartOffset, storage.length)
+        if let parsedSnippet,
+           let session = SnippetSession(parsed: parsedSnippet, insertionOffset: insertionStart, tabID: currentTabID) {
+            activeSnippetSession = session
+            if let firstRange = session.primarySelectionRange {
+                let safeLoc = max(0, min(firstRange.location, storage.length))
+                let safeLen = max(0, min(firstRange.length, storage.length - safeLoc))
+                textView.selectionManager.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
+            }
+            updateSnippetEmphases()
+        } else {
+            activeSnippetSession?.cancel()
+            activeSnippetSession = nil
+            clearSnippetEmphases()
+            let newLoc = min(storage.length, insertionStart + (effectiveMainText as NSString).length)
+            textView.selectionManager.setSelectedRange(NSRange(location: newLoc, length: 0))
+        }
         isProgrammaticUpdate = false
+
         if let tabID = currentTabID {
             workspace?.updateTabContent(tabID: tabID, newContent: textView.string, sourcePane: pane)
         } else {
             workspace?.updateActiveTabContent(textView.string)
         }
         gutterView.needsDisplay = true
-        invalidateHighlightCache(fromUTF16Offset: range.location)
+        invalidateHighlightCache(fromUTF16Offset: min(plan.mainRange.location, plan.finalMainStartOffset))
         scheduleViewportHighlight(debounceMs: 0)
         focusEditor()
     }
@@ -2297,15 +2649,27 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             await MainActor.run { [weak self] in
                 guard let self, self.hoverRevision == rev else { return }
                 if let sig {
-                    self.showHoverPopup(text: sig.formattedDisplayString(), anchorOffset: offset)
+                    self.showSignaturePopup(sig, anchorOffset: offset)
+                } else if self.hoverState.isSignatureMode {
+                    self.dismissHover()
                 }
             }
         }
     }
 
+    private func showSignaturePopup(_ help: LSPSignatureHelp, anchorOffset: Int) {
+        guard let hosting = hoverHostingView else { return }
+        hoverState.showSignature(help)
+        positionHoverPopup(text: help.formattedDisplayString(), anchorOffset: anchorOffset, hosting: hosting)
+    }
+
     private func showHoverPopup(text: String, anchorOffset: Int) {
         guard let hosting = hoverHostingView else { return }
         hoverState.show(text)
+        positionHoverPopup(text: text, anchorOffset: anchorOffset, hosting: hosting)
+    }
+
+    private func positionHoverPopup(text: String, anchorOffset: Int, hosting: NSHostingView<HoverPopupView>) {
 
         textView.layoutManager.layoutLines()
         let anchorRect: NSRect
@@ -2344,44 +2708,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func goToDefinition(atOffset offset: Int) {
+        navigate(kind: .definition, isPeek: false, atOffset: offset)
+    }
+
+    func navigate(kind: LSPNavigationKind, isPeek: Bool, atOffset offset: Int) {
         guard !isLargeFileMode,
               let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
-              let fileURL = tab.url,
               let pos = lspPosition(for: offset) else {
             return
         }
-        let content = tab.content
-        let language = tab.language
-        let root = workspace.rootURL
-        let targetPane = pane
-
-        Task { [weak workspace] in
-            let locations = await LSPManager.shared.requestDefinition(
-                url: fileURL,
-                language: language,
-                content: content,
-                line: pos.line,
-                character: pos.character,
-                workspaceRoot: root
-            )
-            await MainActor.run {
-                guard let workspace else { return }
-                guard let first = locations.first,
-                      let targetURL = URL(string: first.uri),
-                      targetURL.isFileURL else {
-                    workspace.statusMessage = L10n("lsp.definition.notFound")
-                    return
-                }
-                workspace.openFile(
-                    url: targetURL.standardized,
-                    atLine: first.range.start.line + 1,
-                    atColumn: first.range.start.character + 1,
-                    recordHistory: true,
-                    targetPane: targetPane
-                )
-            }
-        }
+        workspace.navigate(kind: kind, isPeek: isPeek, from: tab, line: pos.line, character: pos.character, originatingPane: pane)
     }
 
     func findReferences(atOffset offset: Int) {
@@ -2453,7 +2790,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         return true
     }
 
-    func triggerCodeActions() {
+    func triggerCodeActions(forDiagnostic targetDiagnostic: LSPDiagnostic? = nil) {
         guard !isLargeFileMode,
               let workspace,
               let tab = displayedTab ?? workspace.focusedTab,
@@ -2468,10 +2805,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
 
         let fileDiags = workspace.diagnostics(for: tab)
-        let overlappingDiags = fileDiags.filter { diag in
-            diag.range.start.line <= endPos.line && diag.range.end.line >= startPos.line
+        let overlappingDiags: [LSPDiagnostic]
+        let requestRange: LSPRange
+        if let targetDiagnostic {
+            overlappingDiags = [targetDiagnostic]
+            requestRange = targetDiagnostic.range
+        } else {
+            overlappingDiags = fileDiags.filter { diag in
+                diag.range.start.line <= endPos.line && diag.range.end.line >= startPos.line
+            }
+            requestRange = overlappingDiags.first?.range ?? LSPRange(start: startPos, end: endPos)
         }
-        let requestRange = overlappingDiags.first?.range ?? LSPRange(start: startPos, end: endPos)
         let content = tab.content
         let language = tab.language
         let root = workspace.rootURL
@@ -2492,22 +2836,84 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     workspace.statusMessage = L10n("lsp.codeAction.none")
                     return
                 }
-                self.presentCodeActionsMenu(actions, anchorOffset: anchorOffset)
+                self.presentCodeActionsMenu(actions, fileURL: fileURL, language: language, workspaceRoot: root, anchorOffset: anchorOffset)
             }
         }
     }
 
-    private func presentCodeActionsMenu(_ actions: [LSPCodeAction], anchorOffset: Int) {
+    private func presentCodeActionsMenu(
+        _ actions: [LSPCodeAction],
+        fileURL: URL,
+        language: CodeLanguage,
+        workspaceRoot: URL,
+        anchorOffset: Int
+    ) {
         let menu = NSMenu(title: L10n("menu.edit.quickFix"))
         activeCodeActionMenuTargets.removeAll()
         for action in actions {
-            let title = action.isPreferred ? "★ \(action.title)" : action.title
+            var prefix = action.isPreferred ? "★ " : ""
+            if let kind = action.kind {
+                if kind.hasPrefix("source.organizeImports") {
+                    prefix += "[\(L10n("lsp.codeAction.organizeImports"))] "
+                } else if kind.hasPrefix("source.fixAll") {
+                    prefix += "[\(L10n("lsp.codeAction.fixAll"))] "
+                } else if kind.hasPrefix("refactor") {
+                    prefix += "[\(L10n("lsp.codeAction.refactor"))] "
+                } else if kind.hasPrefix("quickfix") {
+                    prefix += "[\(L10n("lsp.codeAction.quickFix"))] "
+                }
+            }
+            var title = prefix + action.title
+            if let disabled = action.disabledReason, !disabled.isEmpty {
+                title += " (\(disabled))"
+            } else if action.hasUnsupportedCommand {
+                title += " [\(L10n("lsp.codeAction.unsupportedCommand"))]"
+            }
+            let item = NSMenuItem(title: title, action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+            if action.isDisabled {
+                item.isEnabled = false
+                menu.addItem(item)
+                continue
+            }
             let target = CodeActionMenuTarget { [weak self] in
-                guard let edit = action.edit else { return }
-                _ = self?.workspace?.applyWorkspaceEdit(edit, description: action.title)
+                guard let self, let workspace = self.workspace else { return }
+                if action.hasUnsupportedCommand {
+                    let cmdName = action.commandID ?? action.title
+                    workspace.statusMessage = L10n("lsp.codeAction.unsupportedCommandDetail", cmdName)
+                    return
+                }
+                if let edit = action.edit {
+                    if edit.effectiveOperations.count > 1 || edit.hasUnsupportedOperations {
+                        workspace.presentRefactorPreview(for: edit, title: action.title)
+                    } else {
+                        _ = workspace.applyWorkspaceEdit(edit, description: action.title)
+                    }
+                    return
+                }
+                if action.needsResolve {
+                    Task { [weak workspace] in
+                        let resolved = await LSPManager.shared.resolveCodeAction(
+                            action,
+                            url: fileURL,
+                            language: language,
+                            workspaceRoot: workspaceRoot
+                        )
+                        await MainActor.run {
+                            guard let workspace else { return }
+                            if let edit = resolved?.edit {
+                                if edit.effectiveOperations.count > 1 || edit.hasUnsupportedOperations {
+                                    workspace.presentRefactorPreview(for: edit, title: action.title)
+                                } else {
+                                    _ = workspace.applyWorkspaceEdit(edit, description: action.title)
+                                }
+                            } else {
+                                workspace.statusMessage = L10n("lsp.codeAction.unsupportedCommandDetail", action.commandID ?? action.title)
+                            }
+                        }
+                    }
+                }
             }
             activeCodeActionMenuTargets.append(target)
-            let item = NSMenuItem(title: title, action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
             item.target = target
             menu.addItem(item)
         }
@@ -2539,7 +2945,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let fallbackName = fallbackWordRange.length > 0 ? nsText.substring(with: fallbackWordRange) : ""
 
         Task { [weak self, weak workspace] in
-            let prepared = await LSPManager.shared.requestPrepareRename(
+            let outcome = await LSPManager.shared.requestPrepareRenameOutcome(
                 url: fileURL,
                 language: language,
                 content: content,
@@ -2550,17 +2956,34 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             await MainActor.run {
                 guard let self, let workspace else { return }
                 let initialName: String
-                if let placeholder = prepared?.placeholder, !placeholder.isEmpty {
-                    initialName = placeholder
-                } else if let prepRange = prepared?.range,
-                          let nsRange = self.exactNSRange(for: prepRange),
-                          nsRange.max <= self.textView.textStorage.length {
-                    initialName = (self.textView.textStorage.string as NSString).substring(with: nsRange)
-                } else {
+                switch outcome {
+                case .success(let prepared):
+                    if let placeholder = prepared.placeholder, !placeholder.isEmpty {
+                        initialName = placeholder
+                    } else if let nsRange = self.exactNSRange(for: prepared.range),
+                              nsRange.max <= self.textView.textStorage.length {
+                        initialName = (self.textView.textStorage.string as NSString).substring(with: nsRange)
+                    } else {
+                        initialName = fallbackName
+                    }
+                case .empty:
+                    // Server supports rename without prepareRename
                     initialName = fallbackName
+                case .failure(let reason):
+                    let msg: String
+                    switch reason {
+                    case .unsupported: msg = L10n("lsp.rename.noServer")
+                    case .timedOut: msg = L10n("lsp.error.timeout")
+                    case .cancelled: return
+                    case .serverExited: msg = L10n("lsp.error.serverExited")
+                    case .serverError(let detail): msg = detail.isEmpty ? L10n("lsp.rename.cannotRenameHere") : detail
+                    }
+                    workspace.statusMessage = msg
+                    return
                 }
 
-                guard self.currentTabID == expectedTabID,
+                guard !initialName.isEmpty,
+                      self.currentTabID == expectedTabID,
                       self.displayedTab?.content == content,
                       let newName = self.promptRenameNewName(initialName: initialName),
                       !newName.isEmpty,
@@ -2573,7 +2996,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 }
 
                 Task { [weak workspace] in
-                    let edit = await LSPManager.shared.requestRename(
+                    let renameOutcome = await LSPManager.shared.requestRenameOutcome(
                         url: fileURL,
                         language: language,
                         content: content,
@@ -2584,10 +3007,19 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     )
                     await MainActor.run {
                         guard let workspace else { return }
-                        if let edit, !edit.isEmpty {
-                            _ = workspace.applyWorkspaceEdit(edit, description: L10n("lsp.rename.title"))
-                        } else {
+                        switch renameOutcome {
+                        case .success(let edit):
+                            workspace.presentRefactorPreview(for: edit, title: L10n("lsp.rename.previewTitleFormat", initialName, newName))
+                        case .empty:
                             workspace.statusMessage = L10n("lsp.rename.unavailable")
+                        case .failure(let reason):
+                            switch reason {
+                            case .unsupported: workspace.statusMessage = L10n("lsp.rename.noServer")
+                            case .timedOut: workspace.statusMessage = L10n("lsp.error.timeout")
+                            case .cancelled: break
+                            case .serverExited: workspace.statusMessage = L10n("lsp.error.serverExited")
+                            case .serverError(let detail): workspace.statusMessage = detail
+                            }
                         }
                     }
                 }
@@ -2669,6 +3101,26 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
                 let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
                 view.goToDefinition(atOffset: offset)
             },
+            goToDeclaration: { [weak view] in
+                guard let view else { return }
+                let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
+                view.navigate(kind: .declaration, isPeek: false, atOffset: offset)
+            },
+            goToTypeDefinition: { [weak view] in
+                guard let view else { return }
+                let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
+                view.navigate(kind: .typeDefinition, isPeek: false, atOffset: offset)
+            },
+            goToImplementation: { [weak view] in
+                guard let view else { return }
+                let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
+                view.navigate(kind: .implementation, isPeek: false, atOffset: offset)
+            },
+            peekDefinition: { [weak view] in
+                guard let view else { return }
+                let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
+                view.navigate(kind: .definition, isPeek: true, atOffset: offset)
+            },
             findReferences: { [weak view] in
                 guard let view else { return }
                 let offset = view.textView.selectionManager.textSelections.first?.range.location ?? 0
@@ -2718,6 +3170,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             requestCodeActions: { [weak view] in
                 view?.triggerCodeActions()
+            },
+            requestCodeActionsForDiagnostic: { [weak view] diag in
+                view?.triggerCodeActions(forDiagnostic: diag)
             },
             requestRename: { [weak view] in
                 view?.triggerRenameSymbol()

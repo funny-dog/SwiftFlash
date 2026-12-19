@@ -18,6 +18,93 @@ struct LSPLocation: Codable, Equatable, Hashable, Sendable {
     let range: LSPRange
 }
 
+struct LSPServerCapabilities: Equatable, Sendable {
+    var textDocumentSync: LSPTextDocumentSyncKind = .full
+    var completionProvider: Bool = false
+    var completionTriggerCharacters: [String] = []
+    var completionResolveProvider: Bool = false
+    var hoverProvider: Bool = false
+    var signatureHelpProvider: Bool = false
+    var signatureHelpTriggerCharacters: [String] = []
+    var signatureHelpRetriggerCharacters: [String] = []
+    var definitionProvider: Bool = false
+    var declarationProvider: Bool = false
+    var typeDefinitionProvider: Bool = false
+    var implementationProvider: Bool = false
+    var referencesProvider: Bool = false
+    var documentHighlightProvider: Bool = false
+    var documentSymbolProvider: Bool = false
+    var workspaceSymbolProvider: Bool = false
+    var codeActionProvider: Bool = false
+    var codeActionResolveProvider: Bool = false
+    var documentFormattingProvider: Bool = false
+    var documentRangeFormattingProvider: Bool = false
+    var renameProvider: Bool = false
+    var renamePrepareProvider: Bool = false
+    var semanticTokensLegend: LSPSemanticTokensLegend?
+    var supportsSemanticTokensRange: Bool = false
+
+    static let empty = LSPServerCapabilities()
+}
+
+enum LSPRequestFailure: Equatable, Sendable {
+    case unsupported
+    case timedOut
+    case cancelled
+    case serverExited
+    case serverError(String)
+}
+
+enum LSPRequestOutcome<T: Sendable>: Sendable {
+    case success(T)
+    case empty
+    case failure(LSPRequestFailure)
+
+    var value: T? {
+        if case .success(let v) = self { return v }
+        return nil
+    }
+}
+
+struct LSPScopedResult<T: Sendable>: Sendable {
+    let workspaceRoot: URL
+    let sessionID: UUID
+    let documentURI: String
+    let documentVersion: Int?
+    let outcome: LSPRequestOutcome<T>
+}
+
+enum LSPRuntimeState: Equatable, Sendable {
+    case notInstalled
+    case starting
+    case ready
+    case disabled
+    case failed(String)
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+}
+
+enum LSPNavigationKind: String, Equatable, Sendable {
+    case definition
+    case declaration
+    case typeDefinition
+    case implementation
+}
+
+enum LSPDocumentHighlightKind: Int, Codable, Equatable, Hashable, Sendable {
+    case text = 1
+    case read = 2
+    case write = 3
+}
+
+struct LSPDocumentHighlight: Equatable, Hashable, Sendable {
+    let range: LSPRange
+    let kind: LSPDocumentHighlightKind
+}
+
 struct LSPHover: Equatable, Sendable {
     let contents: String
     let range: LSPRange?
@@ -26,6 +113,13 @@ struct LSPHover: Equatable, Sendable {
 struct LSPTextEdit: Equatable, Sendable {
     let range: LSPRange
     let newText: String
+    let annotationId: String?
+
+    init(range: LSPRange, newText: String, annotationId: String? = nil) {
+        self.range = range
+        self.newText = newText
+        self.annotationId = annotationId
+    }
 }
 
 enum LSPTextDocumentSyncKind: Int, Equatable, Sendable {
@@ -39,11 +133,56 @@ struct LSPContentChangeEvent: Equatable, Sendable {
     let text: String
 }
 
+struct LSPChangeAnnotation: Equatable, Sendable {
+    let label: String
+    let needsConfirmation: Bool?
+    let description: String?
+}
+
+struct LSPTextDocumentEditOperation: Equatable, Sendable {
+    let uri: String
+    let version: Int?
+    let edits: [LSPTextEdit]
+}
+
 struct LSPWorkspaceEdit: Equatable, Sendable {
     let changesByURI: [String: [LSPTextEdit]]
+    let orderedOperations: [LSPTextDocumentEditOperation]
+    let changeAnnotations: [String: LSPChangeAnnotation]
+    let unsupportedOperations: [String]
+    let usesOrderedDocumentChanges: Bool
+
+    init(
+        changesByURI: [String: [LSPTextEdit]],
+        orderedOperations: [LSPTextDocumentEditOperation] = [],
+        changeAnnotations: [String: LSPChangeAnnotation] = [:],
+        unsupportedOperations: [String] = [],
+        usesOrderedDocumentChanges: Bool = false
+    ) {
+        self.changesByURI = changesByURI
+        self.orderedOperations = orderedOperations
+        self.changeAnnotations = changeAnnotations
+        self.unsupportedOperations = unsupportedOperations
+        self.usesOrderedDocumentChanges = usesOrderedDocumentChanges
+    }
 
     var isEmpty: Bool {
-        changesByURI.values.allSatisfy(\.isEmpty)
+        changesByURI.values.allSatisfy(\.isEmpty) && orderedOperations.allSatisfy { $0.edits.isEmpty } && unsupportedOperations.isEmpty
+    }
+
+    var hasUnsupportedOperations: Bool {
+        !unsupportedOperations.isEmpty
+    }
+
+    /// Returns per-URI ordered edit operations preserving `documentChanges` order when present.
+    var effectiveOperations: [LSPTextDocumentEditOperation] {
+        if usesOrderedDocumentChanges || !orderedOperations.isEmpty {
+            return orderedOperations
+        }
+        return changesByURI.keys.sorted().compactMap { uri in
+            guard let edits = changesByURI[uri], !edits.isEmpty else { return nil }
+            return LSPTextDocumentEditOperation(uri: uri, version: nil, edits: edits)
+        }
     }
 }
 
@@ -53,19 +192,52 @@ struct LSPCodeAction: Identifiable, Equatable, Sendable {
     let kind: String?
     let isPreferred: Bool
     let edit: LSPWorkspaceEdit?
+    let disabledReason: String?
+    let commandID: String?
+    let commandTitle: String?
+    let needsResolve: Bool
+    let rawPayload: Data?
 
     init(
         id: UUID = UUID(),
         title: String,
         kind: String? = nil,
         isPreferred: Bool = false,
-        edit: LSPWorkspaceEdit? = nil
+        edit: LSPWorkspaceEdit? = nil,
+        disabledReason: String? = nil,
+        commandID: String? = nil,
+        commandTitle: String? = nil,
+        needsResolve: Bool = false,
+        rawPayload: Data? = nil
     ) {
         self.id = id
         self.title = title
         self.kind = kind
         self.isPreferred = isPreferred
         self.edit = edit
+        self.disabledReason = disabledReason
+        self.commandID = commandID
+        self.commandTitle = commandTitle
+        self.needsResolve = needsResolve
+        self.rawPayload = rawPayload
+    }
+
+    var isDisabled: Bool {
+        disabledReason != nil
+    }
+
+    var hasUnsupportedCommand: Bool {
+        guard let cmd = commandID, !cmd.isEmpty else { return false }
+        return edit == nil && !needsResolve
+    }
+
+    var categoryOrder: Int {
+        guard let kind else { return 4 }
+        if kind.hasPrefix("quickfix") { return 0 }
+        if kind.hasPrefix("source.fixAll") { return 1 }
+        if kind.hasPrefix("source.organizeImports") { return 2 }
+        if kind.hasPrefix("refactor") { return 3 }
+        return 4
     }
 }
 
@@ -88,32 +260,87 @@ struct LSPSemanticToken: Equatable, Sendable {
 
 struct LSPSignatureParameter: Equatable, Sendable {
     let label: String
+    let documentation: String?
+
+    init(label: String, documentation: String? = nil) {
+        self.label = label
+        self.documentation = documentation
+    }
+}
+
+struct LSPSignatureInformation: Equatable, Sendable {
+    let label: String
+    let parameters: [LSPSignatureParameter]
+    let activeParameter: Int?
+    let documentation: String?
 }
 
 struct LSPSignatureHelp: Equatable, Sendable {
+    let signatures: [LSPSignatureInformation]
+    let activeSignature: Int
     let label: String
     let parameters: [LSPSignatureParameter]
     let activeParameter: Int?
     let documentation: String?
 
+    init(
+        label: String,
+        parameters: [LSPSignatureParameter],
+        activeParameter: Int?,
+        documentation: String?,
+        signatures: [LSPSignatureInformation]? = nil,
+        activeSignature: Int = 0
+    ) {
+        let resolvedSigs = (signatures?.isEmpty == false)
+            ? signatures!
+            : [LSPSignatureInformation(label: label, parameters: parameters, activeParameter: activeParameter, documentation: documentation)]
+        let clampedActive = min(max(0, activeSignature), max(0, resolvedSigs.count - 1))
+        self.signatures = resolvedSigs
+        self.activeSignature = clampedActive
+        let current = resolvedSigs[clampedActive]
+        self.label = current.label
+        self.parameters = current.parameters
+        self.activeParameter = current.activeParameter ?? activeParameter
+        self.documentation = current.documentation
+    }
+
+    func switchingSignature(delta: Int) -> LSPSignatureHelp {
+        guard signatures.count > 1 else { return self }
+        let nextIdx = (activeSignature + delta + signatures.count) % signatures.count
+        let next = signatures[nextIdx]
+        return LSPSignatureHelp(
+            label: next.label,
+            parameters: next.parameters,
+            activeParameter: next.activeParameter,
+            documentation: next.documentation,
+            signatures: signatures,
+            activeSignature: nextIdx
+        )
+    }
+
     func formattedDisplayString() -> String {
+        let headerPrefix = signatures.count > 1 ? "[\(activeSignature + 1)/\(signatures.count)] " : ""
         guard let activeIdx = activeParameter,
               activeIdx >= 0,
               activeIdx < parameters.count else {
             if let doc = documentation, !doc.isEmpty {
-                return "\(label)\n\n\(doc)"
+                return "\(headerPrefix)\(label)\n\n\(doc)"
             }
-            return label
+            return "\(headerPrefix)\(label)"
         }
         let paramLabel = parameters[activeIdx].label
         var highlighted = label
         if !paramLabel.isEmpty, let r = highlighted.range(of: paramLabel) {
             highlighted.replaceSubrange(r, with: "«\(paramLabel)»")
         }
-        if let doc = documentation, !doc.isEmpty {
-            return "\(highlighted)\n\n\(doc)"
+        var parts: [String] = ["\(headerPrefix)\(highlighted)"]
+        if let paramDoc = parameters[activeIdx].documentation, !paramDoc.isEmpty {
+            parts.append(paramDoc)
         }
-        return highlighted
+        if let doc = documentation, !doc.isEmpty {
+            parts.append(doc)
+        }
+        return parts.joined(separator: "\n\n")
     }
 }
 
@@ -239,15 +466,37 @@ enum LSPDiagnosticSeverity: Int, Codable, Equatable, Hashable, Sendable {
     }
 }
 
+struct LSPDiagnosticRelatedInformation: Codable, Equatable, Hashable, Sendable {
+    let location: LSPLocation
+    let message: String
+}
+
 struct LSPDiagnostic: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String {
-        "\(range.start.line):\(range.start.character)-\(range.end.line):\(range.end.character):\(severity.rawValue):\(message)"
+        "\(range.start.line):\(range.start.character)-\(range.end.line):\(range.end.character):\(severity.rawValue):\(code ?? ""):\(source ?? ""):\(message)"
     }
     let range: LSPRange
     let severity: LSPDiagnosticSeverity
     let code: String?
     let source: String?
     let message: String
+    let relatedInformation: [LSPDiagnosticRelatedInformation]
+
+    init(
+        range: LSPRange,
+        severity: LSPDiagnosticSeverity,
+        code: String? = nil,
+        source: String? = nil,
+        message: String,
+        relatedInformation: [LSPDiagnosticRelatedInformation] = []
+    ) {
+        self.range = range
+        self.severity = severity
+        self.code = code
+        self.source = source
+        self.message = message
+        self.relatedInformation = relatedInformation
+    }
 }
 
 struct WorkspaceDiagnosticEntry: Identifiable, Equatable, Sendable {
@@ -325,17 +574,35 @@ enum LSPCompletionKind: Int, Codable, Equatable, Hashable, Sendable {
     }
 }
 
+enum LSPInsertTextFormat: Int, Codable, Equatable, Hashable, Sendable {
+    case plainText = 1
+    case snippet = 2
+}
+
+struct LSPCompletionList: Equatable, Sendable {
+    let isIncomplete: Bool
+    let items: [LSPCompletionItem]
+}
+
 struct LSPCompletionItem: Identifiable, Equatable, Sendable {
-    var id: String { "\(label)|\(kind.rawValue)|\(detail ?? "")|\(insertText)" }
+    var id: String { "\(label)|\(kind.rawValue)|\(detail ?? "")|\(insertText)|\(sourceLabel ?? "")" }
     let label: String
     let kind: LSPCompletionKind
     let detail: String?
     let documentation: String?
     let insertText: String
+    let rawSnippetText: String?
+    let insertTextFormat: LSPInsertTextFormat
     let filterText: String
     let sortText: String
     let isLocalFallback: Bool
+    let sourceLabel: String?
     let textEditRange: LSPRange?
+    let insertReplaceInsertRange: LSPRange?
+    let insertReplaceReplaceRange: LSPRange?
+    let additionalTextEdits: [LSPTextEdit]
+    let deprecated: Bool
+    let rawPayload: Data?
 
     init(
         label: String,
@@ -346,17 +613,50 @@ struct LSPCompletionItem: Identifiable, Equatable, Sendable {
         filterText: String,
         sortText: String,
         isLocalFallback: Bool,
-        textEditRange: LSPRange? = nil
+        textEditRange: LSPRange? = nil,
+        rawSnippetText: String? = nil,
+        insertTextFormat: LSPInsertTextFormat = .plainText,
+        sourceLabel: String? = nil,
+        insertReplaceInsertRange: LSPRange? = nil,
+        insertReplaceReplaceRange: LSPRange? = nil,
+        additionalTextEdits: [LSPTextEdit] = [],
+        deprecated: Bool = false,
+        rawPayload: Data? = nil
     ) {
         self.label = label
         self.kind = kind
         self.detail = detail
         self.documentation = documentation
         self.insertText = insertText
+        self.rawSnippetText = rawSnippetText
+        self.insertTextFormat = insertTextFormat
         self.filterText = filterText
         self.sortText = sortText
         self.isLocalFallback = isLocalFallback
+        self.sourceLabel = sourceLabel
         self.textEditRange = textEditRange
+        self.insertReplaceInsertRange = insertReplaceInsertRange
+        self.insertReplaceReplaceRange = insertReplaceReplaceRange
+        self.additionalTextEdits = additionalTextEdits
+        self.deprecated = deprecated
+        self.rawPayload = rawPayload
+    }
+
+    var effectiveSnippetText: String? {
+        if insertTextFormat == .snippet {
+            return rawSnippetText ?? insertText
+        }
+        return nil
+    }
+
+    var displaySourceBadge: String {
+        if let sourceLabel, !sourceLabel.isEmpty {
+            return sourceLabel
+        }
+        if kind == .snippet {
+            return "Snippet"
+        }
+        return isLocalFallback ? "Local" : "LSP"
     }
 }
 
@@ -488,6 +788,13 @@ enum LSPServerCatalog {
 
 // MARK: - User-Defined Languages & External Stdio LSP (~/.config/swiftflash/languages.json)
 
+struct DeclarativeSnippet: Codable, Equatable, Sendable {
+    let prefix: String
+    let label: String?
+    let body: String
+    let description: String?
+}
+
 struct CustomLanguageLSPConfig: Codable, Equatable, Sendable {
     let id: String?
     let displayName: String?
@@ -499,12 +806,47 @@ struct CustomLanguageConfig: Codable, Equatable, Sendable {
     let id: String
     let name: String
     let extensions: [String]
+    let filenames: [String]?
     let lineComment: String?
+    let blockCommentStart: String?
+    let blockCommentEnd: String?
+    let bracketPairs: [[String]]?
     let keywords: [String]?
+    let snippets: [DeclarativeSnippet]?
     let lsp: CustomLanguageLSPConfig?
+
+    init(
+        id: String,
+        name: String,
+        extensions: [String],
+        filenames: [String]? = nil,
+        lineComment: String? = nil,
+        blockCommentStart: String? = nil,
+        blockCommentEnd: String? = nil,
+        bracketPairs: [[String]]? = nil,
+        keywords: [String]? = nil,
+        snippets: [DeclarativeSnippet]? = nil,
+        lsp: CustomLanguageLSPConfig? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.extensions = extensions
+        self.filenames = filenames
+        self.lineComment = lineComment
+        self.blockCommentStart = blockCommentStart
+        self.blockCommentEnd = blockCommentEnd
+        self.bracketPairs = bracketPairs
+        self.keywords = keywords
+        self.snippets = snippets
+        self.lsp = lsp
+    }
 
     var normalizedExtensions: Set<String> {
         Set(extensions.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased() }.filter { !$0.isEmpty })
+    }
+
+    var normalizedFilenames: Set<String> {
+        Set((filenames ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
     }
 
     var lspServerDefinition: LSPServerDefinition? {
@@ -525,8 +867,15 @@ struct CustomLanguageConfig: Codable, Equatable, Sendable {
 
 struct CustomLanguagesFileSchema: Codable, Equatable, Sendable {
     let languages: [CustomLanguageConfig]
+    let snippets: [String: [DeclarativeSnippet]]?
+
+    init(languages: [CustomLanguageConfig], snippets: [String: [DeclarativeSnippet]]? = nil) {
+        self.languages = languages
+        self.snippets = snippets
+    }
 }
 
+/// Priority: Built-in < Plugin declarative languages/snippets < User (~/.config/swiftflash/languages.json).
 final class CustomLanguageRegistry: @unchecked Sendable {
     static let shared = CustomLanguageRegistry()
 
@@ -538,63 +887,391 @@ final class CustomLanguageRegistry: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var configsByExtension: [String: CustomLanguageConfig] = [:]
-    private var configsList: [CustomLanguageConfig] = []
+    private var pluginConfigsList: [CustomLanguageConfig] = []
+    private var pluginSnippetsByLanguage: [String: [DeclarativeSnippet]] = [:]
+    private var userConfigsList: [CustomLanguageConfig] = []
+    private var userSnippetsByLanguage: [String: [DeclarativeSnippet]] = [:]
+    private var mergedConfigsByExtension: [String: CustomLanguageConfig] = [:]
+    private var mergedConfigsByFilename: [String: CustomLanguageConfig] = [:]
+    private var mergedConfigsByID: [String: CustomLanguageConfig] = [:]
+    private var mergedConfigsList: [CustomLanguageConfig] = []
+    private(set) var lastLoadError: String?
 
     private init() {
         reload(from: Self.defaultConfigURL)
     }
 
+    private func rebuildMergedLocked() {
+        var extMap: [String: CustomLanguageConfig] = [:]
+        var nameMap: [String: CustomLanguageConfig] = [:]
+        var idMap: [String: CustomLanguageConfig] = [:]
+
+        // Layer 1: plugin declarative languages
+        for lang in pluginConfigsList {
+            idMap[lang.id.lowercased()] = lang
+            for ext in lang.normalizedExtensions { extMap[ext] = lang }
+            for fname in lang.normalizedFilenames { nameMap[fname] = lang }
+        }
+        // Layer 2: user config overrides plugin config
+        for lang in userConfigsList {
+            idMap[lang.id.lowercased()] = lang
+            for ext in lang.normalizedExtensions { extMap[ext] = lang }
+            for fname in lang.normalizedFilenames { nameMap[fname] = lang }
+        }
+
+        mergedConfigsByExtension = extMap
+        mergedConfigsByFilename = nameMap
+        mergedConfigsByID = idMap
+        mergedConfigsList = Array(idMap.values).sorted { $0.id < $1.id }
+    }
+
     @discardableResult
     func reload(from url: URL = defaultConfigURL) -> Bool {
-        guard let data = try? Data(contentsOf: url),
-              let schema = try? JSONDecoder().decode(CustomLanguagesFileSchema.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: url.path) else {
             lock.withLock {
-                configsList = []
-                configsByExtension = [:]
+                userConfigsList = []
+                userSnippetsByLanguage = [:]
+                lastLoadError = nil
+                rebuildMergedLocked()
             }
             return false
         }
-        var extMap: [String: CustomLanguageConfig] = [:]
-        for lang in schema.languages {
-            for ext in lang.normalizedExtensions {
-                extMap[ext] = lang
+        do {
+            let data = try Data(contentsOf: url)
+            let schema = try JSONDecoder().decode(CustomLanguagesFileSchema.self, from: data)
+            let validLangs = schema.languages.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let snips = (schema.snippets ?? [:]).reduce(into: [String: [DeclarativeSnippet]]()) { acc, pair in
+                acc[pair.key.lowercased()] = pair.value.filter { !$0.prefix.isEmpty }
             }
+            lock.withLock {
+                userConfigsList = validLangs
+                userSnippetsByLanguage = snips
+                lastLoadError = nil
+                rebuildMergedLocked()
+            }
+            return true
+        } catch {
+            lock.withLock {
+                userConfigsList = []
+                userSnippetsByLanguage = [:]
+                lastLoadError = error.localizedDescription
+                rebuildMergedLocked()
+            }
+            return false
         }
+    }
+
+    /// Registers declarative languages and snippets contributed by enabled plugins.
+    /// Plugin configs never silently override user config or start arbitrary binaries.
+    func setPluginContributions(
+        languages: [CustomLanguageConfig],
+        snippetsByLanguage: [String: [DeclarativeSnippet]]
+    ) {
         lock.withLock {
-            configsList = schema.languages
-            configsByExtension = extMap
+            // Strip any LSP executable commands from untrusted plugin language declarations (security invariant A.4 & F.3).
+            pluginConfigsList = languages.map { lang in
+                CustomLanguageConfig(
+                    id: lang.id,
+                    name: lang.name,
+                    extensions: lang.extensions,
+                    filenames: lang.filenames,
+                    lineComment: lang.lineComment,
+                    blockCommentStart: lang.blockCommentStart,
+                    blockCommentEnd: lang.blockCommentEnd,
+                    bracketPairs: lang.bracketPairs,
+                    keywords: lang.keywords,
+                    snippets: lang.snippets,
+                    lsp: nil
+                )
+            }
+            pluginSnippetsByLanguage = snippetsByLanguage.reduce(into: [String: [DeclarativeSnippet]]()) { acc, pair in
+                acc[pair.key.lowercased()] = pair.value.filter { !$0.prefix.isEmpty }
+            }
+            rebuildMergedLocked()
         }
-        return true
     }
 
     func resetToEmpty() {
         lock.withLock {
-            configsList = []
-            configsByExtension = [:]
+            pluginConfigsList = []
+            pluginSnippetsByLanguage = [:]
+            userConfigsList = []
+            userSnippetsByLanguage = [:]
+            lastLoadError = nil
+            rebuildMergedLocked()
         }
     }
 
     func config(forExtension ext: String) -> CustomLanguageConfig? {
         let key = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
         guard !key.isEmpty else { return nil }
-        return lock.withLock { configsByExtension[key] }
+        return lock.withLock { mergedConfigsByExtension[key] }
+    }
+
+    func config(forFilename filename: String) -> CustomLanguageConfig? {
+        let key = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        return lock.withLock { mergedConfigsByFilename[key] }
     }
 
     func config(forURL url: URL?) -> CustomLanguageConfig? {
-        guard let ext = url?.pathExtension, !ext.isEmpty else { return nil }
+        guard let url else { return nil }
+        if let byName = config(forFilename: url.lastPathComponent) {
+            return byName
+        }
+        let ext = url.pathExtension
+        guard !ext.isEmpty else { return nil }
         return config(forExtension: ext)
+    }
+
+    /// Returns declarative snippets merged in override priority: plugin < user (by prefix).
+    func snippets(forLanguageID languageID: String, url: URL? = nil) -> [DeclarativeSnippet] {
+        let langKey = languageID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lock.withLock {
+            var byPrefix: [String: DeclarativeSnippet] = [:]
+            let customForURL = url.flatMap { u -> CustomLanguageConfig? in
+                let fname = u.lastPathComponent.lowercased()
+                if let m = mergedConfigsByFilename[fname] { return m }
+                let ext = u.pathExtension.lowercased()
+                return ext.isEmpty ? nil : mergedConfigsByExtension[ext]
+            }
+            let effectiveID = customForURL?.id.lowercased() ?? langKey
+
+            for snip in pluginSnippetsByLanguage[effectiveID] ?? [] {
+                byPrefix[snip.prefix] = snip
+            }
+            for lang in pluginConfigsList where lang.id.lowercased() == effectiveID {
+                for snip in lang.snippets ?? [] where !snip.prefix.isEmpty {
+                    byPrefix[snip.prefix] = snip
+                }
+            }
+            for snip in userSnippetsByLanguage[effectiveID] ?? [] {
+                byPrefix[snip.prefix] = snip
+            }
+            for lang in userConfigsList where lang.id.lowercased() == effectiveID {
+                for snip in lang.snippets ?? [] where !snip.prefix.isEmpty {
+                    byPrefix[snip.prefix] = snip
+                }
+            }
+            return byPrefix.values.sorted { $0.prefix < $1.prefix }
+        }
     }
 
     func allCustomLSPDefinitions() -> [LSPServerDefinition] {
         lock.withLock {
-            configsList.compactMap(\.lspServerDefinition)
+            userConfigsList.compactMap(\.lspServerDefinition)
         }
     }
 
     func customLSPDefinition(forID id: String) -> LSPServerDefinition? {
         lock.withLock {
-            configsList.compactMap(\.lspServerDefinition).first { $0.id == id }
+            userConfigsList.compactMap(\.lspServerDefinition).first { $0.id == id }
         }
+    }
+}
+
+// MARK: - UTF-16, Path & Log Sanitization Utilities
+
+enum LSPTextUtilities {
+    /// Safely parses a `file://` URI into a standardized file `URL`, properly decoding percent escapes
+    /// (spaces, CJK characters, `#`, etc.). Returns `nil` for non-file URIs.
+    static func fileURL(fromURI uriString: String) -> URL? {
+        guard let url = URL(string: uriString), url.isFileURL else {
+            return nil
+        }
+        return URL(fileURLWithPath: url.path).standardized
+    }
+
+    /// Canonical `file://` URI string for LSP messages.
+    static func uriString(for url: URL) -> String {
+        url.standardizedFileURL.absoluteString
+    }
+
+    /// Builds an array of UTF-16 line start offsets. Recognizes `\r\n`, `\n`, and standalone `\r`.
+    static func lineStartsUTF16(in nsText: NSString) -> [Int] {
+        let totalLen = nsText.length
+        var starts: [Int] = [0]
+        var i = 0
+        while i < totalLen {
+            let ch = nsText.character(at: i)
+            if ch == 0x000A {
+                starts.append(i + 1)
+            } else if ch == 0x000D {
+                if i + 1 < totalLen && nsText.character(at: i + 1) == 0x000A {
+                    starts.append(i + 2)
+                    i += 1
+                } else {
+                    starts.append(i + 1)
+                }
+            }
+            i += 1
+        }
+        return starts
+    }
+
+    /// Returns the exclusive UTF-16 end offset of `lineIndex` excluding trailing line break characters.
+    private static func lineContentEndUTF16(lineIndex: Int, lineStarts: [Int], in nsText: NSString) -> Int {
+        let start = lineStarts[lineIndex]
+        let rawEnd = (lineIndex + 1 < lineStarts.count) ? lineStarts[lineIndex + 1] : nsText.length
+        var end = rawEnd
+        while end > start {
+            let ch = nsText.character(at: end - 1)
+            if ch == 0x000A || ch == 0x000D {
+                end -= 1
+            } else {
+                break
+            }
+        }
+        return max(start, end)
+    }
+
+    /// Clamped UTF-16 offset for an `LSPPosition`. Safely handles CRLF, CJK, and emoji surrogate pairs.
+    static func clampedUTF16Offset(for pos: LSPPosition, in text: String) -> Int {
+        let ns = text as NSString
+        let lineStarts = lineStartsUTF16(in: ns)
+        guard pos.line >= 0 else { return 0 }
+        if pos.line >= lineStarts.count { return ns.length }
+        let start = lineStarts[pos.line]
+        let end = lineContentEndUTF16(lineIndex: pos.line, lineStarts: lineStarts, in: ns)
+        return min(max(start, start + max(0, pos.character)), end)
+    }
+
+    /// Strict UTF-16 offset returning `nil` if line/character is out of bounds or negative.
+    static func strictUTF16Offset(for pos: LSPPosition, in nsText: NSString, lineStarts: [Int]) -> Int? {
+        guard pos.line >= 0, pos.character >= 0, pos.line < lineStarts.count else { return nil }
+        let start = lineStarts[pos.line]
+        let end = lineContentEndUTF16(lineIndex: pos.line, lineStarts: lineStarts, in: nsText)
+        let candidate = start + pos.character
+        guard candidate <= end else { return nil }
+        return candidate
+    }
+
+    /// Strict UTF-16 `NSRange` for an `LSPRange`, returning `nil` if inverted or out of bounds.
+    static func strictNSRange(for range: LSPRange, in text: String) -> NSRange? {
+        let ns = text as NSString
+        let lineStarts = lineStartsUTF16(in: ns)
+        guard let start = strictUTF16Offset(for: range.start, in: ns, lineStarts: lineStarts),
+              let end = strictUTF16Offset(for: range.end, in: ns, lineStarts: lineStarts),
+              end >= start else {
+            return nil
+        }
+        return NSRange(location: start, length: end - start)
+    }
+
+    /// Computes exact UTF-16 `LSPPosition` for a UTF-16 offset.
+    static func lspPosition(forUTF16Offset offset: Int, in nsText: NSString) -> LSPPosition {
+        let clamped = max(0, min(offset, nsText.length))
+        let lineStarts = lineStartsUTF16(in: nsText)
+        var lo = 0
+        var hi = lineStarts.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if lineStarts[mid] <= clamped {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return LSPPosition(line: lo, character: clamped - lineStarts[lo])
+    }
+
+    struct ResolvedTextEdit: Equatable, Sendable {
+        let range: NSRange
+        let newText: String
+        let order: Int
+    }
+
+    enum TextEditValidationError: LocalizedError, Equatable, Sendable {
+        case outOfBounds(index: Int, range: LSPRange)
+        case overlapping(firstIndex: Int, secondIndex: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .outOfBounds(let idx, let range):
+                return "Edit #\(idx + 1) is out of bounds (\(range.start.line + 1):\(range.start.character + 1)-\(range.end.line + 1):\(range.end.character + 1))"
+            case .overlapping(let a, let b):
+                return "Edits #\(a + 1) and #\(b + 1) overlap"
+            }
+        }
+    }
+
+    /// Validates all edits against the exact same text snapshot (bounds + no overlap).
+    /// Returns edits sorted bottom-to-top for safe sequential replacement, preserving protocol order
+    /// for multiple zero-length insertions at the same offset.
+    static func validateAndResolveEdits(
+        _ edits: [LSPTextEdit],
+        in text: String
+    ) -> Result<[ResolvedTextEdit], TextEditValidationError> {
+        let ns = text as NSString
+        let lineStarts = lineStartsUTF16(in: ns)
+        var resolved: [ResolvedTextEdit] = []
+        resolved.reserveCapacity(edits.count)
+
+        for (idx, edit) in edits.enumerated() {
+            guard let start = strictUTF16Offset(for: edit.range.start, in: ns, lineStarts: lineStarts),
+                  let end = strictUTF16Offset(for: edit.range.end, in: ns, lineStarts: lineStarts),
+                  end >= start else {
+                return .failure(.outOfBounds(index: idx, range: edit.range))
+            }
+            resolved.append(ResolvedTextEdit(range: NSRange(location: start, length: end - start), newText: edit.newText, order: idx))
+        }
+
+        // Check overlap in ascending order. Two zero-length insertions at the same point are allowed (ordered by `order`).
+        let ascending = resolved.sorted { lhs, rhs in
+            if lhs.range.location != rhs.range.location { return lhs.range.location < rhs.range.location }
+            if lhs.range.length != rhs.range.length { return lhs.range.length < rhs.range.length }
+            return lhs.order < rhs.order
+        }
+        for i in 1..<ascending.count {
+            let prev = ascending[i - 1]
+            let curr = ascending[i]
+            let prevEnd = prev.range.location + prev.range.length
+            if curr.range.location < prevEnd {
+                return .failure(.overlapping(firstIndex: prev.order, secondIndex: curr.order))
+            }
+            if prev.range.length > 0 && curr.range.length == 0 && curr.range.location == prev.range.location {
+                return .failure(.overlapping(firstIndex: prev.order, secondIndex: curr.order))
+            }
+        }
+
+        // Return bottom-to-top; for same-point zero-length insertions, higher `order` applies first
+        // so that lower `order` ends up before higher `order` (preserving protocol order).
+        let bottomToTop = ascending.sorted { lhs, rhs in
+            if lhs.range.location != rhs.range.location { return lhs.range.location > rhs.range.location }
+            if lhs.range.length != rhs.range.length { return lhs.range.length > rhs.range.length }
+            return lhs.order > rhs.order
+        }
+        return .success(bottomToTop)
+    }
+
+    static func applyResolvedEdits(_ resolved: [ResolvedTextEdit], to text: String) -> String {
+        guard !resolved.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for edit in resolved {
+            guard edit.range.location >= 0, edit.range.location + edit.range.length <= mutable.length else {
+                continue
+            }
+            mutable.replaceCharacters(in: edit.range, with: edit.newText)
+        }
+        return mutable as String
+    }
+
+    private static let secretPatterns: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?i)(token|api[_-]?key|secret|password|bearer|authorization)\s*[:=]\s*[^\s,;\"']+"#),
+        try! NSRegularExpression(pattern: #"ghp_[A-Za-z0-9]{20,}"#),
+        try! NSRegularExpression(pattern: #"sk-[A-Za-z0-9_-]{20,}"#)
+    ]
+
+    /// Scrubs tokens, credentials, and excessive length from diagnostic log lines.
+    static func sanitizeLogMessage(_ raw: String, maxLength: Int = 240) -> String {
+        var line = raw.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+        for regex in secretPatterns {
+            let range = NSRange(location: 0, length: (line as NSString).length)
+            line = regex.stringByReplacingMatches(in: line, range: range, withTemplate: "[REDACTED]")
+        }
+        if line.count > maxLength {
+            return String(line.prefix(maxLength)) + "…"
+        }
+        return line
     }
 }

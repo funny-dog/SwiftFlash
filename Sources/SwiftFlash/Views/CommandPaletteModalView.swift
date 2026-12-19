@@ -68,6 +68,15 @@ struct CommandPaletteModalView: View {
                 action: { workspace.formatActiveDocument() }
             ),
             PaletteCommand(
+                id: "editor.formatSelection",
+                title: L10n("menu.edit.formatSelection"),
+                category: "Editor",
+                shortcut: "",
+                icon: "wand.and.stars.inverse",
+                keywords: "format selection range",
+                action: { workspace.formatSelectionOrDocument() }
+            ),
+            PaletteCommand(
                 id: "lsp.definition",
                 title: L10n("menu.edit.goToDefinition"),
                 category: "LSP",
@@ -75,6 +84,42 @@ struct CommandPaletteModalView: View {
                 icon: "arrow.right.circle",
                 keywords: "definition jump goto",
                 action: { workspace.onGoToDefinitionAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.declaration",
+                title: L10n("menu.go.declaration"),
+                category: "LSP",
+                shortcut: "",
+                icon: "arrow.right.to.line",
+                keywords: "declaration jump goto",
+                action: { workspace.onGoToDeclarationAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.typeDefinition",
+                title: L10n("menu.go.typeDefinition"),
+                category: "LSP",
+                shortcut: "",
+                icon: "cube",
+                keywords: "type definition jump goto",
+                action: { workspace.onGoToTypeDefinitionAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.implementation",
+                title: L10n("menu.go.implementation"),
+                category: "LSP",
+                shortcut: "",
+                icon: "arrow.triangle.branch",
+                keywords: "implementation override conforming",
+                action: { workspace.onGoToImplementationAction?() }
+            ),
+            PaletteCommand(
+                id: "lsp.peekDefinition",
+                title: L10n("lsp.navigation.peekDefinition"),
+                category: "LSP",
+                shortcut: "",
+                icon: "eye",
+                keywords: "peek preview definition",
+                action: { workspace.onPeekDefinitionAction?() }
             ),
             PaletteCommand(
                 id: "lsp.references",
@@ -303,6 +348,82 @@ struct CommandPaletteModalView: View {
                 }
             ),
             PaletteCommand(
+                id: "search.replacePreview",
+                title: L10n("search.replacePreview.title"),
+                category: "Search",
+                shortcut: "",
+                icon: "eye",
+                keywords: "batch replace preview diff workspace",
+                action: { workspace.openReplacePreview() }
+            ),
+            PaletteCommand(
+                id: "search.nextResult",
+                title: L10n("search.nextResult"),
+                category: "Search",
+                shortcut: "",
+                icon: "arrow.down",
+                keywords: "next search match result",
+                action: { workspace.selectNextSearchResult() }
+            ),
+            PaletteCommand(
+                id: "search.prevResult",
+                title: L10n("search.prevResult"),
+                category: "Search",
+                shortcut: "",
+                icon: "arrow.up",
+                keywords: "previous search match result",
+                action: { workspace.selectPreviousSearchResult() }
+            ),
+            PaletteCommand(
+                id: "git.conflict.next",
+                title: L10n("git.conflict.next"),
+                category: "Git",
+                shortcut: "",
+                icon: "exclamationmark.triangle",
+                keywords: "next merge conflict",
+                action: { workspace.jumpToAdjacentMergeConflict(next: true) }
+            ),
+            PaletteCommand(
+                id: "git.conflict.prev",
+                title: L10n("git.conflict.prev"),
+                category: "Git",
+                shortcut: "",
+                icon: "exclamationmark.triangle",
+                keywords: "previous merge conflict",
+                action: { workspace.jumpToAdjacentMergeConflict(next: false) }
+            ),
+            PaletteCommand(
+                id: "git.stash",
+                title: L10n("git.tab.stash"),
+                category: "Git",
+                shortcut: "",
+                icon: "tray.full",
+                keywords: "git stash list pop apply drop",
+                action: {
+                    workspace.gitPanelTab = .stash
+                    workspace.toggleDockPanel(.git)
+                    workspace.refreshGitStashes()
+                }
+            ),
+            PaletteCommand(
+                id: "run.rerunLast",
+                title: L10n("runner.rerunLast"),
+                category: "Run",
+                shortcut: "",
+                icon: "arrow.clockwise.circle",
+                keywords: "rerun repeat last task",
+                action: { workspace.rerunLastTask() }
+            ),
+            PaletteCommand(
+                id: "settings.reloadProject",
+                title: L10n("settings.reloadProject"),
+                category: "Settings",
+                shortcut: "",
+                icon: "gearshape.arrow.triangle.2.circlepath",
+                keywords: "reload project settings.json",
+                action: { workspace.reloadProjectSettings() }
+            ),
+            PaletteCommand(
                 id: "search.file",
                 title: L10n("menu.edit.find"),
                 category: "Search",
@@ -375,6 +496,28 @@ struct CommandPaletteModalView: View {
                 action: {
                     workspace.showBottomPanel(.terminal)
                     workspace.onNewTerminalTabAction?()
+                }
+            ),
+            PaletteCommand(
+                id: "terminal.splitRight",
+                title: L10n("terminal.split.right"),
+                category: "Terminal",
+                shortcut: "",
+                icon: "rectangle.split.2x1",
+                keywords: "split terminal right horizontal",
+                action: {
+                    NSApp.sendAction(Selector(("splitTerminalRightAction:")), to: nil, from: nil)
+                }
+            ),
+            PaletteCommand(
+                id: "terminal.splitDown",
+                title: L10n("terminal.split.down"),
+                category: "Terminal",
+                shortcut: "",
+                icon: "rectangle.split.1x2",
+                keywords: "split terminal down vertical",
+                action: {
+                    NSApp.sendAction(Selector(("splitTerminalDownAction:")), to: nil, from: nil)
                 }
             ),
             PaletteCommand(

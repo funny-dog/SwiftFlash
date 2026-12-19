@@ -30,9 +30,16 @@ struct EditingPreferences: Codable, Equatable {
 struct EditorRules {
     var fields: [String: String] = [:]
 
-    func indent(for text: String, preferences: EditingPreferences) -> IndentStyle {
-        let detected = preferences.detectIndent && String(text.prefix(16384)).range(of: #"(?m)^[ \t]+\S"#, options: .regularExpression) != nil
-            ? IndentStyle.detect(in: text) : (preferences.useTabs ? .tabs(preferences.width) : .spaces(preferences.width))
+    func indent(
+        for text: String,
+        preferences: EditingPreferences,
+        projectSettings: ProjectSettings? = nil
+    ) -> IndentStyle {
+        let baseUseTabs = projectSettings?.useTabs ?? preferences.useTabs
+        let baseWidth = projectSettings?.tabWidth ?? preferences.width
+        let detected = preferences.detectIndent && projectSettings?.useTabs == nil && projectSettings?.tabWidth == nil
+            && String(text.prefix(16384)).range(of: #"(?m)^[ \t]+\S"#, options: .regularExpression) != nil
+            ? IndentStyle.detect(in: text) : (baseUseTabs ? .tabs(baseWidth) : .spaces(baseWidth))
         let spaces = fields["indent_style"].flatMap { ["space": true, "tab": false][$0] } ?? detected.insertSpaces
         func width(_ key: String) -> Int? {
             guard let raw = fields[key], let n = Int(raw), (1...32).contains(n) else { return nil }
@@ -62,9 +69,20 @@ struct EditorRules {
         }
     }
 
-    func cleaned(_ text: String, preferences: EditingPreferences, markdown: Bool, lineEnding: LineEnding, manualEnding: Bool) -> String {
-        let trim = fields["trim_trailing_whitespace"].flatMap(Bool.init) ?? preferences.trim
-        let newline = fields["insert_final_newline"].flatMap(Bool.init) ?? preferences.finalNewline
+    func cleaned(
+        _ text: String,
+        preferences: EditingPreferences,
+        markdown: Bool,
+        lineEnding: LineEnding,
+        manualEnding: Bool,
+        projectSettings: ProjectSettings? = nil
+    ) -> String {
+        let trim = fields["trim_trailing_whitespace"].flatMap(Bool.init)
+            ?? projectSettings?.trimTrailingWhitespace
+            ?? preferences.trim
+        let newline = fields["insert_final_newline"].flatMap(Bool.init)
+            ?? projectSettings?.insertFinalNewline
+            ?? preferences.finalNewline
         var output = text
         if trim && (!markdown || fields["trim_trailing_whitespace"] == "true") {
             output = output.replacingOccurrences(of: #"(?m)[ \t]+$"#, with: "", options: .regularExpression)
@@ -180,8 +198,13 @@ extension WorkspaceState {
         guard tab.virtualKey == nil else { return }
         let rules = editingRules(for: tab.url)
         let settings = preferences
+        let projSettings = hasWorkspaceOpen ? projectSettings : nil
         if !tab.manualIndent {
-            tab.indentStyle = rules.indent(for: tab.isLargeFileMode ? "" : tab.content, preferences: settings)
+            tab.indentStyle = rules.indent(
+                for: tab.isLargeFileMode ? "" : tab.content,
+                preferences: settings,
+                projectSettings: projSettings
+            )
         }
         if !tab.manualEnding {
             let detected: LineEnding = settings.crlf && tab.content.rangeOfCharacter(from: .newlines) == nil ? .carriageReturnLineFeed : .detect(in: tab.content)

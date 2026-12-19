@@ -966,7 +966,7 @@ extension WorkspaceState {
             _ = saveTab(id: targetID)
             return
         }
-        if ThemeManager.shared.formatOnSave && isProductionDefaults {
+        if effectiveFormatOnSave && isProductionDefaults {
             formatActiveDocument { [weak self] in
                 _ = self?.saveTab(id: targetID)
             }
@@ -1014,7 +1014,7 @@ extension WorkspaceState {
         var count = 0
         for id in openTabs.filter({ $0.isDirty && $0.virtualKey == nil }).map(\.id) {
             guard rootURL == root, let tab = openTabs.first(where: { $0.id == id }) else { return }
-            if ThemeManager.shared.formatOnSave && isProductionDefaults {
+            if effectiveFormatOnSave && isProductionDefaults {
                 await withCheckedContinuation { continuation in
                     formatActiveDocument(target: tab) { continuation.resume() }
                 }
@@ -1100,7 +1100,8 @@ extension WorkspaceState {
         }
         if !tab.manualEnding, let ending = rules.ending { tab.lineEnding = ending }
         return rules.cleaned(tab.content, preferences: preferences, markdown: tab.language == .markdown,
-                             lineEnding: tab.lineEnding, manualEnding: tab.manualEnding)
+                             lineEnding: tab.lineEnding, manualEnding: tab.manualEnding,
+                             projectSettings: hasWorkspaceOpen ? projectSettings : nil)
     }
 
     @discardableResult

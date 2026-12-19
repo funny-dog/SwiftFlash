@@ -189,8 +189,39 @@ final class MainSplitViewController: NSViewController {
             self?.rightSplitController.showBottomPanel(tab: .terminal)
             self?.rightSplitController.terminalManager.createTab(in: directory)
         }
+        workspace.onRunCommandInTerminal = { [weak self] command, directory in
+            guard let self else { return }
+            self.rightSplitController.showBottomPanel(tab: .terminal)
+            let tab = self.rightSplitController.terminalManager.createTab(in: directory)
+            tab.sendCommand(command)
+        }
         workspace.onNewTerminalTabAction = { [weak self] in
             self?.rightSplitController.createNewTerminalTab()
+        }
+        workspace.onQuerySidebarWidth = { [weak self] in
+            guard let self, let split = self.splitContainer, !split.isFirstCollapsed else { return nil }
+            return Double(split.firstPreferredThickness)
+        }
+        workspace.onApplySidebarWidth = { [weak self] width in
+            guard let split = self?.splitContainer else { return }
+            split.firstPreferredThickness = max(split.firstMinThickness, min(split.firstMaxThickness, CGFloat(width)))
+            split.needsLayout = true
+        }
+        workspace.onQueryBottomPanelHeight = { [weak self] in
+            guard let self, let split = self.rightSplitController.splitContainer, !split.isSecondCollapsed else { return nil }
+            return Double(split.secondPreferredThickness)
+        }
+        workspace.onApplyBottomPanelHeight = { [weak self] height in
+            guard let split = self?.rightSplitController.splitContainer else { return }
+            split.secondPreferredThickness = max(split.secondMinThickness, min(split.secondMaxThickness, CGFloat(height)))
+            split.needsLayout = true
+        }
+        workspace.onExportTerminalLayout = { [weak self] in
+            self?.rightSplitController.terminalManager.exportPersistedLayout()
+        }
+        workspace.onRestoreTerminalLayout = { [weak self] layout in
+            guard let self else { return }
+            self.rightSplitController.terminalManager.restoreLayout(layout, fallbackDirectory: self.workspace.rootURL)
         }
 
         sidebarVisibleCancellable = workspace.$isSidebarVisible

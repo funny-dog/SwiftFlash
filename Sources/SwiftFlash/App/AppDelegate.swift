@@ -323,6 +323,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ws.onOpenFolderInNewWindowRequested = { [weak self] in
             self?.openFolderInNewWindowAction(nil)
         }
+        ws.onOpenProjectInNewWindowRequested = { [weak self] url in
+            _ = self?.createWindow(initialURL: url, restoreLastProjectIfNil: false)
+        }
 
         let controller = IDEWindowController(workspace: ws, cascadeFrom: activeController?.window)
         controller.onDidClose = { [weak self] closed in
@@ -669,8 +672,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
              #selector(selectNextOccurrenceAction(_:)),
              #selector(deleteLineAction(_:)),
              #selector(formatDocumentAction(_:)),
+             #selector(formatSelectionAction(_:)),
              #selector(triggerCompletionAction(_:)),
              #selector(goToDefinitionAction(_:)),
+             #selector(goToDeclarationAction(_:)),
+             #selector(goToTypeDefinitionAction(_:)),
+             #selector(goToImplementationAction(_:)),
+             #selector(peekDefinitionAction(_:)),
              #selector(findReferencesAction(_:)),
              #selector(showHoverAction(_:)),
              #selector(quickFixAction(_:)),
@@ -786,6 +794,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.formatActiveDocument()
     }
 
+    @objc private func formatSelectionAction(_ sender: Any?) {
+        activeWorkspace?.formatSelectionOrDocument()
+    }
+
     @objc private func findAction(_ sender: Any?) {
         activeWorkspace?.presentFindBar(replace: false)
     }
@@ -838,6 +850,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.onGoToDefinitionAction?()
     }
 
+    @objc private func goToDeclarationAction(_ sender: Any?) {
+        activeWorkspace?.onGoToDeclarationAction?()
+    }
+
+    @objc private func goToTypeDefinitionAction(_ sender: Any?) {
+        activeWorkspace?.onGoToTypeDefinitionAction?()
+    }
+
+    @objc private func goToImplementationAction(_ sender: Any?) {
+        activeWorkspace?.onGoToImplementationAction?()
+    }
+
+    @objc private func peekDefinitionAction(_ sender: Any?) {
+        activeWorkspace?.onPeekDefinitionAction?()
+    }
+
     @objc private func findReferencesAction(_ sender: Any?) {
         activeWorkspace?.onFindReferencesAction?()
     }
@@ -872,6 +900,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func showProblemsAction(_ sender: Any?) {
         activeWorkspace?.showBottomPanel(.problems)
+    }
+
+    @objc private func nextSearchResultAction(_ sender: Any?) {
+        activeWorkspace?.selectNextSearchResult()
+    }
+
+    @objc private func previousSearchResultAction(_ sender: Any?) {
+        activeWorkspace?.selectPreviousSearchResult()
+    }
+
+    @objc private func replacePreviewAction(_ sender: Any?) {
+        activeWorkspace?.openReplacePreview()
+    }
+
+    @objc private func nextMergeConflictAction(_ sender: Any?) {
+        activeWorkspace?.jumpToAdjacentMergeConflict(next: true)
+    }
+
+    @objc private func previousMergeConflictAction(_ sender: Any?) {
+        activeWorkspace?.jumpToAdjacentMergeConflict(next: false)
+    }
+
+    @objc private func splitTerminalRightAction(_ sender: Any?) {
+        guard let ws = activeWorkspace, let ctrl = activeController else { return }
+        ws.showBottomPanel(.terminal)
+        ctrl.rootController.mainSplitController.rightSplitController.terminalManager.splitTerminal(axis: .horizontal, fallbackDirectory: ws.rootURL)
+    }
+
+    @objc private func splitTerminalDownAction(_ sender: Any?) {
+        guard let ws = activeWorkspace, let ctrl = activeController else { return }
+        ws.showBottomPanel(.terminal)
+        ctrl.rootController.mainSplitController.rightSplitController.terminalManager.splitTerminal(axis: .vertical, fallbackDirectory: ws.rootURL)
+    }
+
+    @objc private func rerunLastTaskAction(_ sender: Any?) {
+        activeWorkspace?.rerunLastTask()
+    }
+
+    @objc private func reloadProjectSettingsAction(_ sender: Any?) {
+        activeWorkspace?.reloadProjectSettings()
     }
 
     @objc private func showReferencesAction(_ sender: Any?) {
@@ -941,6 +1009,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let formatItem = NSMenuItem(title: L10n("menu.edit.formatDocument"), action: #selector(formatDocumentAction(_:)), keyEquivalent: "f")
         formatItem.keyEquivalentModifierMask = [.option, .shift]
         editMenu.addItem(formatItem)
+        editMenu.addItem(NSMenuItem(title: L10n("menu.edit.formatSelection"), action: #selector(formatSelectionAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(makeItem(L10n("menu.edit.find"), action: #selector(findAction(_:)), key: "f"))
         let findReplaceItem = NSMenuItem(title: L10n("menu.edit.findReplace"), action: #selector(findReplaceAction(_:)), keyEquivalent: "f")
@@ -949,12 +1018,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         editMenu.addItem(makeItem(L10n("menu.edit.findNext"), action: #selector(findNextAction(_:)), key: "g"))
         editMenu.addItem(makeItem(L10n("menu.edit.findPrevious"), action: #selector(findPreviousAction(_:)), key: "G"))
         editMenu.addItem(makeItem(L10n("menu.edit.findInWorkspace"), action: #selector(globalSearchAction(_:)), key: "F"))
+        editMenu.addItem(NSMenuItem(title: L10n("search.nextResult"), action: #selector(nextSearchResultAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("search.prevResult"), action: #selector(previousSearchResultAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("search.replacePreview.title"), action: #selector(replacePreviewAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem.separator())
         let completionItem = NSMenuItem(title: L10n("menu.edit.triggerCompletion"), action: #selector(triggerCompletionAction(_:)), keyEquivalent: " ")
         completionItem.keyEquivalentModifierMask = [.control]
         editMenu.addItem(completionItem)
         editMenu.addItem(makeItem(L10n("menu.edit.showHover"), action: #selector(showHoverAction(_:)), key: "k"))
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.goToDefinition"), action: #selector(goToDefinitionAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("menu.go.declaration"), action: #selector(goToDeclarationAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("menu.go.typeDefinition"), action: #selector(goToTypeDefinitionAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("menu.go.implementation"), action: #selector(goToImplementationAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("lsp.navigation.peekDefinition"), action: #selector(peekDefinitionAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.findReferences"), action: #selector(findReferencesAction(_:)), keyEquivalent: ""))
         let quickFixItem = NSMenuItem(title: L10n("menu.edit.quickFix"), action: #selector(quickFixAction(_:)), keyEquivalent: "\r")
         quickFixItem.keyEquivalentModifierMask = [.option]
@@ -962,6 +1038,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         editMenu.addItem(NSMenuItem(title: L10n("menu.edit.renameSymbol"), action: #selector(renameSymbolAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.go.nextProblem"), action: #selector(nextDiagnosticAction(_:)), keyEquivalent: ""))
         editMenu.addItem(NSMenuItem(title: L10n("menu.go.previousProblem"), action: #selector(previousDiagnosticAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("git.conflict.next"), action: #selector(nextMergeConflictAction(_:)), keyEquivalent: ""))
+        editMenu.addItem(NSMenuItem(title: L10n("git.conflict.prev"), action: #selector(previousMergeConflictAction(_:)), keyEquivalent: ""))
 
         editMenu.addItem(.separator())
         for command in EditorCommand.allCases {
@@ -1031,6 +1109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let newTermItem = NSMenuItem(title: L10n("terminal.newTab"), action: #selector(newTerminalTabAction(_:)), keyEquivalent: "`")
         newTermItem.keyEquivalentModifierMask = [.control, .shift]
         viewMenu.addItem(newTermItem)
+        viewMenu.addItem(NSMenuItem(title: L10n("terminal.split.right"), action: #selector(splitTerminalRightAction(_:)), keyEquivalent: ""))
+        viewMenu.addItem(NSMenuItem(title: L10n("terminal.split.down"), action: #selector(splitTerminalDownAction(_:)), keyEquivalent: ""))
         viewMenu.addItem(NSMenuItem(title: L10n("menu.view.showProblems"), action: #selector(showProblemsAction(_:)), keyEquivalent: ""))
         viewMenu.addItem(NSMenuItem(title: L10n("menu.view.showReferences"), action: #selector(showReferencesAction(_:)), keyEquivalent: ""))
 
@@ -1040,8 +1120,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let runMenu = NSMenu(title: L10n("menu.run"))
         runMenuItem.submenu = runMenu
         runMenu.addItem(makeItem(L10n("menu.run.run"), action: #selector(runProjectAction(_:)), key: "r"))
+        runMenu.addItem(NSMenuItem(title: L10n("runner.rerunLast"), action: #selector(rerunLastTaskAction(_:)), keyEquivalent: ""))
         runMenu.addItem(makeItem(L10n("menu.run.test"), action: #selector(testProjectAction(_:)), key: "u"))
         runMenu.addItem(makeItem(L10n("menu.run.stop"), action: #selector(stopTaskAction(_:)), key: "."))
+        runMenu.addItem(NSMenuItem.separator())
+        runMenu.addItem(NSMenuItem(title: L10n("settings.reloadProject"), action: #selector(reloadProjectSettingsAction(_:)), keyEquivalent: ""))
 
         // Scripts Menu (CotEditor-style zero-runtime user scripts, scanned on demand)
         let scriptsMenuItem = NSMenuItem()

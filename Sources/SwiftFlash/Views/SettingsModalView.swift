@@ -1439,9 +1439,25 @@ struct ThemeAndFontSettingsModalView: View {
                         .help(L10n("settings.plugins.refreshHelp"))
 
                         if !localizationManager.selectedLanguagePluginID.isEmpty,
-                           pluginManager.installedPlugin(id: localizationManager.selectedLanguagePluginID) != nil {
+                           let installed = pluginManager.installedPlugin(id: localizationManager.selectedLanguagePluginID) {
+                            let isEnabled = pluginManager.isPluginEnabled(id: installed.id)
+                            SettingsSmallActionButton(
+                                title: L10n(isEnabled ? "settings.lsp.disable" : "settings.lsp.enable"),
+                                systemImage: nil
+                            ) {
+                                pluginManager.setPluginEnabled(id: installed.id, enabled: !isEnabled)
+                            }
+                            if let update = pluginManager.hasUpdateAvailable(for: installed) {
+                                SettingsSmallActionButton(
+                                    title: "\(L10n("settings.lsp.update")) \(update.version)",
+                                    systemImage: "arrow.down.circle",
+                                    isPrimary: true
+                                ) {
+                                    Task { _ = await pluginManager.installPlugin(update, activateIfLanguage: true) }
+                                }
+                            }
                             SettingsSmallActionButton(title: nil, systemImage: "trash", tint: ZedTheme.attribute) {
-                                pluginManager.uninstallPlugin(id: localizationManager.selectedLanguagePluginID)
+                                pluginManager.uninstallPlugin(id: installed.id)
                             }
                             .help(L10n("settings.plugins.uninstallHelp"))
                         }
@@ -1519,6 +1535,22 @@ struct ThemeAndFontSettingsModalView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if !pluginManager.pluginErrors.isEmpty {
+                    SettingsDivider()
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(pluginManager.pluginErrors.keys.sorted(), id: \.self) { pid in
+                            if let err = pluginManager.pluginErrors[pid] {
+                                Text("\(pid): \(err)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
