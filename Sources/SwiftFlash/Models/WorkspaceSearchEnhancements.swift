@@ -191,8 +191,6 @@ struct ReplacePlanFile: Identifiable, Equatable, Sendable {
     let originalText: String
     let originalEncodingRaw: UInt
     let hadUTF8BOM: Bool
-    let originalPOSIXPermissions: Int?
-    let baselineSnapshot: FileDiskSnapshot?
     let baselineDiskHash: Data?
     let isDirtyOpenBuffer: Bool
     var matches: [ReplacePlanMatch]
@@ -214,27 +212,40 @@ struct ReplacePlanFile: Identifiable, Equatable, Sendable {
         return count > 0 && count < matches.count
     }
 
-    func buildUpdatedText() -> (text: String, appliedCount: Int) {
-        let selected = matches
-            .filter(\.isSelected)
-            .sorted { lhs, rhs in
-                if lhs.utf16Range.location != rhs.utf16Range.location {
-                    return lhs.utf16Range.location > rhs.utf16Range.location
-                }
-                return lhs.utf16Range.length > rhs.utf16Range.length
-            }
-        guard !selected.isEmpty else { return (originalText, 0) }
-        let mutable = NSMutableString(string: originalText)
-        var applied = 0
-        for item in selected {
-            let r = item.utf16Range
-            guard r.location >= 0, r.length >= 0, r.location <= mutable.length - r.length else {
-                continue
-            }
-            mutable.replaceCharacters(in: r, with: item.replacementText)
+    // Regex matches are ordered and non-overlapping. Append once instead of shifting the tail for every edit.
+    func buildUpdatedText() async -> (text: String, appliedCount: Int) {
+        let source = originalText as NSString
+        let output = NSMutableString(capacity: source.length)
+        var offset = 0, applied = 0
+        for item in matches where item.isSelected {
+            let range = item.utf16Range
+            guard !Task.isCancelled, range.location >= offset, range.length >= 0,
+                  range.location <= source.length - range.length else { return (originalText, 0) }
+            output.append(source.substring(with: NSRange(location: offset, length: range.location - offset)))
+            output.append(item.replacementText)
+            offset = NSMaxRange(range)
             applied += 1
         }
-        return (mutable as String, applied)
+        output.append(source.substring(from: offset))
+        return (output as String, applied)
+    }
+
+    enum DiskWrite {
+        case ready(data: Data, hash: Data)
+        case changed, unreadable, unsupported
+    }
+
+    func prepareWrite(_ text: String, to target: URL) async -> DiskWrite {
+        guard WorkspaceState.isWithinEditableFileSizeLimit(target), let data = try? Data(contentsOf: target) else {
+            return .unreadable
+        }
+        if let baselineDiskHash, WorkspaceState.sha256Digest(of: data) != baselineDiskHash { return .changed }
+        guard !WorkspaceState.isLikelyBinaryData(data) else { return .unsupported }
+        guard SafeTextFileIO.encodePreservingBOM(originalText, encoding: originalEncoding,
+                                                  hadUTF8BOM: hadUTF8BOM) == data else { return .changed }
+        guard let encoded = SafeTextFileIO.encodePreservingBOM(text, encoding: originalEncoding, hadUTF8BOM: hadUTF8BOM)
+        else { return .unsupported }
+        return .ready(data: encoded, hash: WorkspaceState.sha256Digest(of: encoded))
     }
 }
 
@@ -246,6 +257,7 @@ struct ReplacePreviewPlan: Identifiable, Equatable, Sendable {
     let options: WorkspaceSearchOptions
     let isTruncated: Bool
     var files: [ReplacePlanFile]
+    let issues: [ReplaceFileOutcome]
 
     var totalFileCount: Int { files.count }
     var selectedFileCount: Int { files.reduce(0) { $0 + ($1.selectedMatchCount > 0 ? 1 : 0) } }
@@ -399,73 +411,47 @@ enum ReplacePlanBuilder {
         in content: String,
         query: String,
         replacement: String,
-        options: WorkspaceSearchOptions
+        options: WorkspaceSearchOptions,
+        listedLines: [Int: Int]? = nil,
+        preview: Bool = true
     ) throws -> [ReplacePlanMatch] {
         let regex = try WorkspaceSearchEngine.buildRegex(query: query, options: options)
         let ns = content as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let rawMatches = regex.matches(in: content, range: fullRange)
-        guard !rawMatches.isEmpty else { return [] }
-
+        var remaining = listedLines ?? [:]
         let template = options.useRegex
             ? replacement
             : NSRegularExpression.escapedTemplate(for: replacement)
 
-        // Precompute line start UTF-16 offsets for O(log N) line/col lookup.
-        var lineStarts: [Int] = [0]
-        var idx = 0
-        while idx < ns.length {
-            let ch = ns.character(at: idx)
-            if ch == 0x000A {
-                lineStarts.append(idx + 1)
-            } else if ch == 0x000D {
-                if idx + 1 < ns.length && ns.character(at: idx + 1) == 0x000A {
-                    lineStarts.append(idx + 2)
-                    idx += 1
-                } else {
-                    lineStarts.append(idx + 1)
-                }
-            }
-            idx += 1
-        }
-
-        func lineIndex(for location: Int) -> Int {
-            var lo = 0
-            var hi = lineStarts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if lineStarts[mid] <= location {
-                    lo = mid
-                } else {
-                    hi = mid - 1
-                }
-            }
-            return lo
-        }
-
-        func lineBounds(for lineIdx: Int) -> NSRange {
-            let start = lineStarts[lineIdx]
-            let rawEnd = lineIdx + 1 < lineStarts.count ? lineStarts[lineIdx + 1] : ns.length
-            var end = rawEnd
-            while end > start {
-                let ch = ns.character(at: end - 1)
-                if ch == 0x000A || ch == 0x000D {
-                    end -= 1
-                } else {
-                    break
-                }
-            }
-            return NSRange(location: start, length: end - start)
-        }
-
         var result: [ReplacePlanMatch] = []
-        result.reserveCapacity(rawMatches.count)
-
-        for match in rawMatches {
+        var line = 1, lineStart = 0, lineEnd = 0, contentsEnd = 0
+        regex.enumerateMatches(in: content, options: [.reportProgress], range: fullRange) { match, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
+            guard let match else { return }
             let range = match.range
-            let lIdx = lineIndex(for: range.location)
-            let lStart = lineStarts[lIdx]
-            let lineRange = lineBounds(for: lIdx)
+            if preview || listedLines != nil {
+                while lineEnd <= range.location && lineEnd < ns.length {
+                    if lineEnd > 0 { line += 1 }
+                    lineStart = lineEnd
+                    ns.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd,
+                                    for: NSRange(location: lineStart, length: 0))
+                }
+                if range.location == ns.length, contentsEnd < lineEnd {
+                    line += 1
+                    lineStart = ns.length
+                    contentsEnd = ns.length
+                }
+            }
+            if listedLines != nil {
+                guard let count = remaining[line], count > 0 else { return }
+                if count == 1 { remaining[line] = nil } else { remaining[line] = count - 1 }
+                if remaining.isEmpty { stop.pointee = true }
+            }
+            // Bound per-match preview copies on minified lines. Edits use the full UTF-16 range.
+            let start = max(lineStart, range.location - 160)
+            let end = min(contentsEnd, NSMaxRange(range) + 160, start + 640)
+            let lineRange = preview ? NSRange(location: start, length: max(0, end - start))
+                                    : NSRange(location: 0, length: 0)
             let originalLine = ns.substring(with: lineRange)
             let replacementText = regex.replacementString(
                 for: match,
@@ -476,7 +462,9 @@ enum ReplacePlanBuilder {
 
             let replacedLine: String
             let relStart = range.location - lineRange.location
-            if relStart >= 0 && relStart + range.length <= lineRange.length {
+            if !preview {
+                replacedLine = ""
+            } else if relStart >= 0 && relStart + range.length <= lineRange.length {
                 let mutableLine = NSMutableString(string: originalLine)
                 mutableLine.replaceCharacters(
                     in: NSRange(location: relStart, length: range.length),
@@ -489,8 +477,8 @@ enum ReplacePlanBuilder {
 
             result.append(ReplacePlanMatch(
                 utf16Range: range,
-                lineNumber: lIdx + 1,
-                column: (range.location - lStart) + 1,
+                lineNumber: line,
+                column: (range.location - lineStart) + 1,
                 originalLine: originalLine,
                 replacedLine: replacedLine,
                 replacementText: replacementText,
@@ -505,339 +493,186 @@ enum ReplacePlanBuilder {
 
 extension WorkspaceState {
     func buildReplacePreviewPlan(
-        from matches: [SearchMatch]? = nil,
-        query: String? = nil,
-        replacement: String? = nil
-    ) -> ReplacePreviewPlan? {
-        let q = query ?? searchQuery
-        let rep = replacement ?? globalReplaceQuery
-        guard !q.isEmpty else { return nil }
-        let options = currentSearchOptions
-        let targetMatches = matches ?? searchResults
-        guard !targetMatches.isEmpty else { return nil }
-
+        from matches: [SearchMatch],
+        query: String,
+        replacement: String,
+        preview: Bool = true
+    ) async -> ReplacePreviewPlan? {
+        guard !query.isEmpty, !matches.isEmpty else { return nil }
         let root = rootURL.standardized
-        let rootPath = root.path
-        var seenPaths = Set<String>()
-        var planFiles: [ReplacePlanFile] = []
-
-        for match in targetMatches {
+        let options = currentSearchOptions
+        let truncated = searchState.isResultTruncated
+        var groups = Dictionary(grouping: matches, by: { $0.url.standardized })
+        let totalFiles = groups.count
+        var seen = Set<URL>()
+        var files: [ReplacePlanFile] = []
+        var issues: [ReplaceFileOutcome] = []
+        var processed = 0
+        for match in matches {
             let url = match.url.standardized
-            guard SafeTextFileIO.isInsideWorkspace(url, rootURL: root) else { continue }
-            guard Self.isWithinEditableFileSizeLimit(url),
-                  seenPaths.insert(url.resolvingSymlinksInPath().standardized.path).inserted else { continue }
-
-            let openIdx = editableTabIndex(for: url)
-            let sourceText: String
-            let encoding: String.Encoding
-            let hadUTF8BOM: Bool
-            let perms = SafeTextFileIO.readPOSIXPermissions(at: url)
-            let snapshot: FileDiskSnapshot?
-            let diskHash: Data?
-            let isDirtyBuffer: Bool
-
-            if let openIdx {
-                sourceText = openTabs[openIdx].content
-                encoding = openTabs[openIdx].encoding
-                if let diskData = try? Data(contentsOf: url) {
-                    hadUTF8BOM = diskData.starts(with: SafeTextFileIO.utf8BOM)
-                    snapshot = openTabs[openIdx].savedDiskSnapshot ?? FileDiskSnapshot.capture(at: url)
-                    diskHash = openTabs[openIdx].savedDiskContentHash ?? Self.sha256Digest(of: diskData)
-                } else {
-                    hadUTF8BOM = false
-                    snapshot = openTabs[openIdx].savedDiskSnapshot
-                    diskHash = openTabs[openIdx].savedDiskContentHash
-                }
-                isDirtyBuffer = openTabs[openIdx].isDirty
-            } else {
-                guard let data = try? Data(contentsOf: url),
-                      let decoded = SafeTextFileIO.decodeStrictPreservingBOM(data) else {
-                    continue
-                }
-                sourceText = decoded.text
-                encoding = decoded.encoding
-                hadUTF8BOM = decoded.hadUTF8BOM
-                snapshot = FileDiskSnapshot.capture(at: url)
-                diskHash = Self.sha256Digest(of: data)
-                isDirtyBuffer = false
+            guard let group = groups.removeValue(forKey: url) else { continue }
+            guard !Task.isCancelled, !isTornDown, rootURL.standardized == root else { return nil }
+            defer {
+                processed += 1
+                searchState.replaceProgress = Double(processed) / Double(totalFiles)
             }
-
-            guard let builtMatches = try? ReplacePlanBuilder.buildMatches(
-                in: sourceText,
-                query: q,
-                replacement: rep,
-                options: options
-            ), !builtMatches.isEmpty else {
+            func skip(_ kind: ReplaceFileOutcomeKind, _ key: String) {
+                issues.append(ReplaceFileOutcome(relativePath: match.relativePath, kind: kind,
+                                                 replacementsApplied: 0, reason: L10n(key)))
+            }
+            guard SafeTextFileIO.isInsideWorkspace(url, rootURL: root) else {
+                skip(.skippedOutsideWorkspace, "search.replace.reason.outsideWorkspace")
                 continue
             }
-
-            let relPath = url.path.hasPrefix(rootPath + "/")
-                ? String(url.path.dropFirst(rootPath.count + 1))
-                : url.lastPathComponent
-
-            planFiles.append(ReplacePlanFile(
-                id: UUID(),
-                url: url,
-                relativePath: relPath,
-                originalText: sourceText,
-                originalEncodingRaw: encoding.rawValue,
-                hadUTF8BOM: hadUTF8BOM,
-                originalPOSIXPermissions: perms,
-                baselineSnapshot: snapshot,
-                baselineDiskHash: diskHash,
-                isDirtyOpenBuffer: isDirtyBuffer,
-                matches: builtMatches
-            ))
+            guard seen.insert(url.resolvingSymlinksInPath()).inserted else { continue }
+            let tab = editableTabIndex(for: url).map { openTabs[$0] }
+            let buffer = tab?.content
+            let encoding = tab?.encoding
+            let bom = tab?.hadUTF8BOM
+            let hash = tab?.savedDiskContentHash
+            let dirty = tab?.isDirty == true
+            let limits = truncated ? Dictionary(group.map { ($0.lineNumber, $0.matchCount) }, uniquingKeysWith: max) : nil
+            let worker = Task.detached(priority: .userInitiated) { () throws -> ReplacePlanFile? in
+                guard Self.isWithinEditableFileSizeLimit(url) else { throw CocoaError(.fileReadUnknown) }
+                let source: String
+                let originalEncoding: String.Encoding
+                let hadBOM: Bool
+                let baseline: Data?
+                if let buffer, let encoding, let bom {
+                    source = buffer
+                    originalEncoding = encoding
+                    hadBOM = bom
+                    baseline = hash
+                } else {
+                    let data = try Data(contentsOf: url)
+                    guard let decoded = SafeTextFileIO.decodeStrictPreservingBOM(data) else { return nil }
+                    source = decoded.text
+                    originalEncoding = decoded.encoding
+                    hadBOM = decoded.hadUTF8BOM
+                    baseline = Self.sha256Digest(of: data)
+                }
+                let edits = try ReplacePlanBuilder.buildMatches(in: source, query: query, replacement: replacement,
+                                                               options: options, listedLines: limits, preview: preview)
+                return ReplacePlanFile(id: UUID(), url: url, relativePath: match.relativePath, originalText: source,
+                                       originalEncodingRaw: originalEncoding.rawValue, hadUTF8BOM: hadBOM,
+                                       baselineDiskHash: baseline, isDirtyOpenBuffer: dirty, matches: edits)
+            }
+            do {
+                let file = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                if let file {
+                    if !file.matches.isEmpty { files.append(file) }
+                } else {
+                    skip(.skippedBinary, "search.replace.reason.encodingOrBinary")
+                }
+            } catch {
+                skip(.failed, "search.replace.reason.unreadable")
+            }
         }
-
-        guard !planFiles.isEmpty else { return nil }
-        return ReplacePreviewPlan(
-            id: UUID(),
-            rootURL: root,
-            query: q,
-            replacement: rep,
-            options: options,
-            isTruncated: searchState.isResultTruncated,
-            files: planFiles
-        )
+        guard !Task.isCancelled, !isTornDown, rootURL.standardized == root else { return nil }
+        return ReplacePreviewPlan(id: UUID(), rootURL: root, query: query, replacement: replacement,
+                                  options: options, isTruncated: truncated, files: files, issues: issues)
     }
 
-    func executeReplacePlan(
-        _ plan: ReplacePreviewPlan,
-        isCancelled: @Sendable () -> Bool = { false }
-    ) -> ReplaceExecutionReport {
-        var filesModified = 0
-        var totalReplacements = 0
-        var filesSkipped = 0
-        var filesFailed = 0
-        var outcomes: [ReplaceFileOutcome] = []
-        var modifiedURLs: [URL] = []
-        var cancelled = false
+    private func applyReplacement(_ file: ReplacePlanFile, root: URL) async -> ReplaceFileOutcome {
+        let url = file.url
+        func outcome(_ kind: ReplaceFileOutcomeKind, _ key: String, _ count: Int = 0) -> ReplaceFileOutcome {
+            ReplaceFileOutcome(relativePath: file.relativePath, kind: kind, replacementsApplied: count, reason: L10n(key))
+        }
+        let (text, count) = await file.buildUpdatedText()
+        guard !Task.isCancelled, !isTornDown, rootURL.standardized == root else {
+            return outcome(.skippedCancelled, "search.replace.reason.cancelled")
+        }
+        guard count > 0 else { return outcome(.failed, "search.replace.reason.modifiedAfterPreview") }
+        guard SafeTextFileIO.isInsideWorkspace(url, rootURL: root) else {
+            return outcome(.skippedOutsideWorkspace, "search.replace.reason.outsideWorkspace")
+        }
+        let target = url.resolvingSymlinksInPath()
+        let before = FileDiskSnapshot.capture(at: target)
+        guard before != nil else { return outcome(.skippedDeleted, "search.replace.reason.deleted") }
+        let write = file.isDirtyOpenBuffer ? nil : await file.prepareWrite(text, to: target)
 
-        for file in plan.files {
-            if rootURL.standardized != plan.rootURL.standardized || isCancelled() {
-                cancelled = true
-                if file.selectedMatchCount > 0 {
-                    filesSkipped += 1
-                    outcomes.append(ReplaceFileOutcome(
-                        relativePath: file.relativePath,
-                        kind: .skippedCancelled,
-                        replacementsApplied: 0,
-                        reason: L10n("search.replace.reason.cancelled")
-                    ))
-                }
-                continue
-            }
-
-            let (updatedText, appliedCount) = file.buildUpdatedText()
-            guard appliedCount > 0 else { continue }
-
-            let url = file.url.standardized
-            guard SafeTextFileIO.isInsideWorkspace(url, rootURL: plan.rootURL) else {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedOutsideWorkspace,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.outsideWorkspace")
-                ))
-                continue
-            }
-
-            // Never overwrite unsaved edits in other live windows or background cached project sessions.
-            if hasUnsavedEditElsewhere(for: url) {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedDirtyElsewhere,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.dirtyElsewhere")
-                ))
-                continue
-            }
-
-            let openIdx = editableTabIndex(for: url)
-
-            // Never promote a preview of a discarded buffer to a disk write.
-            if file.isDirtyOpenBuffer && openIdx.map({ openTabs[$0].isDirty }) != true {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(relativePath: file.relativePath,
-                    kind: .skippedModifiedAfterPreview, replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.modifiedAfterPreview")))
-                continue
-            }
-
-            // If this file is open and dirty in the current workspace, verify buffer still matches preview baseline.
-            if let openIdx, openTabs[openIdx].isDirty {
-                if openTabs[openIdx].hasExternalConflict || openTabs[openIdx].isDeletedOnDisk
-                    || !DocumentPolicy.identical(openTabs[openIdx].content, file.originalText) {
-                    filesSkipped += 1
-                    outcomes.append(ReplaceFileOutcome(
-                        relativePath: file.relativePath,
-                        kind: .skippedModifiedAfterPreview,
-                        replacementsApplied: 0,
-                        reason: L10n("search.replace.reason.modifiedAfterPreview")
-                    ))
-                    continue
-                }
-                let targetID = openTabs[openIdx].id
-                if targetID == focusedTabID, let replaceAll = onReplaceAllTextInActiveEditor {
-                    replaceAll(updatedText)
-                } else {
-                    _ = openTabs[openIdx].updateBufferContent(updatedText)
-                    openTabs[openIdx].externalReloadRevision += 1
-                    for pane in [EditorPane.primary, .secondary] {
-                        handlers(for: pane)?.syncBufferExternally?(targetID, updatedText)
-                    }
-                    if isProductionDefaults {
-                        LSPManager.shared.notifyDocumentChanged(
-                            url: url,
-                            language: openTabs[openIdx].language,
-                            content: updatedText,
-                            workspaceRoot: rootURL
-                        )
-                    }
-                }
-                syncMarkdownPreviewIfOpen(forSourceURL: url, content: updatedText)
-                filesModified += 1
-                totalReplacements += appliedCount
-                modifiedURLs.append(url)
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .modified,
-                    replacementsApplied: appliedCount,
-                    reason: L10n("search.replace.reason.modifiedBuffer")
-                ))
-                continue
-            }
-
-            // Disk file path: verify existence and content hash match preview baseline before writing.
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedDeleted,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.deleted")
-                ))
-                continue
-            }
-
-            guard Self.isWithinEditableFileSizeLimit(url), let currentData = try? Data(contentsOf: url) else {
-                filesFailed += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .failed,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.unreadable")
-                ))
-                continue
-            }
-
-            guard let decoded = SafeTextFileIO.decodeStrictPreservingBOM(currentData) else {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedBinary,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.encodingOrBinary")
-                ))
-                continue
-            }
-
-            let currentHash = Self.sha256Digest(of: currentData)
-            let baselineMatches: Bool
-            if let expectedHash = file.baselineDiskHash {
-                baselineMatches = (currentHash == expectedHash)
+        // Recheck the live buffer and disk immediately before the non-suspending commit.
+        guard !Task.isCancelled, !isTornDown, rootURL.standardized == root else {
+            return outcome(.skippedCancelled, "search.replace.reason.cancelled")
+        }
+        guard target == url.resolvingSymlinksInPath(), SafeTextFileIO.isInsideWorkspace(url, rootURL: root) else {
+            return outcome(.skippedOutsideWorkspace, "search.replace.reason.outsideWorkspace")
+        }
+        guard !hasUnsavedEditElsewhere(for: url) else {
+            return outcome(.skippedDirtyElsewhere, "search.replace.reason.dirtyElsewhere")
+        }
+        let index = editableTabIndex(for: url)
+        let tab = index.map { openTabs[$0] }
+        guard (tab?.isDirty == true) == file.isDirtyOpenBuffer, tab?.hasExternalConflict != true,
+              tab?.isDeletedOnDisk != true,
+              tab.map({ DocumentPolicy.identical($0.content, file.originalText) && $0.encoding == file.originalEncoding
+                  && $0.hadUTF8BOM == file.hadUTF8BOM }) ?? true else {
+            return outcome(.skippedModifiedAfterPreview, "search.replace.reason.modifiedAfterPreview")
+        }
+        if file.isDirtyOpenBuffer, let index, let tab {
+            if !DocumentPolicy.identical(file.originalText, text) { fileHistory?.capture(file.originalText, for: url) }
+            if tab.id == focusedTabID, let replaceAll = onReplaceAllTextInActiveEditor {
+                replaceAll(text)
             } else {
-                baselineMatches = (DocumentPolicy.identical(decoded.text, file.originalText))
-            }
-
-            guard baselineMatches else {
-                if let openIdx {
-                    openTabs[openIdx].hasExternalConflict = true
-                    cancelAutoSave(for: openTabs[openIdx].id)
+                _ = openTabs[index].updateBufferContent(text)
+                openTabs[index].externalReloadRevision += 1
+                for pane in [EditorPane.primary, .secondary] { handlers(for: pane)?.syncBufferExternally?(tab.id, text) }
+                if isProductionDefaults {
+                    LSPManager.shared.notifyDocumentChanged(url: url, language: tab.language, content: text, workspaceRoot: root)
                 }
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedModifiedAfterPreview,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.modifiedAfterPreview")
-                ))
-                continue
             }
-
-            guard let encoded = SafeTextFileIO.encodePreservingBOM(
-                updatedText,
-                encoding: file.originalEncoding,
-                hadUTF8BOM: file.hadUTF8BOM
-            ) else {
-                filesSkipped += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .skippedEncoding,
-                    replacementsApplied: 0,
-                    reason: L10n("search.replace.reason.encodingOrBinary")
-                ))
-                continue
+            syncMarkdownPreviewIfOpen(forSourceURL: url, content: text)
+            return outcome(.modified, "search.replace.reason.modifiedBuffer", count)
+        }
+        if case .unreadable = write { return outcome(.failed, "search.replace.reason.unreadable") }
+        if case .unsupported = write { return outcome(.skippedEncoding, "search.replace.reason.encodingOrBinary") }
+        guard case let .ready(data, hash) = write, FileDiskSnapshot.capture(at: target) == before else {
+            if let index {
+                openTabs[index].hasExternalConflict = true
+                cancelAutoSave(for: openTabs[index].id)
             }
-
-            do {
-                let perms = SafeTextFileIO.readPOSIXPermissions(at: url)
-                try SafeTextFileIO.writeAtomicallyPreservingPermissions(
-                    data: encoded,
-                    to: url,
-                    posixPermissions: perms
-                )
-                let savedMeta = FileDiskSnapshot.capture(at: url)
-                let savedHash = Self.sha256Digest(of: encoded)
-                filesModified += 1
-                totalReplacements += appliedCount
-                modifiedURLs.append(url)
-                if let openIdx {
-                    openTabs[openIdx].replaceBufferAndMarkSaved(
-                        updatedText,
-                        diskSnapshot: savedMeta,
-                        diskContentHash: savedHash
-                    )
-                    openTabs[openIdx].externalReloadRevision += 1
-                    for pane in [EditorPane.primary, .secondary] {
-                        handlers(for: pane)?.syncBufferExternally?(openTabs[openIdx].id, updatedText)
-                    }
-                    syncMarkdownPreviewIfOpen(forSourceURL: url, content: updatedText)
-                    if isProductionDefaults {
-                        LSPManager.shared.notifyDocumentSaved(
-                            url: url,
-                            language: openTabs[openIdx].language,
-                            content: updatedText,
-                            workspaceRoot: rootURL
-                        )
-                    }
-                }
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .modified,
-                    replacementsApplied: appliedCount,
-                    reason: L10n("search.replace.reason.saved")
-                ))
-            } catch {
-                filesFailed += 1
-                outcomes.append(ReplaceFileOutcome(
-                    relativePath: file.relativePath,
-                    kind: .failed,
-                    replacementsApplied: 0,
-                    reason: error.localizedDescription
-                ))
+            return outcome(.skippedModifiedAfterPreview, "search.replace.reason.modifiedAfterPreview")
+        }
+        do {
+            try SafeTextFileIO.writeDocument(data, to: target)
+            if hash != file.baselineDiskHash { fileHistory?.capture(file.originalText, for: url) }
+        } catch {
+            return ReplaceFileOutcome(relativePath: file.relativePath, kind: .failed,
+                                      replacementsApplied: 0, reason: error.localizedDescription)
+        }
+        if let index, let tab {
+            openTabs[index].replaceBufferAndMarkSaved(text, diskSnapshot: FileDiskSnapshot.capture(at: url), diskContentHash: hash)
+            openTabs[index].externalReloadRevision += 1
+            for pane in [EditorPane.primary, .secondary] { handlers(for: pane)?.syncBufferExternally?(tab.id, text) }
+            if isProductionDefaults {
+                LSPManager.shared.notifyDocumentSaved(url: url, language: tab.language, content: text, workspaceRoot: root)
             }
         }
+        syncMarkdownPreviewIfOpen(forSourceURL: url, content: text)
+        return outcome(.modified, "search.replace.reason.saved", count)
+    }
 
-        if filesModified > 0 {
-            refreshGitMetadata()
-            performGlobalSearch(debounceMs: 0)
-            syncFindStateAfterTabOrFocusChange()
+    func executeReplacePlan(_ plan: ReplacePreviewPlan) async -> ReplaceExecutionReport {
+        var outcomes = plan.issues
+        var modifiedURLs: [URL] = []
+        let files = plan.files.filter { $0.selectedMatchCount > 0 }
+        searchState.replaceProgress = 0
+        for (index, file) in files.enumerated() {
+            if Task.isCancelled || isTornDown || rootURL.standardized != plan.rootURL {
+                outcomes.append(ReplaceFileOutcome(relativePath: file.relativePath, kind: .skippedCancelled,
+                                                    replacementsApplied: 0, reason: L10n("search.replace.reason.cancelled")))
+                continue
+            }
+            let result = await applyReplacement(file, root: plan.rootURL)
+            outcomes.append(result)
+            if result.kind == .modified { modifiedURLs.append(file.url) }
+            searchState.replaceProgress = Double(index + 1) / Double(files.count)
         }
-
+        let filesModified = modifiedURLs.count
+        let filesFailed = outcomes.filter { $0.kind == .failed }.count
+        let filesSkipped = outcomes.count - filesModified - filesFailed
+        let totalReplacements = outcomes.reduce(0) { $0 + $1.replacementsApplied }
+        let cancelled = outcomes.contains { $0.kind == .skippedCancelled }
         let report = ReplaceExecutionReport(
             filesModified: filesModified,
             replacementsApplied: totalReplacements,
@@ -848,7 +683,16 @@ extension WorkspaceState {
             outcomes: outcomes,
             modifiedURLs: modifiedURLs
         )
-        if plan.isTruncated {
+        guard !isTornDown, rootURL.standardized == plan.rootURL else { return report }
+        if filesModified > 0 {
+            refreshGitMetadata()
+            performGlobalSearch(debounceMs: 0)
+            syncFindStateAfterTabOrFocusChange()
+        }
+        if cancelled {
+            statusMessage = L10n("search.replace.reason.cancelled") + " · " +
+                L10n("search.replacedSummaryWithIssuesFormat", totalReplacements, filesModified, filesSkipped + filesFailed)
+        } else if plan.isTruncated {
             statusMessage = L10n(
                 "search.replace.summaryTruncatedFormat",
                 totalReplacements,
@@ -856,7 +700,7 @@ extension WorkspaceState {
                 filesSkipped,
                 filesFailed
             )
-        } else if filesSkipped > 0 || filesFailed > 0 || cancelled {
+        } else if filesSkipped > 0 || filesFailed > 0 {
             statusMessage = L10n(
                 "search.replacedSummaryWithIssuesFormat",
                 totalReplacements,
@@ -1040,18 +884,60 @@ extension WorkspaceState {
         searchState.status = .cancelled
     }
 
-    func openReplacePreview() {
-        guard !searchState.isSearching,
-              let completed = searchState.lastCompletedSearch,
+    enum ReplaceAction: Equatable {
+        case preview, all, file(URL)
+    }
+
+    func startReplace(_ action: ReplaceAction) {
+        guard searchState.replaceTask == nil, !searchState.isReplacePreviewVisible else { return }
+        guard !isSearching, let completed = searchState.lastCompletedSearch,
               completed.rootPath == rootURL.standardized.path,
-              completed.query == searchQuery,
+              DocumentPolicy.identical(completed.query, searchQuery),
               completed.options == currentSearchOptions else {
             statusMessage = L10n("search.replaceAll.staleResults")
             return
         }
-        if let plan = buildReplacePreviewPlan(from: searchResults) {
-            searchState.activeReplacePlan = plan
-            searchState.isReplacePreviewVisible = true
+        let generation = searchGeneration
+        let replacement = globalReplaceQuery
+        let matches: [SearchMatch]
+        if case .file(let url) = action {
+            matches = searchResults.filter { $0.url.standardized == url.standardized }
+        } else {
+            matches = searchResults
+        }
+        searchState.replaceProgress = 0
+        searchState.replaceTask = Task {
+            defer { searchState.replaceTask = nil }
+            guard let plan = await buildReplacePreviewPlan(from: matches, query: completed.query,
+                                                         replacement: replacement, preview: action == .preview) else { return }
+            guard generation == searchGeneration, completed.options == currentSearchOptions,
+                  DocumentPolicy.identical(completed.query, searchQuery),
+                  DocumentPolicy.identical(replacement, globalReplaceQuery) else {
+                statusMessage = L10n("search.replaceAll.staleResults")
+                return
+            }
+            guard !plan.files.isEmpty else {
+                statusMessage = plan.issues.first?.reason ?? L10n("search.replaceAll.staleResults")
+                return
+            }
+            switch action {
+            case .preview:
+                searchState.activeReplacePlan = plan
+                searchState.isReplacePreviewVisible = true
+                return
+            case .all:
+                let alert = NSAlert()
+                alert.messageText = L10n("search.replaceAll.confirmTitleFormat", plan.totalMatchCount, plan.totalFileCount)
+                let message = L10n("search.replaceAll.confirmMessageFormat", plan.query, plan.replacement)
+                alert.informativeText = plan.isTruncated ? message + "\n\n" + L10n("search.replaceAll.confirmTruncatedNote") : message
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: L10n("find.replaceAllButton"))
+                alert.addButton(withTitle: L10n("common.cancel"))
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            case .file: break
+            }
+            let report = await executeReplacePlan(plan)
+            if plan.rootURL == rootURL.standardized { searchState.lastReplaceReport = report }
         }
     }
 }

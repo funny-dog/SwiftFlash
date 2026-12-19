@@ -445,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             controller.window.delegate = nil
             controller.shutdownWindowResources()
         }
+        LocalFileHistory.shared.flush()
         LSPManager.shared.shutdownAll()
     }
 
@@ -664,7 +665,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard let action = menuItem.action else { return true }
         if action == #selector(toggleWrapAction(_:)) {
-            menuItem.state = ThemeManager.shared.editing.wrap ? .on : .off
+            menuItem.state = (activeWorkspace?.effectiveWordWrap ?? ThemeManager.shared.editing.wrap) ? .on : .off
+            if activeWorkspace?.projectSettings.wordWrap != nil { return false }
         }
         let responder = NSApp.keyWindow?.firstResponder
         if let id = menuItem.identifier?.rawValue, ShortcutStore.shared.isCustomized(id),
@@ -762,7 +764,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.openGitDiffInEditor()
     }
 
-    @objc private func toggleWrapAction(_ sender: Any?) { ThemeManager.shared.editing.wrap.toggle() }
+    @objc private func toggleWrapAction(_ sender: Any?) {
+        guard activeWorkspace?.projectSettings.wordWrap == nil else { return }
+        ThemeManager.shared.editing.wrap.toggle()
+    }
 
     @objc private func editorCommandAction(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? EditorCommand, let ws = activeWorkspace else { return }
@@ -922,7 +927,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc private func replacePreviewAction(_ sender: Any?) {
-        activeWorkspace?.openReplacePreview()
+        activeWorkspace?.startReplace(.preview)
     }
 
     @objc private func nextMergeConflictAction(_ sender: Any?) {
@@ -933,13 +938,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.jumpToAdjacentMergeConflict(next: false)
     }
 
-    @objc private func splitTerminalRightAction(_ sender: Any?) {
+    @objc func splitTerminalRightAction(_ sender: Any?) {
         guard let ws = activeWorkspace, let ctrl = activeController else { return }
         ws.showBottomPanel(.terminal)
         ctrl.rootController.mainSplitController.rightSplitController.terminalManager.splitTerminal(axis: .horizontal, fallbackDirectory: ws.rootURL)
     }
 
-    @objc private func splitTerminalDownAction(_ sender: Any?) {
+    @objc func splitTerminalDownAction(_ sender: Any?) {
         guard let ws = activeWorkspace, let ctrl = activeController else { return }
         ws.showBottomPanel(.terminal)
         ctrl.rootController.mainSplitController.rightSplitController.terminalManager.splitTerminal(axis: .vertical, fallbackDirectory: ws.rootURL)

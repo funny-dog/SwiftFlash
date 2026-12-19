@@ -248,7 +248,7 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         // Explicit manual overwrite succeeds when user approves.
         ws.externalConflictPromptHandler = { _, _, _ in true }
         XCTAssertTrue(ws.saveTab(id: tabID))
-        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "local")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "local\n")
         XCTAssertFalse(ws.activeTab?.isDirty ?? true)
     }
 
@@ -460,7 +460,7 @@ final class Phase1StabilityRegressionTests: XCTestCase {
 
     // MARK: - P1-01: Global Search & Replace Consistency
 
-    func testGlobalSearchCountsOccurrencesLineAnchorsAndSpaces() throws {
+    func testGlobalSearchCountsOccurrencesLineAnchorsAndSpaces() async throws {
         let dir = try makeTempDir("p101")
         let file = dir.appendingPathComponent("sample.txt")
         try "foo foo\nfoo\n abc \nabc\n   \n".write(to: file, atomically: true, encoding: .utf8)
@@ -479,14 +479,12 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         XCTAssertEqual(fallback.matches.reduce(0) { $0 + $1.matchCount }, 3)
 
         // 2. Regex ^foo matches and replaces BOTH lines (only the leading foo on each line)
-        let regexReplace = try WorkspaceSearchEngine.replaceInContent(
-            "foo foo\nfoo\n",
-            query: "^foo",
-            replacement: "bar",
-            options: WorkspaceSearchOptions(useRegex: true)
-        )
-        XCTAssertEqual(regexReplace.count, 2)
-        XCTAssertEqual(regexReplace.updated, "bar foo\nbar\n")
+        ws.searchUseRegex = true
+        let regexPlan = await ws.buildReplacePreviewPlan(from: fallback.matches, query: "^foo", replacement: "bar")
+        let regexFile = try XCTUnwrap(regexPlan?.files.first)
+        let regexReplace = await regexFile.buildUpdatedText()
+        XCTAssertEqual(regexReplace.appliedCount, 2)
+        XCTAssertEqual(regexReplace.text, "bar foo\nbar\n abc \nabc\n   \n")
 
         // 3. Literal query preserves leading/trailing spaces
         let spaceMatches = try WorkspaceSearchEngine.searchFallbackBatch(
@@ -499,13 +497,11 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         XCTAssertEqual(spaceMatches.matches.first?.lineNumber, 3)
 
         // 4. Plain text replacement with $ and \ stays literal
-        let dollarReplace = try WorkspaceSearchEngine.replaceInContent(
-            "foo",
-            query: "foo",
-            replacement: "$1\\n",
-            options: WorkspaceSearchOptions(useRegex: false)
-        )
-        XCTAssertEqual(dollarReplace.updated, "$1\\n")
+        ws.searchUseRegex = false
+        let literalPlan = await ws.buildReplacePreviewPlan(from: fallback.matches, query: "foo", replacement: "$1\\n")
+        let literalFile = try XCTUnwrap(literalPlan?.files.first)
+        let dollarReplace = await literalFile.buildUpdatedText()
+        XCTAssertEqual(dollarReplace.text, "$1\\n $1\\n\n$1\\n\n abc \nabc\n   \n")
 
         // 5. Pure-space query matches whitespace-only line
         let pureSpace = try WorkspaceSearchEngine.searchFallbackBatch(
@@ -547,7 +543,7 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         XCTAssertTrue(truncated.isTruncated)
     }
 
-    func testGlobalReplaceProtectsDirtyConflictedAndOutsideWorkspace() throws {
+    func testGlobalReplaceProtectsDirtyConflictedAndOutsideWorkspace() async throws {
         let dir = try makeTempDir("p101-replace")
         let outsideDir = try makeTempDir("p101-outside")
         let dirtyFile = dir.appendingPathComponent("dirty.txt")
@@ -570,10 +566,15 @@ final class Phase1StabilityRegressionTests: XCTestCase {
 
         ws.searchQuery = "foo"
         ws.globalReplaceQuery = "bar"
-        let summary = ws.replaceInWorkspaceFiles(urls: [dirtyFile, conflictFile, outsideFile])
+        let result = await ws.buildReplacePreviewPlan(from: [dirtyFile, conflictFile, outsideFile].map {
+            SearchMatch(url: $0, relativePath: $0.lastPathComponent, lineNumber: 1, linePreview: "")
+        }, query: ws.searchQuery, replacement: ws.globalReplaceQuery, preview: false)
+        let plan = try XCTUnwrap(result)
+        let summary = await ws.executeReplacePlan(plan)
         XCTAssertEqual(summary.filesModified, 1)
-        XCTAssertEqual(summary.filesSkippedConflict, 1)
-        XCTAssertEqual(summary.filesFailed, 1)
+        XCTAssertEqual(summary.filesSkipped, 2)
+        XCTAssertTrue(summary.outcomes.contains { $0.kind == .skippedModifiedAfterPreview })
+        XCTAssertTrue(summary.outcomes.contains { $0.kind == .skippedOutsideWorkspace })
         XCTAssertEqual(try String(contentsOf: dirtyFile, encoding: .utf8), "foo\n")
         XCTAssertEqual(ws.openTabs.first(where: { $0.url?.lastPathComponent == "dirty.txt" })?.content, "bar dirty\n")
         XCTAssertEqual(try String(contentsOf: conflictFile, encoding: .utf8), "foo\n")
@@ -696,7 +697,7 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         ws.openFile(url: f1)
         ws.updateActiveTabContent("a1")
         ws.openFile(url: f2)
-        XCTAssertEqual(try String(contentsOf: f1, encoding: .utf8), "a1")
+        XCTAssertEqual(try String(contentsOf: f1, encoding: .utf8), "a1\n")
 
         let id1 = try XCTUnwrap(ws.openTabs.first(where: { $0.url?.lastPathComponent == "a.txt" })?.id)
         let id2 = try XCTUnwrap(ws.openTabs.first(where: { $0.url?.lastPathComponent == "b.txt" })?.id)
@@ -706,11 +707,11 @@ final class Phase1StabilityRegressionTests: XCTestCase {
         ws.focusedEditorPane = .secondary
         ws.updateActiveTabContent("b1")
         ws.focusPane(.primary)
-        XCTAssertEqual(try String(contentsOf: f2, encoding: .utf8), "b1")
+        XCTAssertEqual(try String(contentsOf: f2, encoding: .utf8), "b1\n")
 
         ws.updateActiveTabContent("a2")
         ws.createNewUntitledFile()
-        XCTAssertEqual(try String(contentsOf: f1, encoding: .utf8), "a2")
+        XCTAssertEqual(try String(contentsOf: f1, encoding: .utf8), "a2\n")
     }
 
     // MARK: - P1-06: External File Sync & Rescan

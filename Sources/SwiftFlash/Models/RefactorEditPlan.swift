@@ -414,6 +414,9 @@ extension WorkspaceState {
 
         for file in plan.files {
             let url = file.url.standardized
+            if !DocumentPolicy.identical(file.originalText, file.updatedText) {
+                fileHistory?.capture(file.originalText, for: url)
+            }
             if let tabIdx = editableTabIndex(for: url) {
                 let tab = openTabs[tabIdx]
                 var appliedInEditor = false

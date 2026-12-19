@@ -22,14 +22,19 @@
 ### ✨ 功能
 
 - ⚡ **CoreText 高性能编辑** —— 基于 `CodeEditTextView` 与 AppKit 原生渲染，支持语法高亮、行注释（`⌘/`）、多光标选词（`⌘D`）、行移动/复制/删除与低延迟大文件滚动。
-- 🧠 **LSP 代码智能与符号导航** —— 内置 6 种语言服务器探测与一键安装，支持自动补全、悬停类型/文档（`⌘K`）、跳转定义（`F12`）、查找引用（`⇧F12`）、代码格式化（`⌥⇧F` / 保存时自动格式化）与符号大纲（`⌘⇧O`）。
-- 🪟 **分屏编辑、多窗口与会话持久化** —— 左右分屏对照编辑（`⌘\`）、多独立窗口（`⌘⇧N`）、命令面板（`⌘⇧P`）、导航历史（`⌃-` / `⌃⇧-`），自动监听外部文件变更（FSEvents）并持久化恢复标签页与光标状态。
+- 🧠 **LSP 代码智能与符号导航** —— 内置 6 种语言服务器探测与一键安装，支持自动补全、悬停类型/文档（`⌘K`）、跳转定义（`F12`）、查找引用（`⇧F12`）、代码格式化（`⌥⇧F` / 保存时自动格式化）与符号大纲（`⌘⇧O`）。可预览符号重命名和代码操作涉及的跨文件修改。
+- 🪟 **分屏编辑、多窗口与会话持久化** —— 左右分屏对照编辑（`⌘\`）、多独立窗口（`⌘⇧N`）、命令面板（`⌘⇧P`）、导航历史（`⌃-` / `⌃⇧-`），自动监听外部文件变更（FSEvents）并恢复标签页与光标位置。支持延时或失焦自动保存，异常退出后可将草稿恢复为独立副本。
+- 🕘 **本地文件历史** —— 右键文件标签页或在命令面板中选择「本地文件历史」，可比较、恢复和撤销。首次编辑保留原文，普通编辑每 10 分钟最多记录一次，空闲时不记录。快照在本机以明文保存，跳过常见敏感路径与超过 5 MiB 的文件，每个路径最多 20 版，保留 30 天，总量上限 200 MiB。
 - 🗂 **多项目、Worktree 与分支切换** —— 顶部栏一键切换最近项目（`⌃⌘O`）、Git Worktree（`⌘⇧W`）与分支（`⌘⇧B`）。
 - 🔀 **内置 Git 面板与 Diff 视图** —— 查看变更（已暂存 / 未暂存 / 未跟踪）、行内 Gutter Diff 标记与 Hunk 暂存/撤销、提交历史、按领先/落后状态动态切换的远程操作按钮，以及多服务商 AI 提交信息生成（API Key 安全存储于 macOS Keychain）。
 - 📝 **原生 Markdown 实时预览** —— 支持 `⌘⇧V` 侧边/全屏实时预览，原生解析标题、表格、代码块高亮、任务列表与安全本地/HTTPS 图片。
-- 🔍 **快速打开与全局搜索替换** —— `⌘P` 模糊定位工作区文件、`⌘T` 工作区符号跳转，`⌘⇧F` 支持流式 ripgrep 搜索、大小写/全词/正则/通配符过滤及工作区批量替换。
+- 🔍 **快速打开与全局搜索替换** —— `⌘P` 模糊定位工作区文件、`⌘T` 工作区符号跳转，`⌘⇧F` 支持流式 ripgrep 搜索、大小写/全词/正则/通配符过滤。批量替换可按文件和匹配项预览、勾选，取消后保留已完成的修改。
 - 💻 **原生 PTY 多标签终端、任务与脚本运行** —— `⌘J` 呼出完整交互式 PTY 终端（支持多标签页 `⌃⇧\``、`⌘` 点击路径跳转与 TUI 程序），`⌘R` / `⌘U` 一键运行与测试项目，并支持零运行时 User Scripts 菜单。
 - 🎨 **主题、字体与插件生态** —— `⌘,` 调整多款深浅主题、社区 JSON 主题插件与排版参数，支持自定义 `languages.json` 与从 [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins) 在线安装简体中文等界面语言包。
+
+### 项目设置
+
+在 `.swiftflash/settings.json` 中可配置缩进、自动折行、保存清理、保存时格式化和文件过滤。项目值优先于全局设置，启用 `.editorconfig` 时，匹配的文件规则优先。默认保存非空文件时会补末尾换行，设置 `"insertFinalNewline": false` 可关闭。
 
 ### 📥 安装
 
@@ -81,14 +86,19 @@ bash scripts/install-local.sh
 ### ✨ Features
 
 - ⚡ **CoreText High-Performance Editing** — Built natively with Swift, AppKit, and `CodeEditTextView` with syntax highlighting, line commenting (`⌘/`), multi-cursor selection (`⌘D`), and line editing actions.
-- 🧠 **LSP Intelligence & Symbol Outline** — Auto-detects and installs 6 language servers with completion, hover docs (`⌘K`), go-to-definition (`F12`), find references (`⇧F12`), formatting (`⌥⇧F` & Format on Save), and symbol outline (`⌘⇧O`).
-- 🪟 **Split Editor, Multi-Window & Session Persistence** — Side-by-side split editing (`⌘\`), multi-window support (`⌘⇧N`), Command Palette (`⌘⇧P`), navigation history (`⌃-` / `⌃⇧-`), FSEvents file watching, and persistent sessions.
+- 🧠 **LSP Intelligence & Symbol Outline** — Auto-detects and installs 6 language servers with completion, hover docs (`⌘K`), go-to-definition (`F12`), find references (`⇧F12`), formatting (`⌥⇧F` & Format on Save), and symbol outline (`⌘⇧O`). Preview cross-file edits from symbol renames and code actions.
+- 🪟 **Split Editor, Multi-Window & Session Persistence** — Side-by-side split editing (`⌘\`), multi-window support (`⌘⇧N`), Command Palette (`⌘⇧P`), navigation history (`⌃-` / `⌃⇧-`), FSEvents file watching, and persistent sessions. Auto-save after a delay or when focus changes. After an unexpected exit, recover drafts as separate copies.
+- 🕘 **Local File History** — Use the tab context menu or Command Palette to compare and restore versions. You can undo a restore. The first edit captures the original text. Ordinary edits trigger at most one snapshot every 10 minutes, with none during idle time. Snapshots are stored locally in plain text. Common sensitive paths and files over 5 MiB are skipped. History keeps up to 20 versions per path for 30 days, capped at 200 MiB overall.
 - 🗂 **Project, Worktree & Branch Switchers** — Quickly jump between projects (`⌃⌘O`), Git worktrees (`⌘⇧W`), and branches (`⌘⇧B`) from the titlebar.
 - 🔀 **Integrated Git Panel & Diff Viewer** — Inspect staged/unstaged/untracked changes, inline gutter diff bars with hunk stage/revert, commit history, dynamic ahead/behind remote actions, and multi-provider AI commit message generation with macOS Keychain storage.
 - 📝 **Native Markdown Live Preview** — Zero-dependency split or full-pane live preview with headings, tables, syntax-highlighted code blocks, task lists, and safe local/HTTPS image loading.
-- 🔍 **Quick Open & Workspace Search/Replace** — Fuzzy file navigation (`⌘P`), workspace symbol search (`⌘T`), and streaming ripgrep search/replace (`⌘⇧F`) with regex, whole word, case sensitivity, and glob filters.
+- 🔍 **Quick Open & Workspace Search/Replace** — Fuzzy file navigation (`⌘P`), workspace symbol search (`⌘T`), and streaming ripgrep search/replace (`⌘⇧F`) with regex, whole word, case sensitivity, and glob filters. Preview and select individual files or matches before replacing. Cancelling leaves completed edits in place.
 - 💻 **Real PTY Multi-Tab Terminal, Tasks & User Scripts** — Full interactive PTY shell tabs (`⌘J` / `⌃⇧\``) with `⌘`-click path navigation, one-click project run & test (`⌘R` / `⌘U`), and zero-runtime User Scripts.
 - 🎨 **Themes, Typography & Plugins** — Customize dark/light themes, community JSON theme plugins, custom `languages.json`, fonts (`⌘,`), and language packs such as Simplified Chinese from [swiftflash-plugins](https://github.com/funny-dog/swiftflash-plugins).
+
+### Project settings
+
+Use `.swiftflash/settings.json` for indentation, wrapping, save cleanup, format on save, and file filters. Project values override global settings. Matching `.editorconfig` rules take precedence when enabled. Saving a nonempty file adds a missing final newline by default. Set `"insertFinalNewline": false` to turn this off.
 
 ### 📥 Installation
 

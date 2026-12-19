@@ -24,7 +24,7 @@ final class DraftRecovery {
         let draft = RecoveryDraft(title: tab.title, path: tab.url?.path,
                                   project: workspace.hasWorkspaceOpen ? workspace.rootURL.path : nil,
                                   text: tab.content, language: tab.language.rawValue,
-                                  encoding: tab.encoding.rawValue, date: Date())
+                                  encoding: tab.encoding.rawValue, date: Date(), hadUTF8BOM: tab.hadUTF8BOM)
         tracked[id] = revision
         pending[id]?.cancel()
         let start = firstEdit[id] ?? .now
@@ -96,6 +96,7 @@ final class DraftRecovery {
                     copy.encoding = String.Encoding.supportedFlashEncodings.first {
                         $0.encoding.rawValue == draft.encoding
                     }?.encoding ?? .utf8
+                    copy.hadUTF8BOM = draft.hadUTF8BOM ?? false
                     copy.manualEncoding = true
                     copy.lineEnding = .detect(in: draft.text)
                     copy.indentStyle = .detect(in: draft.text)

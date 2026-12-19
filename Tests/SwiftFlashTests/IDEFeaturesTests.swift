@@ -302,7 +302,7 @@ final class IDEFeaturesTests: XCTestCase {
     // MARK: - 6. Global Search Advanced Options & Workspace Replace
 
     @MainActor
-    func testGlobalSearchOptionsAndWorkspaceReplace() throws {
+    func testGlobalSearchOptionsAndWorkspaceReplace() async throws {
         let dir = try makeTempDirectory(name: "search")
         let srcDir = dir.appendingPathComponent("Sources", isDirectory: true)
         let testDir = dir.appendingPathComponent("Tests", isDirectory: true)
@@ -340,9 +340,11 @@ final class IDEFeaturesTests: XCTestCase {
         ws.searchWholeWord = true
         ws.searchQuery = "foo"
         ws.globalReplaceQuery = "baz"
-        let summary = ws.replaceInWorkspaceFiles(urls: [file1])
+        let result = await ws.buildReplacePreviewPlan(from: matches, query: ws.searchQuery, replacement: ws.globalReplaceQuery, preview: false)
+        let plan = try XCTUnwrap(result)
+        let summary = await ws.executeReplacePlan(plan)
         XCTAssertEqual(summary.filesModified, 1)
-        XCTAssertEqual(summary.replacementsCount, 1)
+        XCTAssertEqual(summary.replacementsApplied, 1)
 
         let updatedDisk = try String(contentsOf: file1, encoding: .utf8)
         XCTAssertEqual(updatedDisk, "let baz = 1\nlet foobar = 2\nlet FOO = 3\n")

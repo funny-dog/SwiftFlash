@@ -6,8 +6,7 @@ struct ReplacePreviewSheetView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var plan: ReplacePreviewPlan
     @State private var report: ReplaceExecutionReport? = nil
-    @State private var isExecuting: Bool = false
-    @State private var cancelBox = ReplaceCancelBox()
+    private var isExecuting: Bool { workspace.searchState.replaceTask != nil }
     @State private var expandedFileIDs: Set<UUID> = []
     @Environment(\.dismiss) private var dismiss
 
@@ -30,14 +29,15 @@ struct ReplacePreviewSheetView: View {
             if let report {
                 reportView(report)
             } else {
-                selectionToolbar
+                selectionToolbar.disabled(isExecuting)
                 Divider().overlay(Color(nsColor: ZedTheme.border).opacity(0.6))
-                previewList
+                previewList.disabled(isExecuting)
             }
 
             Divider().overlay(Color(nsColor: ZedTheme.border))
             footerBar
         }
+        .interactiveDismissDisabled(isExecuting)
         .frame(width: 720, height: 540)
         .background(Color(nsColor: ZedTheme.sidebarBackground))
     }
@@ -308,7 +308,7 @@ struct ReplacePreviewSheetView: View {
             } else {
                 Button(L10n("common.cancel")) {
                     if isExecuting {
-                        cancelBox.cancel()
+                        workspace.searchState.replaceTask?.cancel()
                     } else {
                         workspace.searchState.isReplacePreviewVisible = false
                         dismiss()
@@ -321,7 +321,7 @@ struct ReplacePreviewSheetView: View {
                 } label: {
                     HStack(spacing: 5) {
                         if isExecuting {
-                            ProgressView().scaleEffect(0.55).frame(width: 12, height: 12)
+                            ProgressView(value: workspace.searchState.replaceProgress).frame(width: 80)
                         }
                         Text(L10n("search.replacePreview.executeFormat", plan.selectedMatchCount, plan.selectedFileCount))
                     }
@@ -335,32 +335,13 @@ struct ReplacePreviewSheetView: View {
     }
 
     private func execute() {
-        isExecuting = true
-        let box = ReplaceCancelBox()
-        cancelBox = box
-        let capturedPlan = plan
-        let result = workspace.executeReplacePlan(capturedPlan) {
-            box.isCancelled
+        let captured = plan
+        workspace.searchState.replaceTask = Task {
+            defer { workspace.searchState.replaceTask = nil }
+            let result = await workspace.executeReplacePlan(captured)
+            guard workspace.searchState.activeReplacePlan?.id == captured.id else { return }
+            workspace.searchState.lastReplaceReport = result
+            report = result
         }
-        workspace.searchState.lastReplaceReport = result
-        report = result
-        isExecuting = false
-    }
-}
-
-private final class ReplaceCancelBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
-    }
-
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
     }
 }

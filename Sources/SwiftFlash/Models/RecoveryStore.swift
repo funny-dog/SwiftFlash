@@ -9,6 +9,7 @@ struct RecoveryDraft: Codable, Sendable, Equatable {
     let language: String
     let encoding: UInt
     let date: Date
+    var hadUTF8BOM: Bool? = nil
 }
 
 struct RecoveryStore: Sendable {

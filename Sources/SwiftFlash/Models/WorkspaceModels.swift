@@ -354,6 +354,14 @@ struct FileDiskSnapshot: Equatable, Hashable, Sendable {
 final class TextBufferBox {
     var text: String
     var contentVersion: UInt64
+    private(set) var nextHistoryCapture: ContinuousClock.Instant?
+
+    func beginHistoryInterval(at now: ContinuousClock.Instant = .now) -> Bool {
+        if let nextHistoryCapture, now < nextHistoryCapture { return false }
+        nextHistoryCapture = now.advanced(by: .seconds(600))
+        return true
+    }
+
     init(_ text: String, contentVersion: UInt64 = 0) {
         self.text = text
         self.contentVersion = contentVersion
@@ -379,6 +387,8 @@ struct EditorTab: Identifiable, Equatable {
     var manualIndent = false
     var manualEnding = false
     var manualEncoding = false
+    var hadUTF8BOM = false
+    var pendingSavedHistory = false
     var isPinned = false
     var isDirty: Bool
     var language: CodeLanguage
@@ -404,6 +414,9 @@ struct EditorTab: Identifiable, Equatable {
     var isMarkdownPreview: Bool {
         virtualKey?.hasPrefix(Self.markdownPreviewKeyPrefix) == true
     }
+
+    @MainActor
+    var hasRecordedEdit: Bool { contentBox.nextHistoryCapture != nil }
 
     @MainActor
     var contentVersion: UInt64 {
@@ -460,19 +473,22 @@ struct EditorTab: Identifiable, Equatable {
         self.isDeletedOnDisk = isDeletedOnDisk
         self.savedDiskSnapshot = savedDiskSnapshot
         self.savedDiskContentHash = savedDiskContentHash
-        self.isLargeFileMode = isLargeFileMode == true || DocumentPolicy.requiresReducedMode(content)
+        self.isLargeFileMode = isLargeFileMode ?? DocumentPolicy.requiresReducedMode(content)
         refreshWriteAccess()
     }
 
     /// Updates buffer text in place and returns whether `isDirty` changed.
     @MainActor
-    mutating func updateBufferContent(_ newText: String, deferModeCheck: Bool = false) -> Bool {
-        if !DocumentPolicy.identical(contentBox.text, newText) {
-            if !deferModeCheck { isLargeFileMode = DocumentPolicy.requiresReducedMode(newText) }
-            contentBox.text = newText
-            contentBox.contentVersion &+= 1
+    mutating func updateBufferContent(_ newText: String, deferModeCheck: Bool = false,
+                                      history: LocalFileHistory? = nil) -> Bool {
+        guard !DocumentPolicy.identical(contentBox.text, newText) else { return false }
+        let nowDirty = virtualKey == nil && (!isDirty || !DocumentPolicy.identical(newText, savedContent))
+        if nowDirty, let history, let url, contentBox.beginHistoryInterval() {
+            history.capture(contentBox.text, for: url)
         }
-        let nowDirty = (virtualKey == nil && !DocumentPolicy.identical(newText, savedContent))
+        if !deferModeCheck { isLargeFileMode = DocumentPolicy.requiresReducedMode(newText) }
+        contentBox.text = newText
+        contentBox.contentVersion &+= 1
         if nowDirty != isDirty {
             isDirty = nowDirty
             return true
@@ -492,6 +508,7 @@ struct EditorTab: Identifiable, Equatable {
         isLargeFileMode = DocumentPolicy.requiresReducedMode(newText)
         refreshWriteAccess()
         savedContent = newText
+        pendingSavedHistory = false
         isDirty = false
         hasExternalConflict = false
         self.isDeletedOnDisk = isDeletedOnDisk
@@ -510,6 +527,7 @@ struct EditorTab: Identifiable, Equatable {
             && lhs.isReadOnlyOnDisk == rhs.isReadOnlyOnDisk
             && lhs.isLargeFileMode == rhs.isLargeFileMode
             && lhs.encoding == rhs.encoding
+            && lhs.hadUTF8BOM == rhs.hadUTF8BOM
             && lhs.isDirty == rhs.isDirty
             && lhs.language == rhs.language
             && lhs.externalReloadRevision == rhs.externalReloadRevision
@@ -677,6 +695,7 @@ enum OverlayPanelMode: Equatable, Sendable {
 struct PendingTabRestore: Sendable {
     let index: Int
     let record: PersistedTabRecord
+    var pane: EditorPane? = nil
     var viewState: TabViewState {
         TabViewState(scrollOffsetY: record.scrollOffsetY.map { CGFloat($0) },
                      selectedRange: NSRange(location: 0, length: 0),
@@ -690,6 +709,8 @@ struct RestoredDocument: Sendable {
     let encoding: String.Encoding
     let snapshot: FileDiskSnapshot
     let hash: Data
+    let hadUTF8BOM: Bool
+    let reduced: Bool
     let pinned: Bool
 }
 

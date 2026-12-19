@@ -1772,6 +1772,7 @@ extension WorkspaceState {
                let decoded = WorkspaceState.decodeTextFileWithEncoding(data) {
                 let diskMeta = FileDiskSnapshot.capture(at: targetFileURL)
                 let diskHash = WorkspaceState.sha256Digest(of: data)
+                self.openTabs[idx].hadUTF8BOM = data.starts(with: SafeTextFileIO.utf8BOM)
                 self.openTabs[idx].encoding = decoded.encoding
                 self.openTabs[idx].lineEnding = LineEnding.detect(in: decoded.text)
                 self.openTabs[idx].replaceBufferAndMarkSaved(

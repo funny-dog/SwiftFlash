@@ -796,6 +796,9 @@ struct ResolvedThemeColors {
 @MainActor
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
+    static let defaultEditorSize: CGFloat = 14
+    static let defaultTerminalSize: CGFloat = 13
+    static let defaultLineHeight: CGFloat = 1.38
 
     static let editorialSansDisplayName = "Editorial Sans"
     private static let legacyEditorialSansDisplayName = "Claude Sans"
@@ -1258,13 +1261,13 @@ final class ThemeManager: ObservableObject {
         }
 
         let savedSize = defaults.double(forKey: Keys.editorFontSize)
-        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : 14.0
+        self.editorFontSize = savedSize >= 10 && savedSize <= 24 ? CGFloat(savedSize) : Self.defaultEditorSize
 
         let savedTerminalSize = defaults.double(forKey: Keys.terminalFontSize)
-        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : 13.0
+        self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : Self.defaultTerminalSize
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
-        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : 1.38
+        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : Self.defaultLineHeight
 
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 13.0
@@ -1344,7 +1347,7 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetFontSize() {
-        editorFontSize = 14.0
+        editorFontSize = Self.defaultEditorSize
     }
 
     func increaseTerminalFontSize() {
@@ -1356,6 +1359,6 @@ final class ThemeManager: ObservableObject {
     }
 
     func resetTerminalFontSize() {
-        terminalFontSize = 13.0
+        terminalFontSize = Self.defaultTerminalSize
     }
 }

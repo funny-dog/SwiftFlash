@@ -26,6 +26,9 @@ struct CommandPaletteModalView: View {
             PaletteCommand(id: "file.open", title: L10n("file.open"), category: "File", shortcut: "⌘O", icon: "doc", keywords: "open files folder") { workspace.openFilesPanel() },
             PaletteCommand(id: "file.saveAs", title: L10n("file.saveAs"), category: "File", shortcut: "⌘⇧S", icon: "square.and.arrow.down", keywords: "save as") { workspace.saveAs() },
             PaletteCommand(id: "file.saveAll", title: L10n("file.saveAll"), category: "File", shortcut: "⌥⌘S", icon: "square.stack", keywords: "save all") { Task { await workspace.saveAll() } },
+            PaletteCommand(id: "file.history", title: L10n("history.title"), category: "File", shortcut: "", icon: "clock.arrow.circlepath", keywords: "local history restore versions") {
+                workspace.showFileHistory(for: workspace.focusedTab)
+            },
             PaletteCommand(id: "file.revert", title: L10n("file.revert"), category: "File", shortcut: "", icon: "arrow.counterclockwise", keywords: "reload from disk") {
                 if let tab = workspace.focusedTab { workspace.revertFile(tab) }
             },
@@ -354,7 +357,7 @@ struct CommandPaletteModalView: View {
                 shortcut: "",
                 icon: "eye",
                 keywords: "batch replace preview diff workspace",
-                action: { workspace.openReplacePreview() }
+                action: { workspace.startReplace(.preview) }
             ),
             PaletteCommand(
                 id: "search.nextResult",
@@ -506,7 +509,7 @@ struct CommandPaletteModalView: View {
                 icon: "rectangle.split.2x1",
                 keywords: "split terminal right horizontal",
                 action: {
-                    NSApp.sendAction(Selector(("splitTerminalRightAction:")), to: nil, from: nil)
+                    NSApp.sendAction(#selector(AppDelegate.splitTerminalRightAction(_:)), to: nil, from: nil)
                 }
             ),
             PaletteCommand(
@@ -517,7 +520,7 @@ struct CommandPaletteModalView: View {
                 icon: "rectangle.split.1x2",
                 keywords: "split terminal down vertical",
                 action: {
-                    NSApp.sendAction(Selector(("splitTerminalDownAction:")), to: nil, from: nil)
+                    NSApp.sendAction(#selector(AppDelegate.splitTerminalDownAction(_:)), to: nil, from: nil)
                 }
             ),
             PaletteCommand(
@@ -633,8 +636,8 @@ struct CommandPaletteModalView: View {
                 icon: "checkmark.seal",
                 keywords: "format on save auto",
                 action: {
-                    ThemeManager.shared.formatOnSave.toggle()
-                    workspace.statusMessage = ThemeManager.shared.formatOnSave
+                    if workspace.projectSettings.formatOnSave == nil { ThemeManager.shared.formatOnSave.toggle() }
+                    workspace.statusMessage = workspace.effectiveFormatOnSave
                         ? L10n("status.formatOnSaveEnabled")
                         : L10n("status.formatOnSaveDisabled")
                 }
@@ -651,7 +654,9 @@ struct CommandPaletteModalView: View {
                 }
             )
         ] + [
-            PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") { themeManager.editing.wrap.toggle() }
+            PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") {
+                if workspace.projectSettings.wordWrap == nil { themeManager.editing.wrap.toggle() }
+            }
         ] + EditorCommand.allCases.map { command in
             PaletteCommand(id: command.key, title: L10n(command.key), category: "Editor", shortcut: "", icon: "textformat", keywords: command.rawValue) {
                 workspace.handlers(for: workspace.focusedEditorPane)?.performEdit?(command)

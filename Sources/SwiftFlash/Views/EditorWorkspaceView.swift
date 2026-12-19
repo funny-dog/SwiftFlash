@@ -54,6 +54,11 @@ struct EditorWorkspaceView: View {
             }
         }
         .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.background))
+        .sheet(item: $workspace.historyTab) { target in
+            if let store = workspace.fileHistory {
+                FileHistoryView(workspace: workspace, target: target, store: store)
+            }
+        }
         .sheet(item: $workspace.pendingRefactorPlan) { plan in
             RefactorPreviewSheetView(workspace: workspace, plan: plan)
         }
@@ -121,6 +126,9 @@ struct EditorWorkspaceView: View {
                         Button(L10n("tab.reopen")) { workspace.reopenClosedFile() }
                         if let url = tab.url {
                             Divider()
+                            if tab.virtualKey == nil {
+                                Button(L10n("history.title")) { workspace.showFileHistory(for: tab) }
+                            }
                             Button(L10n("file.revert")) { workspace.revertFile(tab) }
                             Button(L10n("tree.reveal")) { workspace.revealFile(url) }
                             Button(L10n("tree.copyName")) { workspace.copyFileName(url) }

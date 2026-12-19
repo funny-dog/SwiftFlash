@@ -69,21 +69,7 @@ extension WorkspaceState {
                 return
             }
             let secondary = item.secondary && activeTabID != nil
-            let previous = activeTabID
-            openFile(url: item.url, targetPane: secondary ? .secondary : .primary)
-            guard let idx = openTabs.firstIndex(where: { $0.url == item.url }) else { return }
-            var tabs = openTabs
-            var restored = tabs.remove(at: idx)
-            restored.isPinned = item.pinned
-            tabViewStates[restored.id] = item.state
-            let index = item.pinned ? min(item.index, pinnedCount) : max(item.index, pinnedCount)
-            tabs.insert(restored, at: min(index, tabs.count))
-            openTabs = tabs
-            if secondary {
-                activeTabID = previous
-                openInSecondaryPane(tabID: restored.id)
-            }
-            persistCurrentProjectSession()
+            openFile(url: item.url, targetPane: secondary ? .secondary : .primary, closed: item)
             return
         }
     }

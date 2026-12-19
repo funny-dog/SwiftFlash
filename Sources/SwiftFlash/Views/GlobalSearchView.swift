@@ -48,6 +48,14 @@ struct GlobalSearchView: View {
                 // Scope Row
                 scopeRow(searchState: searchState)
 
+                if let task = searchState.replaceTask {
+                    HStack {
+                        ProgressView(value: searchState.replaceProgress)
+                            .accessibilityLabel(L10n("search.replacePreview.title"))
+                        Button(L10n("common.cancel")) { task.cancel() }
+                    }
+                }
+
                 // Search Query Row + Toggle Replace & History
                 HStack(spacing: 5) {
                     Button {
@@ -149,7 +157,7 @@ struct GlobalSearchView: View {
                             )
 
                         Button {
-                            workspace.openReplacePreview()
+                            workspace.startReplace(.preview)
                         } label: {
                             Image(systemName: "eye")
                                 .font(.system(size: 12, weight: .semibold))
@@ -161,12 +169,12 @@ struct GlobalSearchView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .disabled(searchState.isSearching || searchState.searchResults.isEmpty)
+                        .disabled(searchState.replaceTask != nil || searchState.isSearching || searchState.searchResults.isEmpty)
                         .opacity((searchState.isSearching || searchState.searchResults.isEmpty) ? 0.45 : 1)
                         .help(L10n("search.replacePreview.buttonHelp"))
 
                         Button {
-                            workspace.confirmAndReplaceAllInWorkspace()
+                            workspace.startReplace(.all)
                         } label: {
                             Image(systemName: "arrow.2.squarepath")
                                 .font(.system(size: 12.5, weight: .semibold))
@@ -175,7 +183,7 @@ struct GlobalSearchView: View {
                                 .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
                         }
                         .buttonStyle(.plain)
-                        .disabled(searchState.isSearching || searchState.searchResults.isEmpty)
+                        .disabled(searchState.replaceTask != nil || searchState.isSearching || searchState.searchResults.isEmpty)
                         .opacity((searchState.isSearching || searchState.searchResults.isEmpty) ? 0.45 : 1)
                         .help(L10n("search.replaceAll.help"))
                     }
@@ -329,7 +337,7 @@ struct GlobalSearchView: View {
         .onChange(of: searchState.searchFocusNonce) { _, _ in
             requestFocus()
         }
-        .sheet(isPresented: $searchState.isReplacePreviewVisible) {
+        .sheet(isPresented: $searchState.isReplacePreviewVisible, onDismiss: { searchState.activeReplacePlan = nil }) {
             if let plan = searchState.activeReplacePlan {
                 ReplacePreviewSheetView(workspace: workspace, initialPlan: plan)
             }
@@ -586,7 +594,7 @@ struct GlobalSearchView: View {
                     || workspace.searchState.lastCompletedSearch?.query != workspace.searchQuery
                     || workspace.searchState.lastCompletedSearch?.options != workspace.currentSearchOptions
                 Button {
-                    _ = workspace.replaceInWorkspaceFiles(urls: [group.url])
+                    workspace.startReplace(.file(group.url))
                 } label: {
                     Image(systemName: "arrow.2.squarepath")
                         .font(.system(size: 11.5))
@@ -594,7 +602,7 @@ struct GlobalSearchView: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .disabled(isStale)
+                .disabled(isStale || workspace.searchState.replaceTask != nil)
                 .opacity(isStale ? 0.45 : 1)
                 .help(L10n("search.replaceFileHelp"))
             }

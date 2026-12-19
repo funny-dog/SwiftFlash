@@ -4,7 +4,14 @@ enum DocumentPolicy {
     // Swift String equality folds canonically equivalent Unicode. A file editor
     // must preserve even edits that only change the scalar representation.
     static func identical(_ a: String, _ b: String) -> Bool {
-        a.utf8.count == b.utf8.count && a.utf8.elementsEqual(b.utf8)
+        guard a.utf8.count == b.utf8.count else { return false }
+        if a.isEmpty { return true }
+        let same = a.utf8.withContiguousStorageIfAvailable { left in
+            b.utf8.withContiguousStorageIfAvailable { right in
+                left.baseAddress == right.baseAddress || memcmp(left.baseAddress!, right.baseAddress!, left.count) == 0
+            }
+        }
+        return same.flatMap { $0 } ?? a.utf8.elementsEqual(b.utf8)
     }
 
     static let byteLimit = 5 * 1024 * 1024

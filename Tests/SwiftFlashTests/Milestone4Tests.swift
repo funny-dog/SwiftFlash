@@ -299,6 +299,29 @@ final class Milestone4Tests: XCTestCase {
     }
 
     @MainActor
+    func testUserScriptCannotOverwriteCanonicallyEquivalentEdit() async throws {
+        let dir = try makeTempDir("unicode-script")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("output.sh")
+        try Data("#!/bin/sh\nprintf replaced\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        let suite = "swiftflash-script-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ws = WorkspaceState(initialURL: dir, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.createNewUntitledFile()
+        for mode in [UserScriptOutputMode.replaceSelection, .replaceAllText] {
+            ws.updateActiveTabContent("é")
+            let task = ws.runUserScript(UserScriptItem(id: url.path, name: "output", url: url, outputMode: mode))
+            ws.updateActiveTabContent("e\u{301}")
+            let result = await task.value
+            XCTAssertEqual(result?.exitCode, 0)
+            XCTAssertEqual(Array(ws.focusedTab!.content.utf8), Array("e\u{301}".utf8))
+        }
+    }
+
+    @MainActor
     func testUserScriptExecutionPassesContextEnvReplacesSelectionWithUndoAndOutputsPanel() async throws {
         let dir = try makeTempDir("m4-t42-exec")
         defer { try? FileManager.default.removeItem(at: dir) }

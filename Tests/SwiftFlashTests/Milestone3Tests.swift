@@ -371,7 +371,7 @@ final class Milestone3Tests: XCTestCase {
     }
 
     @MainActor
-    func testLargeFileModeActivatesAbove5MBAndPausesHeavyWork() throws {
+    func testLargeFileModeActivatesAbove5MBAndPausesHeavyWork() async throws {
         let dir = try makeTempDir("m3-t33-large")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -383,6 +383,8 @@ final class Milestone3Tests: XCTestCase {
 
         let ws = WorkspaceState(initialURL: dir, userDefaults: makeIsolatedDefaults(), restoreLastProjectIfNil: false)
         ws.openFile(url: largeURL)
+        let pending = try XCTUnwrap(ws.openTasks[largeURL.standardized])
+        await pending.value
         let tab = try XCTUnwrap(ws.openTabs.first(where: { $0.url?.lastPathComponent == "huge.log" }))
         XCTAssertTrue(tab.isLargeFileMode)
         XCTAssertTrue(ws.activeDocumentSymbols.isEmpty)

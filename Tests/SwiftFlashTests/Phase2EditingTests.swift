@@ -59,9 +59,60 @@ final class Phase2EditingTests: XCTestCase {
         ws.externalConflictPromptHandler = { _,_,_ in false }
         await ws.saveAll()
         XCTAssertEqual(ws.openTabs.map(\.isDirty), [false,true,true])
-        XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "new")
+        XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "new\n")
         XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), "outside")
         XCTAssertEqual(try String(contentsOf: c, encoding: .utf8), "value")
+    }
+
+    func testBOMSurvivesSaveAutoSaveAndProjectNewlineOverride() throws {
+        let file = try write("note.txt")
+        let bom = SafeTextFileIO.utf8BOM
+        try (bom + Data("first".utf8)).write(to: file)
+        try write(".swiftflash/settings.json", #"{"insertFinalNewline":false,"wordWrap":true}"#)
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: file)
+        let id = try XCTUnwrap(ws.focusedTabID)
+        XCTAssertTrue(ws.effectiveWordWrap)
+        XCTAssertTrue(ws.preferences.finalNewline)
+        for text in ["second", "third"] {
+            ws.updateActiveTabContent(text)
+            XCTAssertTrue(text == "second" ? ws.saveActiveTab() : ws.autoSaveTabIfNeeded(id: id))
+            XCTAssertEqual(try Data(contentsOf: file), bom + Data(text.utf8))
+        }
+        try Data("plain\n".utf8).write(to: file)
+        ws.reloadConflictedTab(id: id)
+        XCTAssertTrue(ws.saveActiveTab())
+        XCTAssertEqual(try Data(contentsOf: file), Data("plain\n".utf8))
+    }
+
+    func testPendingLargeFileRespectsFocusSessionAndProjectSwitch() async throws {
+        let large = try write("large.txt", String(repeating: "x", count: 1_048_576))
+        let small = try write("small.txt")
+        let ws = WorkspaceState(initialURL: root, userDefaults: defaults)
+        ws.openFile(url: large)
+        let pending = try XCTUnwrap(ws.openTasks[large.standardized])
+        ws.openFile(url: small)
+        await pending.value
+        XCTAssertEqual(ws.focusedTab?.url, small)
+        let id = try XCTUnwrap(ws.openTabs.first { $0.url == large }?.id)
+        ws.selectTab(id: id)
+        ws.teardownResources()
+
+        let restored = WorkspaceState(initialURL: root, userDefaults: defaults)
+        defer { restored.teardownResources() }
+        let restore = try XCTUnwrap(restored.restoreTask)
+        await restore.value
+        XCTAssertEqual(restored.focusedTab?.url, large)
+        XCTAssertEqual(restored.openTabs.count, 2)
+        restored.closeTab(id: try XCTUnwrap(restored.focusedTabID))
+        restored.openFile(url: large)
+        let stale = try XCTUnwrap(restored.openTasks[large.standardized])
+        let next = root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: next, withIntermediateDirectories: false)
+        restored.switchProject(to: next)
+        await stale.value
+        XCTAssertTrue(restored.openTabs.isEmpty)
     }
 
     func testTabsPinMoveHistoryAndSession() throws {

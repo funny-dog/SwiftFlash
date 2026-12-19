@@ -63,36 +63,38 @@ final class Phase3SearchTests: XCTestCase {
         XCTAssertEqual(WorkspaceSearchHistoryStore.load(for: projB, userDefaults: defaults).count, 1)
     }
 
-    func testSelectiveReplaceAndDiskChangeDetection() throws {
+    func testSelectiveReplaceAndDiskChangeDetection() async throws {
         let fileURL = tempDir.appendingPathComponent("sample.txt")
         let initial = "foo one\nfoo two\nfoo three\n"
         try initial.data(using: .utf8)!.write(to: fileURL)
 
         let ws = WorkspaceState(initialURL: tempDir, userDefaults: defaults, restoreLastProjectIfNil: false)
         let matches = [SearchMatch(url: fileURL, relativePath: "sample.txt", lineNumber: 1, linePreview: "foo one")]
-        var plan = try XCTUnwrap(ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar"))
+        let planResult = await ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar")
+        var plan = try XCTUnwrap(planResult)
         XCTAssertEqual(plan.totalMatchCount, 3)
 
         // Deselect the second match only
         plan.setMatchSelected(fileID: plan.files[0].id, matchID: plan.files[0].matches[1].id, selected: false)
         XCTAssertEqual(plan.selectedMatchCount, 2)
 
-        let report = ws.executeReplacePlan(plan)
+        let report = await ws.executeReplacePlan(plan)
         XCTAssertEqual(report.filesModified, 1)
         XCTAssertEqual(report.replacementsApplied, 2)
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "bar one\nfoo two\nbar three\n")
 
         // Now modify disk after building a second plan — must skip safely!
-        let plan2 = try XCTUnwrap(ws.buildReplacePreviewPlan(from: matches, query: "bar", replacement: "baz"))
+        let plan2Result = await ws.buildReplacePreviewPlan(from: matches, query: "bar", replacement: "baz")
+        let plan2 = try XCTUnwrap(plan2Result)
         try "changed externally\n".data(using: .utf8)!.write(to: fileURL)
-        let report2 = ws.executeReplacePlan(plan2)
+        let report2 = await ws.executeReplacePlan(plan2)
         XCTAssertEqual(report2.filesModified, 0)
         XCTAssertEqual(report2.filesSkipped, 1)
         XCTAssertEqual(report2.outcomes.first?.kind, .skippedModifiedAfterPreview)
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "changed externally\n")
     }
 
-    func testUTF8BOMAndPermissionsPreserved() throws {
+    func testUTF8BOMAndPermissionsPreserved() async throws {
         let fileURL = tempDir.appendingPathComponent("script.sh")
         var bytes = SafeTextFileIO.utf8BOM
         bytes.append(Data("echo hello\r\n".utf8))
@@ -100,12 +102,13 @@ final class Phase3SearchTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: fileURL.path)
 
         let ws = WorkspaceState(initialURL: tempDir, userDefaults: defaults, restoreLastProjectIfNil: false)
-        let plan = try XCTUnwrap(ws.buildReplacePreviewPlan(
+        let planResult = await ws.buildReplacePreviewPlan(
             from: [SearchMatch(url: fileURL, relativePath: "script.sh", lineNumber: 1, linePreview: "echo hello")],
             query: "hello",
             replacement: "world"
-        ))
-        let report = ws.executeReplacePlan(plan)
+        )
+        let plan = try XCTUnwrap(planResult)
+        let report = await ws.executeReplacePlan(plan)
         XCTAssertEqual(report.filesModified, 1)
 
         let outData = try Data(contentsOf: fileURL)
@@ -113,6 +116,68 @@ final class Phase3SearchTests: XCTestCase {
         let outText = String(data: outData.dropFirst(3), encoding: .utf8)
         XCTAssertEqual(outText, "echo world\r\n")
         XCTAssertEqual(SafeTextFileIO.readPOSIXPermissions(at: fileURL), 0o755)
+    }
+
+    func testTruncatedDirectReplaceAndPreviewOnlyTouchListedMatches() async throws {
+        let url = tempDir.appendingPathComponent("input.txt")
+        let bom = SafeTextFileIO.utf8BOM
+        try (bom + Data("foo\r\nfoo foo\r\nfoo\r\n".utf8)).write(to: url)
+        let ws = WorkspaceState(initialURL: tempDir, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: url)
+        let matches = [SearchMatch(url: url, relativePath: "input.txt", lineNumber: 2, linePreview: "foo foo", matchCount: 2)]
+        ws.searchQuery = "foo"
+        ws.globalReplaceQuery = "bar"
+        ws.searchResults = matches
+        ws.searchState.isResultTruncated = true
+        ws.searchState.lastCompletedSearch = CompletedGlobalSearchSignature(
+            rootPath: ws.rootURL.standardized.path, query: "foo", options: ws.currentSearchOptions,
+            isTruncated: true, totalOccurrences: 2, matchingLineCount: 1, matchingFileCount: 1)
+        let preview = await ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar")
+        XCTAssertEqual(preview?.totalMatchCount, 2)
+        XCTAssertEqual(preview?.files.first?.matches.first?.lineNumber, 2)
+        ws.startReplace(.file(url))
+        await ws.searchState.replaceTask?.value
+        XCTAssertEqual(ws.searchState.lastReplaceReport?.replacementsApplied, 2)
+        XCTAssertEqual(try Data(contentsOf: url), bom + Data("foo\r\nbar bar\r\nfoo\r\n".utf8))
+    }
+
+    func testCancelledReplaceDoesNotWrite() async throws {
+        let file = tempDir.appendingPathComponent("a.txt")
+        try Data("foo".utf8).write(to: file)
+        let ws = WorkspaceState(initialURL: tempDir, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        let matches = [SearchMatch(url: file, relativePath: "a.txt", lineNumber: 1, linePreview: "foo")]
+        let preview = await ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar")
+        let plan = try XCTUnwrap(preview)
+        let task = Task { await ws.executeReplacePlan(plan) }
+        task.cancel()
+        let report = await task.value
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(try Data(contentsOf: file), Data("foo".utf8))
+    }
+
+    func testCancelBetweenFilesKeepsFirstEditAndSkipsSecond() async throws {
+        let files = ["a.txt", "b.txt"].map { tempDir.appendingPathComponent($0) }
+        for file in files { try Data("foo".utf8).write(to: file) }
+        let ws = WorkspaceState(initialURL: tempDir, userDefaults: defaults)
+        defer { ws.teardownResources() }
+        ws.openFile(url: files[0])
+        ws.updateActiveTabContent("é foo 👋 foo")
+        ws.searchUseRegex = true
+        let matches = files.map { SearchMatch(url: $0, relativePath: $0.lastPathComponent, lineNumber: 1, linePreview: "") }
+        let preview = await ws.buildReplacePreviewPlan(from: matches, query: "f(oo)", replacement: "$1!")
+        let plan = try XCTUnwrap(preview)
+        ws.onReplaceAllTextInActiveEditor = { [weak ws] text in
+            ws?.updateActiveTabContent(text)
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let report = await Task { await ws.executeReplacePlan(plan) }.value
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(report.filesModified, 1)
+        XCTAssertEqual(report.filesSkipped, 1)
+        XCTAssertEqual(ws.focusedTab?.content, "é oo! 👋 oo!")
+        XCTAssertEqual(try Data(contentsOf: files[1]), Data("foo".utf8))
     }
 
     func testReplaceRejectsSymlinkOutsideWorkspace() throws {

@@ -29,13 +29,14 @@ final class Phase5IntegrationTests: XCTestCase {
         XCTAssertEqual(tab.contentVersion, 2)
     }
 
-    func testSameSizeSameTimestampExternalChangeBlocksAutosave() throws {
+    func testSameSizeSameTimestampExternalChangeBlocksAutosave() async throws {
         let ws = try workspace()
         defer { ws.teardownResources() }
         let url = ws.rootURL.appendingPathComponent("large.txt")
         let bytes = Data(repeating: 65, count: 1_048_577)
         try bytes.write(to: url)
         ws.openFile(url: url)
+        await ws.openTasks[url.standardized]?.value
         let tab = try XCTUnwrap(ws.focusedTab)
         let date = try XCTUnwrap(tab.savedDiskSnapshot?.modificationDate)
         ws.updateTabContent(tabID: tab.id, newContent: "mine", sourcePane: .primary)
@@ -65,7 +66,7 @@ final class Phase5IntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), Data("original".utf8))
     }
 
-    func testDiscardedPreviewAndOldRootCannotWrite() throws {
+    func testDiscardedPreviewAndOldRootCannotWrite() async throws {
         let ws = try workspace()
         defer { ws.teardownResources() }
         let url = ws.rootURL.appendingPathComponent("sample.txt")
@@ -74,15 +75,19 @@ final class Phase5IntegrationTests: XCTestCase {
         let id = try XCTUnwrap(ws.focusedTabID)
         ws.updateTabContent(tabID: id, newContent: "foo unsaved", sourcePane: .primary)
         let matches = [SearchMatch(url: url, relativePath: "sample.txt", lineNumber: 1, linePreview: "foo")]
-        let plan = try XCTUnwrap(ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar"))
+        let planResult = await ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar")
+        let plan = try XCTUnwrap(planResult)
         ws.unsavedChangesPromptHandler = { _, _ in .dontSave }
         XCTAssertEqual(ws.closeTab(id: id), .closed)
-        XCTAssertEqual(ws.executeReplacePlan(plan).filesSkipped, 1)
-        let diskPlan = try XCTUnwrap(ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar"))
+        let discarded = await ws.executeReplacePlan(plan)
+        XCTAssertEqual(discarded.filesSkipped, 1)
+        let diskPlanResult = await ws.buildReplacePreviewPlan(from: matches, query: "foo", replacement: "bar")
+        let diskPlan = try XCTUnwrap(diskPlanResult)
         let next = ws.rootURL.appendingPathComponent("next", isDirectory: true)
         try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
         ws.switchProject(to: next)
-        XCTAssertTrue(ws.executeReplacePlan(diskPlan).wasCancelled)
+        let switched = await ws.executeReplacePlan(diskPlan)
+        XCTAssertTrue(switched.wasCancelled)
         XCTAssertEqual(try Data(contentsOf: url), Data("foo".utf8))
     }
 

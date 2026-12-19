@@ -306,11 +306,13 @@ with zipfile.ZipFile(root / f"SwiftFlash-v{version}.zip") as z:
     )
 
 with tempfile.TemporaryDirectory(prefix="swiftflash-dmg-verify-") as mount_dir:
-    subprocess.run(
-        ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mount_dir, str(root / "SwiftFlash.dmg")],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    help_text = subprocess.run(["diskutil", "image", "attach", "--help"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True).stdout
+    if "--mountPoint" in help_text and "--nobrowse" in help_text:
+        attach = ["diskutil", "image", "attach", "--nobrowse", "--readOnly", "--mountPoint"]
+    else:
+        attach = ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint"]
+    subprocess.run([*attach, mount_dir, str(root / "SwiftFlash.dmg")], check=True, stdout=subprocess.DEVNULL)
     try:
         dmg_plist = Path(mount_dir) / "SwiftFlash.app/Contents/Info.plist"
         assert dmg_plist.exists(), "DMG 内缺少 SwiftFlash.app/Contents/Info.plist"

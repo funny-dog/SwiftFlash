@@ -562,7 +562,7 @@ struct ThemeAndFontSettingsModalView: View {
     @State private var apiKeyDraft = ""
     @State private var apiKeySaveFeedback: String? = nil
 
-    private let lineHeights: [CGFloat] = [1.2, 1.38, 1.5, 1.65]
+    private let lineHeights: [CGFloat] = [1.2, ThemeManager.defaultLineHeight, 1.5, 1.65]
 
     private struct SidebarGroup: Identifiable {
         let id: String
@@ -896,7 +896,7 @@ struct ThemeAndFontSettingsModalView: View {
             title: L10n("settings.nav.editor"),
             subtitle: L10n("settings.page.editor.subtitle")
         ) {
-            EditorBehaviorSettings()
+            EditorBehaviorSettings(project: workspace.projectSettings)
             SettingsSection(L10n("settings.section.saving")) {
                 SettingsCard {
                     SettingsRow(
@@ -935,7 +935,10 @@ struct ThemeAndFontSettingsModalView: View {
                         L10n("settings.formatOnSave"),
                         subtitle: L10n("settings.formatOnSave.desc")
                     ) {
-                        SettingsSwitch(label: L10n("settings.formatOnSave"), isOn: $themeManager.formatOnSave)
+                        let override = workspace.projectSettings.formatOnSave
+                        SettingsSwitch(label: L10n("settings.formatOnSave"),
+                                       isOn: override.map { .constant($0) } ?? $themeManager.formatOnSave)
+                            .disabled(override != nil)
                     }
                 }
             }
@@ -1074,11 +1077,11 @@ struct ThemeAndFontSettingsModalView: View {
                             label: L10n("settings.lineHeight"),
                             selection: Binding(
                                 get: {
-                                    lineHeights.min(by: { abs($0 - themeManager.lineHeightMultiplier) < abs($1 - themeManager.lineHeightMultiplier) }) ?? 1.38
+                                    lineHeights.min(by: { abs($0 - themeManager.lineHeightMultiplier) < abs($1 - themeManager.lineHeightMultiplier) }) ?? ThemeManager.defaultLineHeight
                                 },
                                 set: { themeManager.lineHeightMultiplier = $0 }
                             ),
-                            options: lineHeights.map { ($0, String(format: "%.2gx", $0)) },
+                            options: lineHeights.map { ($0, String(format: "%.3gx", $0)) },
                             isCompact: true
                         )
                     }

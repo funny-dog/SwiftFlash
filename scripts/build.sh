@@ -113,7 +113,11 @@ DMG_SHA_PATH="$PROJECT_DIR/build/SwiftFlash.dmg.sha256"
 ZIP_SHA_PATH="$PROJECT_DIR/build/SwiftFlash-v$VERSION.zip.sha256"
 rm -f "$DMG_PATH" "$ZIP_PATH" "$ZIP_SHA_PATH" "$DMG_SHA_PATH"
 
-hdiutil create -volname "SwiftFlash" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+if diskutil image create from --help 2>&1 | grep -q -- '--volumeName'; then
+  diskutil image create from --volumeName "SwiftFlash" --format UDZO "$STAGE_DIR" "$DMG_PATH"
+else
+  hdiutil create -volname "SwiftFlash" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+fi
 
 (cd "$STAGE_DIR" && zip -ry "$ZIP_PATH" SwiftFlash.app)
 (cd "$PROJECT_DIR/build" && shasum -a 256 "SwiftFlash-v$VERSION.zip" > "SwiftFlash-v$VERSION.zip.sha256")

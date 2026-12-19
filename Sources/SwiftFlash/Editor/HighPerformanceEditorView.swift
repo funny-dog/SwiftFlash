@@ -1191,7 +1191,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             textView.indentStyle = tab.indentStyle
         }
 
-        if currentTabID == tab.id, currentTabURL != tab.url, textView.string.utf8.elementsEqual(tab.content.utf8) {
+        if currentTabID == tab.id, currentTabURL != tab.url, DocumentPolicy.identical(textView.string, tab.content) {
             // A rename can invalidate highlighting without invalidating the editor’s undo stack.
             currentReloadRevision = tab.externalReloadRevision
             undoRevisions[tab.id] = tab.externalReloadRevision

@@ -41,6 +41,8 @@ final class GlobalSearchState {
     var status: WorkspaceSearchStatus = .idle
     var selectedMatchID: UUID? = nil
     var historyEntries: [WorkspaceSearchHistoryEntry] = []
+    var replaceTask: Task<Void, Never>?
+    var replaceProgress = 0.0
     var activeReplacePlan: ReplacePreviewPlan? = nil
     var isReplacePreviewVisible: Bool = false
     var lastReplaceReport: ReplaceExecutionReport? = nil
@@ -124,6 +126,8 @@ final class WorkspaceState: ObservableObject {
     @Published var rootItems: [FileItem] = []
     @Published var allWorkspaceFiles: [URL] = []
     let recovery = DraftRecovery()
+    var fileHistory: LocalFileHistory?
+    @Published var historyTab: HistoryTarget?
     private var modeChecks: [UUID: Task<Void, Never>] = [:]
     private(set) var isTornDown = false
 
@@ -517,6 +521,7 @@ final class WorkspaceState: ObservableObject {
         restoreLastProjectIfNil: Bool = true
     ) {
         self.userDefaults = userDefaults
+        self.fileHistory = userDefaults === UserDefaults.standard ? .shared : nil
 
         let startURL: URL?
         if let initialURL, Self.isExistingDirectory(initialURL) {
@@ -637,7 +642,13 @@ final class WorkspaceState: ObservableObject {
 
     func teardownResources() {
         isTornDown = true
+        cancelPendingOpens()
+        searchState.replaceTask?.cancel()
         restoreTask?.cancel()
+        captureClosingHistory(openTabs)
+        for (key, session) in projectSessions where key != rootURL.standardized.path {
+            captureClosingHistory(session.openTabs)
+        }
         recovery.finish()
         cancelModeChecks()
         fileWatcherGeneration &+= 1
@@ -810,8 +821,10 @@ final class WorkspaceState: ObservableObject {
 
             if !openTabs[idx].isDirty {
                 let textChanged = !DocumentPolicy.identical(openTabs[idx].content, diskText)
-                let encodingChanged = openTabs[idx].encoding != decoded.encoding
+                let hasBOM = data.starts(with: SafeTextFileIO.utf8BOM)
+                let encodingChanged = openTabs[idx].encoding != decoded.encoding || openTabs[idx].hadUTF8BOM != hasBOM
                 if textChanged || encodingChanged || wasDeleted || openTabs[idx].hasExternalConflict {
+                    openTabs[idx].hadUTF8BOM = hasBOM
                     openTabs[idx].encoding = decoded.encoding
                     openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
                     openTabs[idx].replaceBufferAndMarkSaved(
@@ -883,6 +896,7 @@ final class WorkspaceState: ObservableObject {
         let diskMeta = FileDiskSnapshot.capture(at: url)
         let diskHash = Self.sha256Digest(of: data)
         cancelAutoSave(for: id)
+        openTabs[idx].hadUTF8BOM = data.starts(with: SafeTextFileIO.utf8BOM)
         openTabs[idx].encoding = decoded.encoding
         openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
         openTabs[idx].replaceBufferAndMarkSaved(
@@ -1238,12 +1252,14 @@ final class WorkspaceState: ObservableObject {
             records.insert(item.record, at: min(item.index, records.count))
         }
         let expandedPaths = Array(Self.collectExpandedPaths(from: rootItems)).sorted()
+        let pendingPrimary = pendingRestore.first { $0.pane == .primary }?.record.path
+        let pendingSecondary = pendingRestore.first { $0.pane == .secondary }?.record.path
         let session = PersistedProjectSession(
             projectPath: rootURL.standardized.path,
             openTabs: records,
-            activeFilePath: activeTab?.url?.standardized.path,
-            secondaryFilePath: secondaryTab?.url?.standardized.path,
-            isSplitEditorActive: isSplitEditorActive,
+            activeFilePath: activeTab?.url?.standardized.path ?? pendingPrimary,
+            secondaryFilePath: secondaryTab?.url?.standardized.path ?? pendingSecondary,
+            isSplitEditorActive: isSplitEditorActive || pendingSecondary != nil,
             isSidebarVisible: isSidebarVisible,
             isTerminalVisible: isTerminalVisible,
             sidebarModeRaw: sidebarMode.rawValue,
@@ -1259,7 +1275,20 @@ final class WorkspaceState: ObservableObject {
         SessionPersistence.saveSession(session, userDefaults: userDefaults)
     }
 
-    private var restoreTask: Task<Void, Never>?
+    var openTasks: [URL: Task<Void, Never>] = [:]
+    var lastOpenRequest: URL?
+
+    private func cancelPendingOpens() {
+        for task in openTasks.values { task.cancel() }
+        openTasks.removeAll()
+        lastOpenRequest = nil
+    }
+
+    static func shouldLoadInBackground(_ url: URL) -> Bool {
+        (FileDiskSnapshot.capture(at: url.resolvingSymlinksInPath())?.fileSize ?? 0) >= 1_048_576
+    }
+
+    private(set) var restoreTask: Task<Void, Never>?
     private var pendingRestore: [PendingTabRestore] = []
 
     func applySavedLayout(_ persisted: PersistedProjectSession) {
@@ -1274,22 +1303,35 @@ final class WorkspaceState: ObservableObject {
 
     private nonisolated static func readRestorePayload(_ item: PendingTabRestore) -> RestoredDocument? {
         let url = URL(fileURLWithPath: item.record.path).standardized
-        guard isWithinEditableFileSizeLimit(url),
-              let before = FileDiskSnapshot.capture(at: url),
-              let data = try? Data(contentsOf: url), data.count <= maxEditableFileSizeBytes,
-              let decoded = decodeTextFileWithEncoding(data),
-              before == FileDiskSnapshot.capture(at: url) else { return nil }
-        return RestoredDocument(url: url, text: decoded.text, encoding: decoded.encoding,
-                                snapshot: before, hash: sha256Digest(of: data), pinned: item.record.pinned == true)
+        return try? readDocument(url, pinned: item.record.pinned == true)
     }
 
-    private func restoredTab(_ payload: RestoredDocument) -> EditorTab {
+    nonisolated static func readDocument(_ url: URL, pinned: Bool = false) throws -> RestoredDocument? {
+        let target = url.resolvingSymlinksInPath()
+        guard isWithinEditableFileSizeLimit(target), let before = FileDiskSnapshot.capture(at: target) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let data = try Data(contentsOf: target)
+        guard data.count <= maxEditableFileSizeBytes, before == FileDiskSnapshot.capture(at: target) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard let decoded = decodeTextFileWithEncoding(data) else { return nil }
+        return RestoredDocument(url: url, text: decoded.text, encoding: decoded.encoding,
+                                snapshot: before, hash: sha256Digest(of: data),
+                                hadUTF8BOM: data.starts(with: SafeTextFileIO.utf8BOM),
+                                reduced: data.count > largeFileModeThresholdBytes || DocumentPolicy.requiresReducedMode(decoded.text),
+                                pinned: pinned)
+    }
+
+    func restoredTab(_ payload: RestoredDocument) -> EditorTab {
         var tab = EditorTab(id: UUID(), url: payload.url, title: payload.url.lastPathComponent,
                             content: payload.text, savedContent: payload.text,
                             language: CodeLanguage.detect(from: payload.url, content: payload.text),
-                            encoding: payload.encoding, savedDiskSnapshot: payload.snapshot,
-                            savedDiskContentHash: payload.hash)
+                            encoding: payload.encoding, lineEnding: .lineFeed, indentStyle: .spaces(4),
+                            savedDiskSnapshot: payload.snapshot, savedDiskContentHash: payload.hash,
+                            isLargeFileMode: payload.reduced)
         configureEditor(&tab)
+        tab.hadUTF8BOM = payload.hadUTF8BOM
         tab.isPinned = payload.pinned
         return tab
     }
@@ -1297,13 +1339,14 @@ final class WorkspaceState: ObservableObject {
     private func resumePendingRestore() {
         guard !pendingRestore.isEmpty else { return }
         let root = rootURL
+        let queue = pendingRestore.sorted { $0.pane != nil && $1.pane == nil }
         restoreTask = Task { [weak self] in
-            for item in self?.pendingRestore ?? [] {
+            for item in queue {
                 guard !Task.isCancelled else { return }
                 let payload = await Task.detached(priority: .utility) { Self.readRestorePayload(item) }.value
                 guard !Task.isCancelled, let self, self.rootURL == root, !self.isTornDown else { return }
                 self.pendingRestore.removeAll { $0.index == item.index }
-                guard let payload, FileDiskSnapshot.capture(at: payload.url) == payload.snapshot,
+                guard let payload, FileDiskSnapshot.capture(at: payload.url.resolvingSymlinksInPath()) == payload.snapshot,
                       !self.openTabs.contains(where: { $0.url == payload.url && $0.virtualKey == nil }) else { continue }
                 var tab = self.restoredTab(payload)
                 tab.pendingJumpLine = item.record.cursorLine > 1 || item.record.cursorColumn > 1 ? max(1, item.record.cursorLine) : nil
@@ -1312,7 +1355,18 @@ final class WorkspaceState: ObservableObject {
                 let index = tab.isPinned ? min(item.index, self.pinnedCount)
                     : max(self.pinnedCount, min(item.index, self.openTabs.count))
                 self.openTabs.insert(tab, at: index)
+                if item.pane == .secondary, self.secondaryTabID == nil {
+                    self.secondaryTabID = tab.id
+                    self.isSplitEditorActive = true
+                    self.connectTabToLSP(tab)
+                }
+                if self.activeTabID == nil, !self.pendingRestore.contains(where: { $0.pane == .primary }) {
+                    self.selectTab(id: tab.id, in: .primary)
+                }
             }
+            guard !Task.isCancelled, let self, self.rootURL == root, !self.isTornDown else { return }
+            if self.activeTabID == nil, let tab = self.openTabs.first { self.selectTab(id: tab.id, in: .primary) }
+            if self.openTabs.isEmpty && self.openTasks.isEmpty { self.openInitialFiles() }
         }
     }
 
@@ -1346,11 +1400,12 @@ final class WorkspaceState: ObservableObject {
         var restoredTabs: [EditorTab] = []
         var restoredViewStates: [UUID: TabViewState] = [:]
         var seenPaths = Set<String>()
-        let foreground = Set([persisted.activeFilePath, persisted.secondaryFilePath].compactMap { $0 })
         for (index, rec) in persisted.openTabs.enumerated() {
             guard seenPaths.insert(rec.path).inserted else { continue }
-            let item = PendingTabRestore(index: index, record: rec)
-            if isProductionDefaults && !foreground.contains(rec.path) {
+            var item = PendingTabRestore(index: index, record: rec)
+            if rec.path == persisted.activeFilePath { item.pane = .primary }
+            else if persisted.isSplitEditorActive && rec.path == persisted.secondaryFilePath { item.pane = .secondary }
+            if (isProductionDefaults && item.pane == nil) || Self.shouldLoadInBackground(URL(fileURLWithPath: rec.path)) {
                 pendingRestore.append(item)
                 continue
             }
@@ -1361,18 +1416,8 @@ final class WorkspaceState: ObservableObject {
             restoredTabs.append(tab)
             restoredViewStates[tab.id] = item.viewState
         }
-        // Fall back to the first readable tab when the old active file disappeared.
-        while restoredTabs.isEmpty, let item = pendingRestore.first {
-            pendingRestore.removeFirst()
-            guard let payload = Self.readRestorePayload(item) else { continue }
-            var tab = restoredTab(payload)
-            tab.pendingJumpLine = item.record.cursorLine > 1 ? item.record.cursorLine : nil
-            tab.pendingJumpColumn = item.record.cursorColumn > 1 ? item.record.cursorColumn : nil
-            restoredTabs.append(tab)
-            restoredViewStates[tab.id] = item.viewState
-        }
         resumePendingRestore()
-        guard !restoredTabs.isEmpty else { return false }
+        guard !restoredTabs.isEmpty || !pendingRestore.isEmpty else { return false }
 
         openTabs = restoredTabs
         tabViewStates = restoredViewStates
@@ -1381,7 +1426,7 @@ final class WorkspaceState: ObservableObject {
            let matched = restoredTabs.first(where: { $0.url?.standardized.path == activePath }) {
             activeTabID = matched.id
         } else {
-            activeTabID = restoredTabs.first?.id
+            activeTabID = pendingRestore.contains { $0.pane == .primary } ? nil : restoredTabs.first?.id
         }
 
         if persisted.isSplitEditorActive,
@@ -1528,6 +1573,8 @@ final class WorkspaceState: ObservableObject {
             taskRunner.resetProject()
             cancelAllAutoSaves()
 
+            cancelPendingOpens()
+            searchState.replaceTask?.cancel()
             restoreTask?.cancel()
             pendingRestore.removeAll()
             cancelModeChecks()
@@ -1549,6 +1596,7 @@ final class WorkspaceState: ObservableObject {
             searchState.activeReplacePlan = nil
             searchState.isReplacePreviewVisible = false
             pendingRefactorPlan = nil
+            historyTab = nil
             fileIndexTask?.cancel()
             fileIndexTask = nil
             allWorkspaceFiles = []
@@ -1608,7 +1656,7 @@ final class WorkspaceState: ObservableObject {
         reloadWorkspace(resetExpansion: true)
         startFileWatcher(for: target)
 
-        if openTabs.isEmpty {
+        if openTabs.isEmpty && pendingRestore.isEmpty {
             openInitialFiles()
         } else {
             connectActiveTabToLSP()
@@ -1639,6 +1687,7 @@ final class WorkspaceState: ObservableObject {
             }) {
                 let evictedKey = projectSessionOrder.remove(at: evictIndex)
                 if let evicted = projectSessions.removeValue(forKey: evictedKey) {
+                    captureClosingHistory(evicted.openTabs)
                     closedFiles[evictedKey] = nil
                     for tab in evicted.openTabs { markdownPreviewSources[tab.id] = nil }
                 }
@@ -1997,6 +2046,7 @@ final class WorkspaceState: ObservableObject {
         // Re-locate index in case saving or prompting altered openTabs.
         guard let currentIndex = openTabs.firstIndex(where: { $0.id == id }) else { return .notFound }
         let closedTab = openTabs[currentIndex]
+        captureClosingHistory([closedTab])
         recovery.clear(id)
         modeChecks.removeValue(forKey: id)?.cancel()
         if let key = closedTab.virtualKey { gitWorkflow.diffSessionsByKey[key] = nil }
@@ -2149,7 +2199,7 @@ final class WorkspaceState: ObservableObject {
 
         var tab = openTabs[idx]
         let previousVersion = tab.contentVersion
-        let changed = tab.updateBufferContent(newContent, deferModeCheck: true)
+        let changed = tab.updateBufferContent(newContent, deferModeCheck: true, history: fileHistory)
         guard previousVersion != tab.contentVersion else { return }
         if changed { openTabs[idx] = tab }
         else { recovery.record(tab, in: self) }
@@ -3001,7 +3051,7 @@ final class WorkspaceState: ObservableObject {
                 if let tabID = targetTabID,
                    let currentTab = self.openTabs.first(where: { $0.id == tabID }),
                    currentTab.virtualKey == nil,
-                   currentTab.content == originalContent {
+                   DocumentPolicy.identical(currentTab.content, originalContent) {
                     if tabID == self.focusedTabID {
                         if clampedSelection.length > 0, let replaceText = self.onReplaceTextInActiveEditor {
                             replaceText(clampedSelection, result.stdout)
@@ -3030,7 +3080,7 @@ final class WorkspaceState: ObservableObject {
                 if let tabID = targetTabID,
                    let currentTab = self.openTabs.first(where: { $0.id == tabID }),
                    currentTab.virtualKey == nil,
-                   currentTab.content == originalContent {
+                   DocumentPolicy.identical(currentTab.content, originalContent) {
                     if tabID == self.focusedTabID, let replaceAll = self.onReplaceAllTextInActiveEditor {
                         replaceAll(result.stdout)
                     } else if let idx = self.openTabs.firstIndex(where: { $0.id == tabID }) {

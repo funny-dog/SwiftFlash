@@ -50,7 +50,7 @@ final class Track1DWorkspaceRegressionTests: XCTestCase {
         ws.unsavedChangesPromptHandler = { _, _ in .save }
         ws.closeTab(id: tabA.id)
 
-        XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "modified A")
+        XCTAssertEqual(try String(contentsOf: fileA, encoding: .utf8), "modified A\n")
         // File B must NOT have been erroneously saved on disk
         XCTAssertEqual(try String(contentsOf: fileB, encoding: .utf8), "original B")
         XCTAssertFalse(ws.openTabs.contains(where: { $0.id == tabA.id }))
@@ -120,7 +120,7 @@ final class Track1DWorkspaceRegressionTests: XCTestCase {
     // MARK: - V-P0-07: UTF-16 Preservation, Binary FF FE Detection & Global Replace Dirty Protection
 
     @MainActor
-    func testUTF16EncodingPreservedAndBinaryHeaderRejectedAndDirtyTabNotFlushed() throws {
+    func testUTF16EncodingPreservedAndBinaryHeaderRejectedAndDirtyTabNotFlushed() async throws {
         // Fake MP3/binary payload starting with FF FE + odd length or binary control bytes
         let fakeBinary = Data([0xFF, 0xFE, 0x00, 0x01, 0x02, 0x03, 0x00, 0x00, 0x04, 0x05, 0x06, 0x07, 0x00, 0x08, 0x09, 0x0A, 0x0B, 0x0C])
         XCTAssertTrue(WorkspaceState.isLikelyBinaryData(fakeBinary))
@@ -158,8 +158,12 @@ final class Track1DWorkspaceRegressionTests: XCTestCase {
         let draftTab = ws.openTabs.first(where: { $0.url?.lastPathComponent == "Draft.swift" })!
         ws.updateTabContent(tabID: draftTab.id, newContent: "let target = 1 // unsaved edit\n", sourcePane: .primary)
 
-        let summary = ws.replaceInWorkspaceFiles(urls: [swiftURL], query: "target", replacement: "renamed")
-        XCTAssertEqual(summary.replacementsCount, 1)
+        let result = await ws.buildReplacePreviewPlan(from: [swiftURL].map {
+            SearchMatch(url: $0, relativePath: $0.lastPathComponent, lineNumber: 1, linePreview: "")
+        }, query: "target", replacement: "renamed", preview: false)
+        let plan = try XCTUnwrap(result)
+        let summary = await ws.executeReplacePlan(plan)
+        XCTAssertEqual(summary.replacementsApplied, 1)
         // Disk still has original content, memory has replaced content and stays dirty
         XCTAssertEqual(try String(contentsOf: swiftURL, encoding: .utf8), "let target = 1\n")
         let updatedTab = ws.openTabs.first(where: { $0.id == draftTab.id })!

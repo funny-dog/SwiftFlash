@@ -320,9 +320,12 @@ extension WorkspaceState {
         atLine line: Int? = nil,
         atColumn column: Int? = nil,
         recordHistory: Bool = true,
-        targetPane: EditorPane? = nil
+        targetPane: EditorPane? = nil,
+        closed: ClosedFile? = nil
     ) {
         let targetURL = url.standardized
+        lastOpenRequest = targetURL
+        openTasks.removeValue(forKey: targetURL)?.cancel()
         let resolvedPane = targetPane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
         let leavingTabID = focusedTabID
 
@@ -373,55 +376,69 @@ extension WorkspaceState {
         }
 
         let startTime = DispatchTime.now().uptimeNanoseconds
-        let data: Data
-        do {
-            data = try Data(contentsOf: targetURL)
-        } catch {
-            statusMessage = L10n("status.failedOpenFileFormat", targetURL.lastPathComponent, error.localizedDescription)
-            return
+        func finish(_ result: Result<RestoredDocument?, Error>) {
+            let payload: RestoredDocument
+            do {
+                guard let loaded = try result.get() else {
+                    statusMessage = L10n("status.binaryFileFormat", targetURL.lastPathComponent)
+                    return
+                }
+                payload = loaded
+            } catch {
+                statusMessage = L10n("status.failedOpenFileFormat", targetURL.lastPathComponent, error.localizedDescription)
+                return
+            }
+            guard !openTabs.contains(where: { $0.url == targetURL }),
+                  FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath()) == payload.snapshot else { return }
+            var tab = restoredTab(payload)
+            tab.pendingJumpLine = line
+            tab.pendingJumpColumn = column
+            if let closed {
+                tab.isPinned = closed.pinned
+                tabViewStates[tab.id] = closed.state
+            }
+            let focus = lastOpenRequest == targetURL && focusedTabID == leavingTabID
+            if focus { autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id) }
+            let position = closed?.index ?? openTabs.count
+            let index = tab.isPinned ? min(position, pinnedCount) : max(position, pinnedCount)
+            openTabs.insert(tab, at: min(index, openTabs.count))
+            guard focus else {
+                persistCurrentProjectSession()
+                return
+            }
+            if closed?.secondary == true && activeTabID != nil { isSplitEditorActive = true }
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
+            if resolvedPane == .secondary && isSplitEditorActive {
+                secondaryTabID = tab.id
+                focusedEditorPane = .secondary
+            } else {
+                activeTabID = tab.id
+                focusedEditorPane = .primary
+            }
+            syncFindStateAfterTabOrFocusChange()
+            updateRenderLatency(elapsedMs)
+            statusMessage = L10n("status.openedFileFormat", targetURL.lastPathComponent, elapsedMs)
+            refreshTasksForCurrentContext()
+            connectTabToLSP(tab)
+            refreshActiveDocumentSymbols()
+            handlers(for: resolvedPane)?.focusEditor?()
+            persistCurrentProjectSession()
         }
 
-        guard let decoded = Self.decodeTextFileWithEncoding(data) else {
-            statusMessage = L10n("status.binaryFileFormat", targetURL.lastPathComponent)
+        if !Self.shouldLoadInBackground(targetURL) {
+            finish(Result { try Self.readDocument(targetURL) })
             return
         }
-
-        let diskMeta = FileDiskSnapshot.capture(at: targetURL)
-        let diskHash = Self.sha256Digest(of: data)
-        let isLargeFile = data.count > Self.largeFileModeThresholdBytes
-        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
-        var tab = EditorTab(
-            id: UUID(),
-            url: targetURL,
-            title: targetURL.lastPathComponent,
-            content: decoded.text,
-            savedContent: decoded.text,
-            language: CodeLanguage.detect(from: targetURL, content: decoded.text),
-            encoding: decoded.encoding,
-            pendingJumpLine: line,
-            pendingJumpColumn: column,
-            savedDiskSnapshot: diskMeta,
-            savedDiskContentHash: diskHash,
-            isLargeFileMode: isLargeFile
-        )
-        configureEditor(&tab)
-        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id)
-        openTabs.append(tab)
-        if resolvedPane == .secondary && isSplitEditorActive {
-            secondaryTabID = tab.id
-            focusedEditorPane = .secondary
-        } else {
-            activeTabID = tab.id
-            focusedEditorPane = .primary
+        let root = rootURL
+        openTasks[targetURL] = Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Self.readDocument(targetURL) }
+            }.value
+            guard !Task.isCancelled else { return }
+            openTasks[targetURL] = nil
+            guard rootURL == root, !isTornDown else { return }
+            finish(result)
         }
-        syncFindStateAfterTabOrFocusChange()
-        updateRenderLatency(elapsedMs)
-        statusMessage = L10n("status.openedFileFormat", targetURL.lastPathComponent, elapsedMs)
-        refreshTasksForCurrentContext()
-        connectTabToLSP(tab)
-        refreshActiveDocumentSymbols()
-        handlers(for: resolvedPane)?.focusEditor?()
-        persistCurrentProjectSession()
     }
 
     func createNewUntitledFile() {
@@ -904,6 +921,7 @@ extension WorkspaceState {
         let diskHash = Self.sha256Digest(of: data)
         openTabs[idx].manualEncoding = true
         openTabs[idx].encoding = encoding
+        openTabs[idx].hadUTF8BOM = encoding == .utf8 && data.starts(with: SafeTextFileIO.utf8BOM)
         openTabs[idx].lineEnding = LineEnding.detect(in: text)
         openTabs[idx].replaceBufferAndMarkSaved(text, diskSnapshot: diskMeta, diskContentHash: diskHash)
         openTabs[idx].externalReloadRevision += 1
@@ -926,9 +944,11 @@ extension WorkspaceState {
         let previous = openTabs[idx]
         openTabs[idx].manualEncoding = true
         openTabs[idx].encoding = encoding
+        if encoding != .utf8 { openTabs[idx].hadUTF8BOM = false }
         if saveTab(id: tabID) { return true }
         if let index = openTabs.firstIndex(where: { $0.id == tabID }) {
             openTabs[index].encoding = previous.encoding
+            openTabs[index].hadUTF8BOM = previous.hadUTF8BOM
             openTabs[index].manualEncoding = previous.manualEncoding
         }
         return false
@@ -1188,7 +1208,7 @@ extension WorkspaceState {
         }
         if wasNewFile && oldURL != nil { configureEditor(&tab) }
         let cleaned = preparedContent(&tab, at: targetURL, newDocument: oldURL == nil)
-        guard let encoded = Self.encodeText(cleaned, encoding: tab.encoding) else {
+        guard let encoded = SafeTextFileIO.encodePreservingBOM(cleaned, encoding: tab.encoding, hadUTF8BOM: tab.hadUTF8BOM) else {
             statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
             return false
         }
@@ -1210,7 +1230,16 @@ extension WorkspaceState {
                 cancelAutoSave(for: tab.id)
                 syncMarkdownPreviewIfOpen(forSourceURL: targetURL, content: cleaned)
             }
+            let changedOnDisk = tab.savedDiskContentHash != savedHash
+            if !wasNewFile, changedOnDisk, !tab.hasRecordedEdit {
+                fileHistory?.capture(tab.savedContent, for: targetURL)
+            }
+            if !silent, changedOnDisk || tab.pendingSavedHistory {
+                fileHistory?.capture(cleaned, for: targetURL)
+            }
+            let pending = silent && (changedOnDisk || tab.pendingSavedHistory)
             tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
+            tab.pendingSavedHistory = pending
             openTabs[idx] = tab
             if tab.id == focusedTabID && findState.isFindBarVisible { recomputeFindMatches() }
             statusMessage = silent
@@ -1328,7 +1357,7 @@ extension WorkspaceState {
                     }
                 }
                 let cleaned = preparedContent(&tab, at: url, newDocument: wasNewFile, project: URL(fileURLWithPath: sessionKey))
-                guard let encoded = Self.encodeText(cleaned, encoding: tab.encoding) else {
+                guard let encoded = SafeTextFileIO.encodePreservingBOM(cleaned, encoding: tab.encoding, hadUTF8BOM: tab.hadUTF8BOM) else {
                     statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
                     return false
                 }
@@ -1341,6 +1370,8 @@ extension WorkspaceState {
                     let savedMeta = FileDiskSnapshot.capture(at: url)
                     let savedHash = Self.sha256Digest(of: encoded)
                     if !DocumentPolicy.identical(cleaned, tab.content) { tab.externalReloadRevision += 1 }
+                    if !wasNewFile, !tab.hasRecordedEdit { fileHistory?.capture(tab.savedContent, for: url) }
+                    fileHistory?.capture(cleaned, for: url)
                     tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
                     snapshot.openTabs[idx] = tab
                     recovery.clear(tab.id)
@@ -1533,6 +1564,9 @@ extension WorkspaceState {
             isRegex: findState.isRegex, wholeWord: findState.wholeWord, scope: findState.scope
         )
         guard result.count > 0 else { return }
+        if let url = tab.url, !DocumentPolicy.identical(result.updatedText, tab.content) {
+            fileHistory?.capture(tab.content, for: url)
+        }
         if let scope = findState.scope {
             let length = scope.length + result.updatedText.utf16.count - tab.content.utf16.count
             let updatedScope = NSRange(location: scope.location, length: length)
