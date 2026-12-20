@@ -103,6 +103,44 @@ final class FloatingIslandsTests: XCTestCase {
     }
 
     @MainActor
+    func testIslandDividerTrackingAreaAndBidirectionalHitTest() {
+        let left = NSView()
+        let right = NSView()
+        let split = IslandSplitContainerView(axis: .horizontal, firstView: left, secondView: right)
+        split.frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
+        split.firstPreferredThickness = 244
+
+        // Classic 1pt mode: symmetric extended hit zone & cursor tracking options on both edges.
+        split.isFloatingMode = false
+        split.layoutSubtreeIfNeeded()
+        let classicDivider = split.dividerView
+        let classicArea = classicDivider.trackingAreas.first
+        XCTAssertNotNil(classicArea)
+        if let options = classicArea?.options {
+            XCTAssertTrue(options.contains(.cursorUpdate))
+            XCTAssertTrue(options.contains(.mouseEnteredAndExited))
+            XCTAssertTrue(options.contains(.mouseMoved))
+            XCTAssertTrue(options.contains(.activeInKeyWindow))
+        }
+        XCTAssertTrue(split.hitTest(NSPoint(x: classicDivider.frame.minX - 2, y: 300)) === classicDivider)
+        XCTAssertTrue(split.hitTest(NSPoint(x: classicDivider.frame.maxX + 2, y: 300)) === classicDivider)
+
+        // Floating mode: covers full island gap plus 1pt on both sides.
+        split.floatingSpacing = 10
+        split.isFloatingMode = true
+        split.layoutSubtreeIfNeeded()
+        let floatingArea = classicDivider.trackingAreas.first
+        XCTAssertNotNil(floatingArea)
+        if let options = floatingArea?.options {
+            XCTAssertTrue(options.contains(.cursorUpdate))
+            XCTAssertTrue(options.contains(.mouseEnteredAndExited))
+            XCTAssertTrue(options.contains(.mouseMoved))
+        }
+        XCTAssertTrue(split.hitTest(NSPoint(x: classicDivider.frame.minX - 0.5, y: 300)) === classicDivider)
+        XCTAssertTrue(split.hitTest(NSPoint(x: classicDivider.frame.maxX + 0.5, y: 300)) === classicDivider)
+    }
+
+    @MainActor
     func testIslandHostContainerViewAppliesAndClearsStyle() {
         let child = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         let container = IslandHostContainerView(kind: .editor, childView: child)

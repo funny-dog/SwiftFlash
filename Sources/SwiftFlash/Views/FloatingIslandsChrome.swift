@@ -379,6 +379,20 @@ final class IslandDividerHandleView: NSView {
     var onDragEnded: (() -> Void)?
 
     private var dragStartLocation: NSPoint?
+    private var cursorTrackingArea: NSTrackingArea?
+    private var isDragging = false
+
+    private var resizeCursor: NSCursor {
+        isVerticalSplit ? .resizeLeftRight : .resizeUpDown
+    }
+
+    var interactiveHitRect: NSRect {
+        let pad: CGFloat = isFloatingMode ? 1 : 3
+        return bounds.insetBy(
+            dx: isVerticalSplit ? -pad : 0,
+            dy: isVerticalSplit ? 0 : -pad
+        )
+    }
 
     init(isVerticalSplit: Bool) {
         self.isVerticalSplit = isVerticalSplit
@@ -396,17 +410,75 @@ final class IslandDividerHandleView: NSView {
         layer?.backgroundColor = (isFloatingMode ? NSColor.clear : ZedTheme.border).cgColor
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let localPoint = convert(point, from: superview)
+        return interactiveHitRect.contains(localPoint) ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTrackingArea {
+            removeTrackingArea(cursorTrackingArea)
+            self.cursorTrackingArea = nil
+        }
+        guard !isHidden, bounds.width > 0, bounds.height > 0 else { return }
+        let area = NSTrackingArea(
+            rect: interactiveHitRect,
+            options: [.cursorUpdate, .mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+
+    private func isPointerUnoccluded(at windowLocation: NSPoint) -> Bool {
+        guard let contentView = window?.contentView else { return false }
+        let ptInContent = contentView.convert(windowLocation, from: nil)
+        return contentView.hitTest(ptInContent) === self
+    }
+
     override func resetCursorRects() {
         discardCursorRects()
-        let hitRect = bounds.insetBy(
-            dx: isVerticalSplit ? -2 : 0,
-            dy: isVerticalSplit ? 0 : -2
-        )
-        addCursorRect(hitRect, cursor: isVerticalSplit ? .resizeLeftRight : .resizeUpDown)
+        addCursorRect(bounds, cursor: resizeCursor)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if isDragging || isPointerUnoccluded(at: event.locationInWindow) {
+            resizeCursor.set()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if isDragging || isPointerUnoccluded(at: event.locationInWindow) {
+            resizeCursor.set()
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if isDragging || isPointerUnoccluded(at: event.locationInWindow) {
+            resizeCursor.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard !isDragging else { return }
+        if let contentView = window?.contentView {
+            let hit = contentView.hitTest(contentView.convert(event.locationInWindow, from: nil))
+            if hit === self || hit is FlashTextView || hit is IslandDividerHandleView {
+                return
+            }
+        }
+        NSCursor.arrow.set()
     }
 
     override func mouseDown(with event: NSEvent) {
         dragStartLocation = event.locationInWindow
+        if !isDragging {
+            isDragging = true
+            resizeCursor.push()
+        }
         onDragBegan?()
     }
 
@@ -419,6 +491,10 @@ final class IslandDividerHandleView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         dragStartLocation = nil
+        if isDragging {
+            isDragging = false
+            NSCursor.pop()
+        }
         onDragEnded?()
     }
 }
@@ -441,6 +517,7 @@ final class IslandSplitContainerView: NSView {
                 dividerView.isFloatingMode = isFloatingMode
                 needsLayout = true
                 layoutSubtreeIfNeeded()
+                dividerView.updateTrackingAreas()
                 window?.invalidateCursorRects(for: dividerView)
             }
         }
@@ -452,6 +529,7 @@ final class IslandSplitContainerView: NSView {
                 needsLayout = true
                 if isFloatingMode {
                     layoutSubtreeIfNeeded()
+                    dividerView.updateTrackingAreas()
                     window?.invalidateCursorRects(for: dividerView)
                 }
             }
@@ -583,6 +661,7 @@ final class IslandSplitContainerView: NSView {
                 firstView.frame = NSRect(x: 0, y: secondH + gap, width: w, height: max(0, h - secondH - gap))
             }
         }
+        dividerView.updateTrackingAreas()
         window?.invalidateCursorRects(for: dividerView)
     }
 
