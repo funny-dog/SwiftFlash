@@ -404,12 +404,21 @@ private struct MarkdownBlockView: View {
         case .paragraph(_, let text):
             paragraphContent(text, size: baseFontSize, color: ZedTheme.primaryText, lineSpacing: baseFontSize * 0.32)
         case .codeBlock(_, let language, let code):
-            MarkdownCodeBlockView(
-                language: language,
-                code: code,
-                fontSize: max(11, baseFontSize - 1),
-                palette: themePalette
-            )
+            if MarkdownDocument.isMermaidLanguage(language) {
+                MarkdownMermaidBlockView(
+                    language: language,
+                    code: code,
+                    fontSize: max(11, baseFontSize - 1),
+                    palette: themePalette
+                )
+            } else {
+                MarkdownCodeBlockView(
+                    language: language,
+                    code: code,
+                    fontSize: max(11, baseFontSize - 1),
+                    palette: themePalette
+                )
+            }
         case .blockquote(_, let blocks):
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5)

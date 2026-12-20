@@ -334,4 +334,78 @@ final class MarkdownPreviewTests: XCTestCase {
         XCTAssertNil(MarkdownPreviewSafety.resolvedLocalFileURL(source: "link.png", baseDirectory: root, allowedRoot: root))
         XCTAssertNotNil(MarkdownPreviewSafety.resolvedLocalFileURL(source: "ok.png", baseDirectory: root, allowedRoot: root))
     }
+
+    func testMermaidLanguageDetectionAndBundledScript() throws {
+        XCTAssertTrue(MarkdownDocument.isMermaidLanguage("mermaid"))
+        XCTAssertTrue(MarkdownDocument.isMermaidLanguage("  MERMAID  "))
+        XCTAssertTrue(MarkdownDocument.isMermaidLanguage("mermaid,theme=dark"))
+        XCTAssertTrue(MarkdownDocument.isMermaidLanguage("mmd"))
+        XCTAssertFalse(MarkdownDocument.isMermaidLanguage("swift"))
+        XCTAssertFalse(MarkdownDocument.isMermaidLanguage(""))
+        XCTAssertFalse(MarkdownDocument.isMermaidLanguage(nil))
+
+        let scriptURL = try XCTUnwrap(MarkdownMermaidRenderer.bundledMermaidScriptURL())
+        let size = try XCTUnwrap(scriptURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        XCTAssertGreaterThan(size, 500_000, "Bundled mermaid.min.js should be non-trivial")
+    }
+
+    @MainActor
+    func testMermaidRendererProducesDiagramImageAndReportsSyntaxErrors() async throws {
+        let theme = MermaidRenderTheme(
+            cacheKey: "unit-test-dark",
+            isDark: true,
+            backgroundHex: "#0F172A",
+            primaryTextHex: "#E2E8F0",
+            secondaryTextHex: "#94A3B8",
+            nodeBackgroundHex: "#1E293B",
+            borderHex: "#334155",
+            accentHex: "#38BDF8",
+            fontFamily: "-apple-system, 'PingFang SC', sans-serif"
+        )
+
+        let flowchart = """
+        flowchart LR
+            A["App 入口"] --> B["WorkspaceState"]
+            B --> C["Editor"]
+            B --> D["LSP"]
+        """
+        let result = await MarkdownMermaidRenderer.shared.render(code: flowchart, theme: theme)
+        guard case .success(let image) = result else {
+            return XCTFail("Expected Mermaid render success, got \(result)")
+        }
+        XCTAssertGreaterThan(image.size.width, 100)
+        XCTAssertGreaterThan(image.size.height, 60)
+
+        // Ensure snapshot contains non-uniform pixels (not a blank transparent/solid frame).
+        if let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            XCTAssertGreaterThan(png.count, 1000, "Rendered PNG should not be trivially empty")
+        } else {
+            XCTFail("Failed to encode rendered Mermaid image as PNG")
+        }
+
+        // Also render sequenceDiagram with CJK labels.
+        let seq = """
+        sequenceDiagram
+            participant Ed as FlashTextView
+            participant LSP as LSPManager
+            Ed->>LSP: 增量变更 (didChange)
+            LSP-->>Ed: 诊断回传 (diagnostics)
+        """
+        let seqResult = await MarkdownMermaidRenderer.shared.render(code: seq, theme: theme)
+        guard case .success(let seqImage) = seqResult else {
+            return XCTFail("Expected sequenceDiagram render success, got \(seqResult)")
+        }
+        XCTAssertGreaterThan(seqImage.size.width, 120)
+
+        // Cached hit should be immediately available.
+        XCTAssertNotNil(MarkdownMermaidRenderer.shared.cachedImage(code: flowchart, themeKey: theme.cacheKey))
+
+        let invalid = "not_a_valid_diagram {{{{"
+        let failureResult = await MarkdownMermaidRenderer.shared.render(code: invalid, theme: theme)
+        if case .success = failureResult {
+            XCTFail("Expected syntax error for invalid Mermaid diagram")
+        }
+    }
 }

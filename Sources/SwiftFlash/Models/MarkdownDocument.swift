@@ -108,6 +108,14 @@ struct MarkdownDocument: Equatable, Sendable {
         }
     }
 
+    static func isMermaidLanguage(_ infoString: String?) -> Bool {
+        guard let raw = infoString?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let token = raw.split(whereSeparator: { $0.isWhitespace || $0 == "," }).first.map(String.init)?.lowercased() ?? ""
+        return token == "mermaid" || token == "mmd"
+    }
+
     /// Splits inline text containing `![alt](src)`, `[![alt](src)](link)`, or `<img ...>` into segments.
     static func extractInlineSegments(_ text: String) -> [MarkdownInlineSegment] {
         guard text.contains("![") || text.lowercased().contains("<img") else {
