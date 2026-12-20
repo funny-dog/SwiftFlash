@@ -408,4 +408,89 @@ final class MarkdownPreviewTests: XCTestCase {
             XCTFail("Expected syntax error for invalid Mermaid diagram")
         }
     }
+
+    func testParseRecordsAccurateSourceLineRanges() {
+        let source = [
+            "# Title",                 // 1
+            "",                        // 2
+            "First paragraph",         // 3
+            "continued line.",         // 4
+            "",                        // 5
+            "```swift",                // 6
+            "let a = 1",               // 7
+            "let b = 2",               // 8
+            "```",                     // 9
+            "",                        // 10
+            "> quoted text",           // 11
+            "",                        // 12
+            "- item one",              // 13
+            "- item two",              // 14
+            "",                        // 15
+            "---",                     // 16
+            "",                        // 17
+            "| A | B |",               // 18
+            "| - | - |",               // 19
+            "| 1 | 2 |"                // 20
+        ].joined(separator: "\n")
+
+        let doc = MarkdownDocument.parse(source)
+        XCTAssertEqual(doc.lineCount, 20)
+        XCTAssertEqual(doc.blockSpans.count, doc.blocks.count)
+        XCTAssertEqual(doc.blockSpans.count, 7)
+
+        XCTAssertEqual(doc.blockSpans[0].startLine, 1)
+        XCTAssertEqual(doc.blockSpans[0].endLine, 1)
+        XCTAssertEqual(doc.blockSpans[1].startLine, 3)
+        XCTAssertEqual(doc.blockSpans[1].endLine, 4)
+        XCTAssertEqual(doc.blockSpans[2].startLine, 6)
+        XCTAssertEqual(doc.blockSpans[2].endLine, 9)
+        XCTAssertEqual(doc.blockSpans[3].startLine, 11)
+        XCTAssertEqual(doc.blockSpans[3].endLine, 11)
+        XCTAssertEqual(doc.blockSpans[4].startLine, 13)
+        XCTAssertEqual(doc.blockSpans[4].endLine, 14)
+        XCTAssertEqual(doc.blockSpans[5].startLine, 16)
+        XCTAssertEqual(doc.blockSpans[5].endLine, 16)
+        XCTAssertEqual(doc.blockSpans[6].startLine, 18)
+        XCTAssertEqual(doc.blockSpans[6].endLine, 20)
+    }
+
+    func testMarkdownScrollMapperBidirectionalMapping() {
+        var lines: [String] = []
+        for idx in 1...10 {
+            lines.append("## Section \(idx)")
+            lines.append("")
+            lines.append("Line A of section \(idx)")
+            lines.append("Line B of section \(idx)")
+            lines.append("Line C of section \(idx)")
+            lines.append("")
+        }
+        let doc = MarkdownDocument.parse(lines.joined(separator: "\n"))
+        XCTAssertEqual(doc.blockSpans.count, 20)
+
+        let target47 = MarkdownScrollMapper.previewTarget(forSourceLine: 47, in: doc)
+        XCTAssertNotNil(target47)
+        if let target47 {
+            let mappedBack = MarkdownScrollMapper.sourceLine(
+                forBlockID: target47.blockID,
+                fractionWithinBlock: target47.fractionWithinBlock,
+                in: doc
+            )
+            XCTAssertTrue(abs(mappedBack - 47) <= 2, "Expected round-trip near line 47, got \(mappedBack)")
+        }
+
+        // Blank gap line between blocks snaps to next block start.
+        let gapTarget = MarkdownScrollMapper.previewTarget(forSourceLine: 2, in: doc)
+        XCTAssertEqual(gapTarget?.blockID, doc.blockSpans[1].blockID)
+        XCTAssertEqual(gapTarget?.fractionWithinBlock, 0)
+
+        // Clamping beyond bounds.
+        let beforeStart = MarkdownScrollMapper.previewTarget(forSourceLine: -5, in: doc)
+        XCTAssertEqual(beforeStart?.blockID, doc.blockSpans.first?.blockID)
+        let afterEnd = MarkdownScrollMapper.previewTarget(forSourceLine: 999, in: doc)
+        XCTAssertEqual(afterEnd?.blockID, doc.blockSpans.last?.blockID)
+        XCTAssertEqual(afterEnd?.fractionWithinBlock, 1)
+
+        // Empty doc safety.
+        XCTAssertNil(MarkdownScrollMapper.previewTarget(forSourceLine: 10, in: .empty))
+    }
 }

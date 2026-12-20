@@ -150,6 +150,41 @@ struct HoverPopupView: View {
     }
 }
 
+// MARK: - Horizontal Scroll Policy (Smart Match Context Visibility)
+
+enum EditorHorizontalScrollPolicy: Sendable {
+    /// Computes minimal horizontal scroll origin X that keeps `matchMinX...matchMaxX` readable
+    /// while preserving column-0 visibility whenever possible.
+    nonisolated static func targetOriginX(
+        matchMinX: CGFloat,
+        matchMaxX: CGFloat,
+        visibleWidth: CGFloat,
+        currentOriginX: CGFloat,
+        leftContextPadding: CGFloat = 36,
+        rightPadding: CGFloat = 24
+    ) -> CGFloat {
+        guard visibleWidth > 0 else { return 0 }
+        let safeMax = max(0, visibleWidth - rightPadding)
+        // Entire match already fits inside column-0 viewport: keep the line start visible.
+        if matchMaxX <= safeMax {
+            return 0
+        }
+        // Already fully visible inside the current horizontal viewport.
+        let safeCurrentLeft = max(0, currentOriginX) + 12
+        let safeCurrentRight = max(0, currentOriginX) + safeMax
+        if matchMinX >= safeCurrentLeft && matchMaxX <= safeCurrentRight {
+            return max(0, currentOriginX)
+        }
+        // Scroll minimally right so the match fits, keeping some left context when possible.
+        let desiredLeft = max(0, matchMinX - leftContextPadding)
+        let minimalRightEdge = max(0, matchMaxX - safeMax)
+        if matchMaxX - matchMinX > max(1, safeMax - leftContextPadding) {
+            return desiredLeft
+        }
+        return minimalRightEdge
+    }
+}
+
 // MARK: - Bracket Matching, Code Folding & Invisible Characters Primitives
 
 enum BracketMatcher {
@@ -503,6 +538,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var lexicalCheckpoints = LexicalCheckpointTable()
     private var isLargeFileMode: Bool = false
     private var semanticTokensTask: Task<Void, Never>?
+    private var isApplyingPreviewSyncScroll = false
+    private var suppressEditorScrollBroadcastUntil: ContinuousClock.Instant?
+    private var markdownScrollSyncCancellable: AnyCancellable?
     /// Exposed counter for unit tests verifying 0 storage writes when scrolling over already-highlighted lines.
     private(set) var viewportHighlightApplyCount: Int = 0
 
@@ -584,6 +622,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
         semanticTokensTask?.cancel()
+        markdownScrollSyncCancellable?.cancel()
+        markdownScrollSyncCancellable = nil
         activeSnippetSession?.cancel()
         activeSnippetSession = nil
         resourceBag.teardown()
@@ -746,6 +786,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 if let tabID = self.currentTabID {
                     self.workspace?.updateTabScroll(tabID: tabID, y: self.scrollView.documentVisibleRect.origin.y)
                 }
+                self.updateHorizontalScrollIndicator()
+                self.broadcastMarkdownScrollIfNeeded()
                 self.scheduleViewportHighlight(debounceMs: 12)
                 if self.workspace?.findState.isFindBarVisible == true {
                     self.updateFindEmphases()
@@ -1005,6 +1047,102 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 self.textView.needsDisplay = true
             }
             .store(in: &themeCancellables)
+
+        if let workspace {
+            markdownScrollSyncCancellable = workspace.markdownScrollSync
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] signal in
+                    self?.handleIncomingMarkdownScrollSync(signal)
+                }
+        }
+    }
+
+    private func updateHorizontalScrollIndicator() {
+        guard let workspace else { return }
+        guard !workspace.isSplitEditorActive || workspace.focusedEditorPane == pane else { return }
+        let scrolled = !textView.wrapLines && scrollView.documentVisibleRect.origin.x > 8
+        if workspace.editorStatus.isHorizontallyScrolled != scrolled {
+            workspace.editorStatus.isHorizontallyScrolled = scrolled
+        }
+    }
+
+    func currentTopVisibleLineNumber() -> Int? {
+        var visible = textView.layoutManager.visibleLines()
+        guard let firstLine = visible.next() else { return nil }
+        return max(1, firstLine.index + 1)
+    }
+
+    private func broadcastMarkdownScrollIfNeeded() {
+        guard !isApplyingPreviewSyncScroll,
+              !isProgrammaticUpdate,
+              currentLanguage == .markdown,
+              ThemeManager.shared.editing.markdownPreviewSyncScroll,
+              let workspace,
+              let tab = displayedTab,
+              !tab.isMarkdownPreview else {
+            return
+        }
+        if let until = suppressEditorScrollBroadcastUntil, ContinuousClock.now < until {
+            return
+        }
+        let sourceKey = workspace.markdownSourceKeyForTab(tab)
+        guard workspace.isSplitShowingMarkdownPair(sourceKey: sourceKey) else { return }
+        var visible = textView.layoutManager.visibleLines()
+        guard let firstLine = visible.next() else { return }
+        let visibleTop = scrollView.documentVisibleRect.origin.y
+        let frac: Double
+        if firstLine.height > 0 {
+            frac = min(1, max(0, Double((visibleTop - firstLine.yPos) / firstLine.height)))
+        } else {
+            frac = 0
+        }
+        workspace.markdownScrollSync.send(.init(
+            sourceKey: sourceKey,
+            origin: .editor,
+            line: max(1, firstLine.index + 1),
+            fractionWithinLine: frac,
+            force: false
+        ))
+    }
+
+    private func handleIncomingMarkdownScrollSync(_ signal: WorkspaceState.MarkdownScrollSyncSignal) {
+        guard signal.origin == .preview,
+              let workspace,
+              let tab = displayedTab,
+              !tab.isMarkdownPreview,
+              tab.language == .markdown else {
+            return
+        }
+        guard signal.force || ThemeManager.shared.editing.markdownPreviewSyncScroll else { return }
+        let sourceKey = workspace.markdownSourceKeyForTab(tab)
+        guard sourceKey == signal.sourceKey else { return }
+        scrollToSourceLine(signal.line, moveCursor: false)
+    }
+
+    func scrollToSourceLine(_ lineNumber: Int, moveCursor: Bool = false) {
+        let zeroBased = max(0, lineNumber - 1)
+        guard let linePos = textView.layoutManager.textLineForIndex(zeroBased) else { return }
+        isApplyingPreviewSyncScroll = true
+        suppressEditorScrollBroadcastUntil = ContinuousClock.now.advanced(by: .milliseconds(180))
+        let maxY = max(-scrollView.contentInsets.top, textView.frame.height - scrollView.documentVisibleRect.height)
+        let targetY = min(maxY, max(-scrollView.contentInsets.top, linePos.yPos - 12))
+        let currentX = textView.wrapLines ? 0 : scrollView.documentVisibleRect.origin.x
+        scrollView.contentView.scroll(to: NSPoint(x: currentX, y: targetY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        if moveCursor {
+            let targetRange = NSRange(location: min(linePos.range.location, textView.textStorage.length), length: 0)
+            textView.selectionManager.setSelectedRange(targetRange)
+            gutterView.activeLineIndex = zeroBased
+            gutterView.needsDisplay = true
+        }
+        isApplyingPreviewSyncScroll = false
+    }
+
+    func scrollToHorizontalOrigin() {
+        let currentY = scrollView.documentVisibleRect.origin.y
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: currentY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        updateHorizontalScrollIndicator()
     }
 
     private func updateGutterWidthIfNeeded() {
@@ -1132,6 +1270,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         textView.updateFrameIfNeeded()
         textView.layoutManager.layoutLines()
         gutterView.needsDisplay = true
+        updateHorizontalScrollIndicator()
     }
 
     func applySaveCleanup(id: UUID, content: String) -> Bool {
@@ -1245,7 +1384,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             textView.updateFrameIfNeeded()
 
             if let jumpLine = tab.pendingJumpLine {
-                jumpToLine(jumpLine, column: tab.pendingJumpColumn)
+                jumpToLine(jumpLine, column: tab.pendingJumpColumn, matchLength: tab.pendingJumpLength)
                 workspace?.clearPendingJump(for: tab.id)
             } else {
                 let savedRange = workspace?.selectedRange(for: tab.id) ?? NSRange(location: 0, length: 0)
@@ -1256,6 +1395,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             }
+            updateHorizontalScrollIndicator()
 
             isProgrammaticUpdate = false
             dismissCompletion()
@@ -1335,7 +1475,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 }
             }
             if let pendingLine = tab.pendingJumpLine {
-                jumpToLine(pendingLine, column: tab.pendingJumpColumn)
+                jumpToLine(pendingLine, column: tab.pendingJumpColumn, matchLength: tab.pendingJumpLength)
                 workspace?.clearPendingJump(for: tab.id)
                 if workspace?.focusedEditorPane == pane || workspace?.isSplitEditorActive != true {
                     focusEditor()
@@ -1348,17 +1488,57 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         window?.makeFirstResponder(textView)
     }
 
-    func jumpToLine(_ lineNumber: Int, column: Int? = nil) {
+    func jumpToLine(_ lineNumber: Int, column: Int? = nil, matchLength: Int? = nil) {
         let zeroBased = max(0, lineNumber - 1)
         if let linePos = textView.layoutManager.textLineForIndex(zeroBased) {
-            let lineEnd = linePos.range.location + linePos.range.length
+            let storageLen = textView.textStorage.length
+            let lineEnd = min(linePos.range.location + linePos.range.length, storageLen)
             let colOffset = max(0, (column ?? 1) - 1)
-            let clampedOffset = min(linePos.range.location + colOffset, max(linePos.range.location, lineEnd))
-            let targetRange = NSRange(location: min(clampedOffset, textView.textStorage.length), length: 0)
+            let startOffset = min(linePos.range.location + colOffset, max(linePos.range.location, lineEnd))
+            let selLength: Int
+            if let matchLength, matchLength > 0 {
+                selLength = min(matchLength, max(0, storageLen - startOffset))
+            } else {
+                selLength = 0
+            }
+            let targetRange = NSRange(location: min(startOffset, storageLen), length: selLength)
             textView.selectionManager.setSelectedRange(targetRange)
-            textView.scrollToRange(targetRange, center: true)
+
+            textView.layoutManager.layoutLines()
+            let visible = scrollView.documentVisibleRect
+            let startRect = textView.layoutManager.rectForOffset(targetRange.location)
+                ?? NSRect(x: textView.edgeInsets.left, y: linePos.yPos, width: 2, height: max(16, linePos.height))
+            let endRect: NSRect
+            if selLength > 0 {
+                endRect = textView.layoutManager.rectForOffset(min(storageLen, targetRange.location + selLength)) ?? startRect
+            } else {
+                endRect = startRect
+            }
+            let matchMinX = min(startRect.minX, endRect.minX)
+            let matchMaxX = max(startRect.maxX, endRect.maxX)
+
+            let targetY: CGFloat
+            if startRect.minY >= visible.minY && startRect.maxY <= visible.maxY {
+                targetY = visible.origin.y
+            } else {
+                targetY = max(-scrollView.contentInsets.top, startRect.midY - visible.height / 2)
+            }
+            let targetX: CGFloat
+            if textView.wrapLines {
+                targetX = 0
+            } else {
+                targetX = EditorHorizontalScrollPolicy.targetOriginX(
+                    matchMinX: matchMinX,
+                    matchMaxX: matchMaxX,
+                    visibleWidth: visible.width,
+                    currentOriginX: visible.origin.x
+                )
+            }
+            scrollView.contentView.scroll(to: NSPoint(x: targetX, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
             gutterView.activeLineIndex = zeroBased
             gutterView.needsDisplay = true
+            updateHorizontalScrollIndicator()
         }
     }
 
@@ -3264,7 +3444,19 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
                 view?.textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
             },
             applySaveCleanup: { [weak view] id, text in view?.applySaveCleanup(id: id, content: text) ?? false },
-            performEdit: { [weak view] command in view?.textView.performEdit(command) }
+            performEdit: { [weak view] command in view?.textView.performEdit(command) },
+            jumpToMatch: { [weak view] line, column, length in
+                view?.jumpToLine(line, column: column, matchLength: length)
+            },
+            scrollToLineStart: { [weak view] in
+                view?.scrollToHorizontalOrigin()
+            },
+            scrollToSourceLine: { [weak view] line, moveCursor in
+                view?.scrollToSourceLine(line, moveCursor: moveCursor)
+            },
+            currentTopVisibleLine: { [weak view] in
+                view?.currentTopVisibleLineNumber()
+            }
         )
         workspace.registerEditorHandlers(handlers, for: pane)
     }

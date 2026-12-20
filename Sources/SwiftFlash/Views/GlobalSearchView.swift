@@ -725,6 +725,39 @@ struct GlobalSearchView: View {
     }
 }
 
+enum SearchMatchPreviewFormatter: Sendable {
+    struct CroppedPreview: Equatable, Sendable {
+        let text: String
+        let matchRange: NSRange?
+    }
+
+    /// Trims long leading text when a match starts far into a line so narrow sidebars still show the hit.
+    static func croppedPreview(
+        line: String,
+        matchRange: NSRange?,
+        leadingThreshold: Int = 28,
+        keptLeadingChars: Int = 20
+    ) -> CroppedPreview {
+        guard let matchRange, matchRange.location != NSNotFound, matchRange.length > 0 else {
+            return CroppedPreview(text: line, matchRange: matchRange)
+        }
+        let ns = line as NSString
+        guard matchRange.location > leadingThreshold, matchRange.location + matchRange.length <= ns.length else {
+            return CroppedPreview(text: line, matchRange: matchRange)
+        }
+        let rawStart = max(0, matchRange.location - keptLeadingChars)
+        let safeRange = ns.rangeOfComposedCharacterSequence(at: rawStart)
+        let cutStart = safeRange.location
+        guard cutStart > 0 else {
+            return CroppedPreview(text: line, matchRange: matchRange)
+        }
+        let prefix = "…"
+        let suffix = ns.substring(from: cutStart)
+        let shifted = NSRange(location: (matchRange.location - cutStart) + (prefix as NSString).length, length: matchRange.length)
+        return CroppedPreview(text: prefix + suffix, matchRange: shifted)
+    }
+}
+
 private struct SearchMatchRow: View {
     let match: SearchMatch
     let isSelected: Bool
@@ -737,10 +770,14 @@ private struct SearchMatchRow: View {
     @State private var isHovered = false
 
     private var highlightedPreview: AttributedString {
-        var attr = AttributedString(match.linePreview)
+        let cropped = SearchMatchPreviewFormatter.croppedPreview(
+            line: match.linePreview,
+            matchRange: match.previewMatchRange
+        )
+        var attr = AttributedString(cropped.text)
         attr.foregroundColor = Color(nsColor: ZedTheme.secondaryText)
-        if let nsRange = match.previewMatchRange,
-           let range = Range(nsRange, in: match.linePreview),
+        if let nsRange = cropped.matchRange,
+           let range = Range(nsRange, in: cropped.text),
            let lower = AttributedString.Index(range.lowerBound, within: attr),
            let upper = AttributedString.Index(range.upperBound, within: attr) {
             attr[lower..<upper].backgroundColor = Color(nsColor: ZedTheme.typeName).opacity(0.30)

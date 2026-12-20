@@ -14,12 +14,14 @@ struct EditorWorkspaceView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var findState: EditorFindState
     @ObservedObject private var navHistory: NavigationHistory
+    @ObservedObject private var editorStatus: EditorStatusModel
     @ObservedObject private var themeManager = ThemeManager.shared
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
         self.findState = workspace.findState
         self.navHistory = workspace.navigationHistory
+        self.editorStatus = workspace.editorStatus
     }
 
     var body: some View {
@@ -343,14 +345,12 @@ struct EditorWorkspaceView: View {
 
             Spacer()
 
-            if pane == .secondary {
-                ChromeGhostIconButton(
-                    icon: "xmark",
-                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 0.95, minimum: 11),
-                    helpText: L10n("editor.split.closeHelp")
-                ) {
-                    workspace.closeSplitEditor()
-                }
+            ChromeGhostIconButton(
+                icon: "xmark",
+                iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 0.95, minimum: 11),
+                helpText: L10n("editor.split.closePaneHelp")
+            ) {
+                workspace.closeSplitPane(pane)
             }
         }
         .padding(.horizontal, 10)
@@ -447,6 +447,17 @@ struct EditorWorkspaceView: View {
             }
 
             Spacer()
+
+            if isFocusedPane && !workspace.effectiveWordWrap && editorStatus.isHorizontallyScrolled {
+                ChromeGhostIconButton(
+                    icon: "arrow.left.to.line",
+                    iconSize: ThemeManager.iconSize(forFontSize: crumbFont, ratio: 1.0, minimum: 11),
+                    accentColor: ZedTheme.function,
+                    helpText: L10n("editor.scrollToLineStart.help")
+                ) {
+                    workspace.scrollFocusedEditorToLineStart()
+                }
+            }
         }
         .padding(.horizontal, 14)
         .frame(height: 22)

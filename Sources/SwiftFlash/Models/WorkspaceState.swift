@@ -97,6 +97,10 @@ struct EditorPaneHandlers {
     var selectedRange: (() -> NSRange)?
     var applySaveCleanup: ((UUID, String) -> Bool)?
     var performEdit: ((EditorCommand) -> Void)?
+    var jumpToMatch: ((Int, Int?, Int?) -> Void)?
+    var scrollToLineStart: (() -> Void)?
+    var scrollToSourceLine: ((Int, Bool) -> Void)?
+    var currentTopVisibleLine: (() -> Int?)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -149,8 +153,17 @@ final class WorkspaceState: ObservableObject {
     @Published var focusedEditorPane: EditorPane = .primary
 
     // Markdown Preview State (independent virtual tabs survive closing the source tab)
+    struct MarkdownScrollSyncSignal: Equatable, Sendable {
+        enum Origin: Equatable, Sendable { case editor, preview }
+        let sourceKey: String
+        let origin: Origin
+        let line: Int
+        let fractionWithinLine: Double
+        let force: Bool
+    }
     var markdownPreviewSources: [UUID: MarkdownPreviewSource] = [:]
     let markdownContentDidChange = PassthroughSubject<UUID, Never>()
+    let markdownScrollSync = PassthroughSubject<MarkdownScrollSyncSignal, Never>()
 
     @Published var sidebarMode: SidebarMode = .explorer
     @Published var isSidebarVisible: Bool = true
@@ -192,6 +205,7 @@ final class WorkspaceState: ObservableObject {
     @Published var lastCommitShortHash: String = ""
     @Published var gitAheadCount: Int = 0
     @Published var gitBehindCount: Int = 0
+    @Published var gitPushTarget: GitPushTargetInfo? = nil
     var gitRepoTopLevel: URL?
     var gitRepoTopLevelOwnerRootPath: String?
     var gitContextID: UInt64 = 0
@@ -488,6 +502,34 @@ final class WorkspaceState: ObservableObject {
     var focusedTab: EditorTab? {
         guard let id = focusedTabID else { return nil }
         return openTabs.first { $0.id == id }
+    }
+
+    func resolvedFileURL(for tab: EditorTab?) -> URL? {
+        guard let tab else { return nil }
+        if tab.isMarkdownPreview {
+            return markdownPreviewSourceURL(for: tab.id)?.standardized
+        }
+        if let url = tab.url {
+            return url.standardized
+        }
+        if let key = tab.virtualKey,
+           let rel = gitWorkflow.diffSessionsByKey[key]?.parsed.relativePath,
+           let repoTop = verifiedGitRepoTopLevel() {
+            let candidate = repoTop.appendingPathComponent(rel).standardized
+            return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+        }
+        return nil
+    }
+
+    var focusedFileURL: URL? {
+        resolvedFileURL(for: focusedTab)
+    }
+
+    var secondaryOpenFilePath: String? {
+        guard isSplitEditorActive else { return nil }
+        let otherTab = focusedEditorPane == .secondary ? activeTab : secondaryTab
+        guard otherTab?.id != focusedTabID else { return nil }
+        return resolvedFileURL(for: otherTab)?.standardized.path
     }
 
     private var activePaneHandlers: EditorPaneHandlers? {
@@ -1027,14 +1069,25 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
-    func closeSplitEditor() {
+    func closeSplitPane(_ pane: EditorPane) {
+        guard isSplitEditorActive else { return }
         let leavingTabID = focusedTabID
+        if pane == .primary {
+            activeTabID = secondaryTabID ?? activeTabID
+        }
         autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: activeTabID)
+        secondaryTabID = nil
         isSplitEditorActive = false
         focusedEditorPane = .primary
         syncFindStateAfterTabOrFocusChange()
+        refreshTasksForCurrentContext()
+        refreshActiveDocumentSymbols()
         handlers(for: .primary)?.focusEditor?()
         persistCurrentProjectSession()
+    }
+
+    func closeSplitEditor() {
+        closeSplitPane(.secondary)
     }
 
     // MARK: - Markdown Preview Controls (Independent Virtual Tabs)
@@ -1050,6 +1103,87 @@ final class WorkspaceState: ObservableObject {
             return url.standardized.path
         }
         return tab.id.uuidString
+    }
+
+    func markdownSourceKeyForTab(_ tab: EditorTab) -> String {
+        if tab.isMarkdownPreview {
+            return markdownPreviewSources[tab.id]?.sourceKey
+                ?? tab.virtualKey.map { String($0.dropFirst(EditorTab.markdownPreviewKeyPrefix.count)) }
+                ?? tab.id.uuidString
+        }
+        return markdownSourceKey(for: tab)
+    }
+
+    func isSplitShowingMarkdownPair(sourceKey: String) -> Bool {
+        guard isSplitEditorActive,
+              let primary = activeTab,
+              let secondary = secondaryTab,
+              primary.isMarkdownPreview != secondary.isMarkdownPreview else {
+            return false
+        }
+        return markdownSourceKeyForTab(primary) == sourceKey
+            && markdownSourceKeyForTab(secondary) == sourceKey
+    }
+
+    func markdownSourcePane(forPreviewTabID previewTabID: UUID) -> EditorPane? {
+        guard isSplitEditorActive,
+              let previewTab = openTabs.first(where: { $0.id == previewTabID }) else {
+            return nil
+        }
+        let key = markdownSourceKeyForTab(previewTab)
+        if let primary = activeTab, !primary.isMarkdownPreview, markdownSourceKey(for: primary) == key {
+            return .primary
+        }
+        if let secondary = secondaryTab, !secondary.isMarkdownPreview, markdownSourceKey(for: secondary) == key {
+            return .secondary
+        }
+        return nil
+    }
+
+    func currentMarkdownSourceTopLine(forPreviewTabID previewTabID: UUID) -> Int? {
+        if let pane = markdownSourcePane(forPreviewTabID: previewTabID),
+           let topLine = handlers(for: pane)?.currentTopVisibleLine?() {
+            return max(1, topLine)
+        }
+        guard let source = markdownPreviewSources[previewTabID],
+              let sourceTab = openTabs.first(where: { !$0.isMarkdownPreview && markdownSourceKey(for: $0) == source.sourceKey }) else {
+            return nil
+        }
+        return tabViewStates[sourceTab.id].map { max(1, $0.cursorLine) }
+    }
+
+    func jumpToMarkdownSourceLine(_ line: Int, fromPreviewTabID previewTabID: UUID) {
+        let targetLine = max(1, line)
+        if let pane = markdownSourcePane(forPreviewTabID: previewTabID) {
+            focusPane(pane)
+            handlers(for: pane)?.jumpToLocation?(targetLine, 1)
+            return
+        }
+        guard let source = markdownPreviewSources[previewTabID] else { return }
+        if let existingSource = openTabs.first(where: { !$0.isMarkdownPreview && markdownSourceKey(for: $0) == source.sourceKey }) {
+            let leavingTabID = focusedTabID
+            autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: existingSource.id)
+            activeTabID = existingSource.id
+            secondaryTabID = previewTabID
+            isSplitEditorActive = true
+            focusedEditorPane = .primary
+            if let idx = openTabs.firstIndex(where: { $0.id == existingSource.id }) {
+                openTabs[idx].pendingJumpLine = targetLine
+                openTabs[idx].pendingJumpColumn = 1
+                openTabs[idx].pendingJumpLength = nil
+            }
+            syncFindStateAfterTabOrFocusChange()
+            handlers(for: .primary)?.jumpToLocation?(targetLine, 1)
+            handlers(for: .primary)?.focusEditor?()
+        } else if let url = source.sourceURL, FileManager.default.fileExists(atPath: url.path) {
+            secondaryTabID = previewTabID
+            isSplitEditorActive = true
+            openFile(url: url, atLine: targetLine, atColumn: 1, recordHistory: true, targetPane: .primary)
+        }
+    }
+
+    func scrollFocusedEditorToLineStart() {
+        handlers(for: focusedEditorPane)?.scrollToLineStart?()
     }
 
     func markdownPreviewSourceURL(for previewTabID: UUID) -> URL? {
@@ -2169,9 +2303,12 @@ final class WorkspaceState: ObservableObject {
 
     func clearPendingJump(for tabID: UUID) {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
-        if openTabs[idx].pendingJumpLine != nil || openTabs[idx].pendingJumpColumn != nil {
+        if openTabs[idx].pendingJumpLine != nil
+            || openTabs[idx].pendingJumpColumn != nil
+            || openTabs[idx].pendingJumpLength != nil {
             openTabs[idx].pendingJumpLine = nil
             openTabs[idx].pendingJumpColumn = nil
+            openTabs[idx].pendingJumpLength = nil
         }
     }
 

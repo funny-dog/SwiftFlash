@@ -50,6 +50,8 @@ struct EditorBehaviorSettings: View {
                 option("editing.final", $theme.editing.finalNewline, override: project.insertFinalNewline)
                 SettingsDivider()
                 option("editing.config", $theme.editing.editorConfig, note: L10n("editing.configNote"))
+                SettingsDivider()
+                option("editor.markdown.syncScroll", $theme.editing.markdownPreviewSyncScroll)
             }
         }
         SettingsSection(L10n("sidebar.explorer.title")) {

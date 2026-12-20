@@ -9,6 +9,8 @@ struct ZedGitPanelView: View {
     @State private var isCommitExpanded = false
     @State private var newStashMessage = ""
     @State private var stashIncludeUntracked = true
+    @State private var showPushDetailsPopover = false
+    @State private var showGitErrorDetail = false
 
     private var hasUnstagedOrUntracked: Bool {
         workspace.gitChanges.contains { $0.hasUnstagedChanges || $0.isUntracked }
@@ -70,6 +72,7 @@ struct ZedGitPanelView: View {
                     stashSection
                 }
 
+                remoteFeedbackBanner
                 branchAndFetchBar
                 commitEditorSection
                 lastCommitBar
@@ -722,41 +725,242 @@ struct ZedGitPanelView: View {
         )
     }
 
+    @ViewBuilder
+    private var remoteFeedbackBanner: some View {
+        let wf = workspace.gitWorkflow
+        if let activeMsg = wf.activeRemoteOperationMessage {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .scaleEffect(0.5)
+                    .frame(width: 12, height: 12)
+                Text(activeMsg)
+                    .font(themeManager.uiSwiftUIFont(size: metaSize))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: ZedTheme.function).opacity(0.08))
+            .overlay(alignment: .top) { ChromeHairline(opacity: 0.5) }
+        } else if let err = wf.lastGitError {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.attribute))
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(themeManager.uiSwiftUIFont(size: metaSize, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 2)
+                    Button {
+                        wf.lastGitError = nil
+                        wf.lastGitErrorDetail = nil
+                        wf.lastGitErrorCategory = nil
+                        showGitErrorDetail = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 6) {
+                    if wf.lastGitErrorCategory == .nonFastForward {
+                        Button(L10n("git.remote.fetch")) {
+                            workspace.performGitRemoteAction("fetch")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: metaSize, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.function))
+
+                        Button(L10n("git.remote.pull")) {
+                            workspace.performGitRemoteAction("pull")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: metaSize, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                    }
+
+                    if let detail = wf.lastGitErrorDetail, !detail.isEmpty {
+                        Button(L10n(showGitErrorDetail ? "git.feedback.hideDetails" : "git.feedback.showDetails")) {
+                            showGitErrorDetail.toggle()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: metaSize))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+
+                        Button(L10n("git.feedback.copyDetails")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(detail, forType: .string)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: metaSize))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    }
+                    Spacer()
+                }
+
+                if showGitErrorDetail, let detail = wf.lastGitErrorDetail, !detail.isEmpty {
+                    ScrollView {
+                        Text(detail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 90)
+                    .padding(5)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.background).opacity(0.65)))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: ZedTheme.attribute).opacity(0.11))
+            .overlay(alignment: .top) {
+                Rectangle().fill(Color(nsColor: ZedTheme.attribute).opacity(0.35)).frame(height: 1)
+            }
+        } else if let ok = wf.lastGitSuccess {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(nsColor: ZedTheme.string))
+                Text(ok)
+                    .font(themeManager.uiSwiftUIFont(size: metaSize))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    wf.lastGitSuccess = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: ZedTheme.string).opacity(0.09))
+            .overlay(alignment: .top) {
+                Rectangle().fill(Color(nsColor: ZedTheme.string).opacity(0.28)).frame(height: 1)
+            }
+        }
+    }
+
     private var branchAndFetchBar: some View {
         let remotePrimary = primaryRemoteAction
+        let pushTarget = workspace.gitPushTarget
+        let targetDisplay = pushTarget?.displayTarget
         let pullMenuTitle = workspace.gitBehindCount > 0
             ? "\(L10n("git.remote.pull")) (\(workspace.gitBehindCount))"
             : L10n("git.remote.pull")
-        let pushMenuTitle = workspace.gitAheadCount > 0
-            ? "\(L10n("git.remote.push")) (\(workspace.gitAheadCount))"
-            : L10n("git.remote.push")
+        let pushMenuTitle: String = {
+            let base = workspace.gitAheadCount > 0
+                ? "\(L10n("git.remote.push")) (\(workspace.gitAheadCount))"
+                : L10n("git.remote.push")
+            if let pushTarget, let targetDisplay {
+                if pushTarget.willSetUpstream {
+                    return L10n("git.push.menuSetUpstreamFormat", targetDisplay)
+                }
+                return "\(base) → \(targetDisplay)"
+            }
+            return base
+        }()
+        let pushButtonDisabled = remotePrimary.action == "push" && pushTarget != nil && !pushTarget!.canPushDirectly
+        let primaryHelpText: String = {
+            if remotePrimary.action == "push", let pushTarget {
+                if let reasonKey = pushTarget.unavailableReasonKey {
+                    return L10n(reasonKey)
+                }
+                if let targetDisplay {
+                    if pushTarget.willSetUpstream {
+                        return L10n("git.push.helpSetUpstreamFormat", workspace.gitAheadCount, targetDisplay)
+                    }
+                    return L10n("git.push.helpFormat", workspace.gitAheadCount, targetDisplay)
+                }
+            }
+            return remotePrimary.title
+        }()
 
         return HStack(spacing: 6) {
-            Button {
-                workspace.toggleOverlay(.branchSwitcher)
-            } label: {
+            VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: ThemeManager.iconSize(forFontSize: max(10.5, uiSize - 0.5), ratio: 1.08, minimum: 12)))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                    Text(workspace.gitBranch)
-                        .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: .medium))
-                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                        .lineLimit(1)
+                    Button {
+                        workspace.toggleOverlay(.branchSwitcher)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: ThemeManager.iconSize(forFontSize: max(10.5, uiSize - 0.5), ratio: 1.08, minimum: 12)))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            Text(workspace.gitBranch)
+                                .font(themeManager.uiSwiftUIFont(size: max(10.5, uiSize - 0.5), weight: .medium))
+                                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                .lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n("header.branch.help"))
 
                     if let branchSyncBadge {
-                        Text(branchSyncBadge)
-                            .font(.system(size: badgeSize, design: .monospaced))
-                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                            .lineLimit(1)
+                        Button {
+                            showPushDetailsPopover.toggle()
+                        } label: {
+                            Text(branchSyncBadge)
+                                .font(.system(size: badgeSize, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Color(nsColor: workspace.gitAheadCount > 0 ? ZedTheme.string : ZedTheme.mutedText))
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n("git.push.detailsHelp"))
                     }
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(L10n("header.branch.help"))
 
-            Spacer()
+                Button {
+                    showPushDetailsPopover.toggle()
+                } label: {
+                    HStack(spacing: 3.5) {
+                        if let pushTarget, let targetDisplay {
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            Text(targetDisplay)
+                                .font(.system(size: badgeSize, design: .monospaced))
+                                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if pushTarget.willSetUpstream {
+                                Text(L10n("git.push.newUpstreamBadge"))
+                                    .font(.system(size: max(8, badgeSize - 1), weight: .semibold, design: .monospaced))
+                                    .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                                    .padding(.horizontal, 3)
+                                    .padding(.vertical, 0.5)
+                                    .background(RoundedRectangle(cornerRadius: 2.5).fill(Color(nsColor: ZedTheme.typeName).opacity(0.15)))
+                            }
+                        } else if let reasonKey = pushTarget?.unavailableReasonKey {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 9))
+                                .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                            Text(L10n(reasonKey))
+                                .font(.system(size: badgeSize))
+                                .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showPushDetailsPopover, arrowEdge: .top) {
+                    pushTargetDetailsPopover
+                }
+                .help(pushTarget?.remoteURLDisplay ?? L10n("git.push.detailsHelp"))
+            }
+
+            Spacer(minLength: 4)
 
             splitPillButton(
                 title: remotePrimary.title,
@@ -776,8 +980,15 @@ struct ZedGitPanelView: View {
                     Button(pushMenuTitle) {
                         workspace.performGitRemoteAction("push")
                     }
+                    .disabled(pushTarget != nil && !pushTarget!.canPushDirectly)
+                    Divider()
+                    Button(L10n("git.push.viewPendingCommits")) {
+                        showPushDetailsPopover = true
+                    }
                 }
             )
+            .opacity(pushButtonDisabled ? 0.65 : 1.0)
+            .help(primaryHelpText)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -786,6 +997,109 @@ struct ZedGitPanelView: View {
                 .fill(Color(nsColor: themeManager.windowLayoutStyle == .floatingIslands ? IslandGlassPalette.hairlineSeparator : ZedTheme.border))
                 .frame(height: 1)
         }
+    }
+
+    private var pushTargetDetailsPopover: some View {
+        let info = workspace.gitPushTarget
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n("git.push.detailsTitle"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                Spacer()
+                if let info, info.willSetUpstream {
+                    Text("-u")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.typeName).opacity(0.16)))
+                }
+            }
+
+            if let info {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text(info.localBranch)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        Text(info.displayTarget ?? L10n(info.unavailableReasonKey ?? "git.push.noRemote"))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(nsColor: info.displayTarget != nil ? ZedTheme.function : ZedTheme.typeName))
+                    }
+                    if let url = info.remoteURLDisplay, !url.isEmpty {
+                        Text(url)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if info.willSetUpstream {
+                        Text(L10n("git.push.willSetUpstreamNote"))
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                    } else if let reasonKey = info.unavailableReasonKey {
+                        Text(L10n(reasonKey))
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                    }
+                }
+
+                Divider()
+
+                Text(L10n("git.push.pendingCommitsFormat", max(workspace.gitAheadCount, info.aheadCommits.count)))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+
+                if info.aheadCommits.isEmpty {
+                    Text(L10n("git.push.noPendingCommits"))
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .padding(.vertical, 4)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(info.aheadCommits) { commit in
+                                Button {
+                                    showPushDetailsPopover = false
+                                    workspace.openGitCommitDiffInEditor(commitHash: commit.hash, shortHash: commit.shortHash)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(commit.shortHash)
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(Color(nsColor: ZedTheme.function))
+                                        Text(commit.subject)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 4)
+                                        Text(commit.relativeDate)
+                                            .font(.system(size: 9.5))
+                                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 3.5)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 180)
+                }
+            } else {
+                Text(L10n("git.push.noRemote"))
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+            }
+        }
+        .padding(10)
+        .frame(width: 290)
     }
 
     // MARK: Commit Editor & Action Bar

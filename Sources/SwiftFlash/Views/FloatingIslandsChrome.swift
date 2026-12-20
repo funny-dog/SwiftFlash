@@ -896,7 +896,12 @@ struct FloatingTopHeaderBarView: View {
                         .background(Capsule().fill(Color(nsColor: IslandGlassPalette.accentSoftFill)))
                     }
                     .buttonStyle(.plain)
-                    .help(L10n("floating.aheadBehindHelp"))
+                    .help({
+                        if let target = workspace.gitPushTarget?.displayTarget {
+                            return "\(workspace.gitBranch) → \(target) — \(L10n("floating.aheadBehindHelp"))"
+                        }
+                        return L10n("floating.aheadBehindHelp")
+                    }())
                 }
             }
 
@@ -1470,6 +1475,33 @@ struct FloatingEditorTabHUDView: View {
                             .help(L10n("statusbar.largeFileMode.help"))
                     }
 
+                    let effectiveWrap = workspace.effectiveWordWrap
+                    let wrapLocked = workspace.hasWorkspaceOpen && workspace.projectSettings.wordWrap != nil
+                    if !effectiveWrap && editorStatus.isHorizontallyScrolled {
+                        Button {
+                            workspace.scrollFocusedEditorToLineStart()
+                        } label: {
+                            Image(systemName: "arrow.left.to.line")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(Color(nsColor: ZedTheme.function))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n("editor.scrollToLineStart.help"))
+                    }
+                    Button {
+                        if !wrapLocked {
+                            themeManager.editing.wrap.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "text.word.spacing")
+                            .font(.system(size: 10.5, weight: effectiveWrap ? .semibold : .regular))
+                            .foregroundColor(Color(nsColor: effectiveWrap ? ZedTheme.function : (wrapLocked ? ZedTheme.mutedText : ZedTheme.secondaryText)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(wrapLocked
+                        ? L10n("statusbar.wrap.lockedHelp")
+                        : L10n(effectiveWrap ? "statusbar.wrap.onHelp" : "statusbar.wrap.offHelp"))
+
                     Button {
                         workspace.presentGoToLine()
                     } label: {
@@ -1508,6 +1540,20 @@ struct FloatingEditorTabHUDView: View {
                                 workspace.convertLineEnding(to: .carriageReturnLineFeed, for: tab.id)
                             }
                         }
+
+                        Button {
+                            if !wrapLocked {
+                                themeManager.editing.wrap.toggle()
+                            }
+                        } label: {
+                            HStack {
+                                Text(L10n("editing.wrap"))
+                                if effectiveWrap {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        .disabled(wrapLocked)
 
                         if tab.url != nil {
                             Menu(L10n("statusbar.encoding.reopen")) {

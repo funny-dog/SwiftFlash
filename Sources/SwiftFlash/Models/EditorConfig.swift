@@ -16,6 +16,60 @@ struct EditingPreferences: Codable, Equatable {
     var followFile = true
     var showHidden = true
     var excluded = ""
+    var markdownPreviewSyncScroll = true
+
+    init(
+        wrap: Bool = false,
+        guides: Bool = true,
+        autoPairs: Bool = true,
+        smartIndent: Bool = true,
+        useTabs: Bool = false,
+        width: Int = 4,
+        detectIndent: Bool = true,
+        crlf: Bool = false,
+        trim: Bool = false,
+        finalNewline: Bool = true,
+        editorConfig: Bool = true,
+        followFile: Bool = true,
+        showHidden: Bool = true,
+        excluded: String = "",
+        markdownPreviewSyncScroll: Bool = true
+    ) {
+        self.wrap = wrap
+        self.guides = guides
+        self.autoPairs = autoPairs
+        self.smartIndent = smartIndent
+        self.useTabs = useTabs
+        self.width = width
+        self.detectIndent = detectIndent
+        self.crlf = crlf
+        self.trim = trim
+        self.finalNewline = finalNewline
+        self.editorConfig = editorConfig
+        self.followFile = followFile
+        self.showHidden = showHidden
+        self.excluded = excluded
+        self.markdownPreviewSyncScroll = markdownPreviewSyncScroll
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        wrap = try c.decodeIfPresent(Bool.self, forKey: .wrap) ?? false
+        guides = try c.decodeIfPresent(Bool.self, forKey: .guides) ?? true
+        autoPairs = try c.decodeIfPresent(Bool.self, forKey: .autoPairs) ?? true
+        smartIndent = try c.decodeIfPresent(Bool.self, forKey: .smartIndent) ?? true
+        useTabs = try c.decodeIfPresent(Bool.self, forKey: .useTabs) ?? false
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 4
+        detectIndent = try c.decodeIfPresent(Bool.self, forKey: .detectIndent) ?? true
+        crlf = try c.decodeIfPresent(Bool.self, forKey: .crlf) ?? false
+        trim = try c.decodeIfPresent(Bool.self, forKey: .trim) ?? false
+        finalNewline = try c.decodeIfPresent(Bool.self, forKey: .finalNewline) ?? true
+        editorConfig = try c.decodeIfPresent(Bool.self, forKey: .editorConfig) ?? true
+        followFile = try c.decodeIfPresent(Bool.self, forKey: .followFile) ?? true
+        showHidden = try c.decodeIfPresent(Bool.self, forKey: .showHidden) ?? true
+        excluded = try c.decodeIfPresent(String.self, forKey: .excluded) ?? ""
+        markdownPreviewSyncScroll = try c.decodeIfPresent(Bool.self, forKey: .markdownPreviewSyncScroll) ?? true
+    }
 
     var filter: ExplorerFilter { .init(showHidden: showHidden, excluded: excluded) }
 

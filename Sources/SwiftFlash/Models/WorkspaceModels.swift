@@ -276,6 +276,7 @@ enum CodeLanguage: String, CaseIterable, Identifiable, Sendable {
 final class FileItem: Identifiable, ObservableObject {
     let id: String
     let url: URL
+    let canonicalPath: String
     let name: String
     let isDirectory: Bool
     let language: CodeLanguage
@@ -293,11 +294,13 @@ final class FileItem: Identifiable, ObservableObject {
     init(url: URL, isDirectory: Bool, filter: ExplorerFilter = .init(), prefix: String = "") {
         self.filter = filter
         self.prefix = prefix
-        self.id = url.path
-        self.url = url
-        self.name = url.lastPathComponent
+        let standardizedURL = url.standardized
+        self.id = standardizedURL.path
+        self.url = standardizedURL
+        self.canonicalPath = standardizedURL.resolvingSymlinksInPath().standardized.path
+        self.name = standardizedURL.lastPathComponent
         self.isDirectory = isDirectory
-        self.language = isDirectory ? .plainText : CodeLanguage.detect(from: url)
+        self.language = isDirectory ? .plainText : CodeLanguage.detect(from: standardizedURL)
     }
 
     func loadChildrenIfNeeded() {
@@ -397,6 +400,7 @@ struct EditorTab: Identifiable, Equatable {
     var indentStyle: IndentStyle = .spaces(4)
     var pendingJumpLine: Int?
     var pendingJumpColumn: Int?
+    var pendingJumpLength: Int? = nil
     var externalReloadRevision: Int = 0
     var hasExternalConflict: Bool = false
     var isDeletedOnDisk: Bool = false
@@ -448,6 +452,7 @@ struct EditorTab: Identifiable, Equatable {
         indentStyle: IndentStyle? = nil,
         pendingJumpLine: Int? = nil,
         pendingJumpColumn: Int? = nil,
+        pendingJumpLength: Int? = nil,
         externalReloadRevision: Int = 0,
         hasExternalConflict: Bool = false,
         isDeletedOnDisk: Bool = false,
@@ -468,6 +473,7 @@ struct EditorTab: Identifiable, Equatable {
         self.indentStyle = indentStyle ?? IndentStyle.detect(in: content)
         self.pendingJumpLine = pendingJumpLine
         self.pendingJumpColumn = pendingJumpColumn
+        self.pendingJumpLength = pendingJumpLength
         self.externalReloadRevision = externalReloadRevision
         self.hasExternalConflict = hasExternalConflict
         self.isDeletedOnDisk = isDeletedOnDisk
@@ -533,6 +539,7 @@ struct EditorTab: Identifiable, Equatable {
             && lhs.externalReloadRevision == rhs.externalReloadRevision
             && lhs.pendingJumpLine == rhs.pendingJumpLine
             && lhs.pendingJumpColumn == rhs.pendingJumpColumn
+            && lhs.pendingJumpLength == rhs.pendingJumpLength
             && lhs.hasExternalConflict == rhs.hasExternalConflict
             && lhs.isDeletedOnDisk == rhs.isDeletedOnDisk
     }

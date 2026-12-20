@@ -12,7 +12,15 @@ struct SidebarView: View {
     @State private var newFileName = ""
 
     private var activeFilePath: String? {
-        workspace.focusedTab?.url?.standardized.path
+        workspace.focusedFileURL?.resolvingSymlinksInPath().standardized.path
+    }
+
+    private var inactiveSplitFilePath: String? {
+        workspace.secondaryOpenFilePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardized.path }
+    }
+
+    private var selectedFilePaths: Set<String> {
+        Set(workspace.explorerSelection.map { $0.resolvingSymlinksInPath().standardized.path })
     }
 
     private var treeActions: FileTreeActions {
@@ -132,6 +140,8 @@ struct SidebarView: View {
 
     private var explorerSection: some View {
         let currentPath = activeFilePath
+        let secondaryPath = inactiveSplitFilePath
+        let selectedPaths = selectedFilePaths
         let actions = treeActions
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         return VStack(spacing: 0) {
@@ -169,8 +179,21 @@ struct SidebarView: View {
 
                 if workspace.hasWorkspaceOpen {
                     ChromeGhostIconButton(
-                        icon: "scope", helpText: L10n("tree.reveal")
-                    ) { workspace.revealFile(workspace.focusedTab?.url) }
+                        icon: themeManager.editing.followFile ? "link" : "link",
+                        isActive: themeManager.editing.followFile,
+                        accentColor: themeManager.editing.followFile ? ZedTheme.function : nil,
+                        helpText: L10n(themeManager.editing.followFile ? "tree.followToggle.onHelp" : "tree.followToggle.offHelp")
+                    ) {
+                        themeManager.editing.followFile.toggle()
+                        if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
+                            workspace.revealFile(workspace.focusedFileURL, explicit: false)
+                        }
+                    }
+                    ChromeGhostIconButton(
+                        icon: "scope",
+                        isDisabled: workspace.focusedFileURL == nil,
+                        helpText: L10n("tree.reveal")
+                    ) { workspace.revealFile(workspace.focusedFileURL, explicit: true) }
                     ChromeGhostIconButton(icon: "arrow.up.left.and.arrow.down.right", helpText: L10n("tree.collapse")) {
                         @MainActor func collapse(_ items: [FileItem]) {
                             for item in items where item.isDirectory {
@@ -273,6 +296,9 @@ struct SidebarView: View {
                                 FileTreeNodeView(
                                     item: item,
                                     activeFilePath: currentPath,
+                                    inactiveSplitFilePath: secondaryPath,
+                                    selectedPaths: selectedPaths,
+                                    treeFocused: treeFocused,
                                     gitIgnoredPaths: workspace.gitIgnoredPaths,
                                     parentIgnored: false,
                                     uiFontSize: themeManager.uiFontSize,
@@ -316,18 +342,24 @@ struct SidebarView: View {
                     .background(TreeResponder(requestFocus: $treeFocused, handle: treeKey))
                   }
                   .onChange(of: cursor) { _, value in
-                      if let value { reader.scrollTo(value.path) }
+                      if let value { reader.scrollTo(value.standardized.path) }
                   }
                   .onChange(of: workspace.revealRequest, initial: true) { _, _ in
                       if let url = workspace.explorerSelection.first {
-                          anchor = url
-                          cursor = url
-                          DispatchQueue.main.async { reader.scrollTo(url.path, anchor: .center) }
+                          let std = url.standardized
+                          anchor = std
+                          cursor = std
+                          DispatchQueue.main.async { reader.scrollTo(std.path, anchor: .center) }
                       }
                   }
                   .onChange(of: currentPath, initial: true) { _, _ in
                       if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
-                          workspace.revealFile(workspace.focusedTab?.url, explicit: false)
+                          workspace.revealFile(workspace.focusedFileURL, explicit: false)
+                      }
+                  }
+                  .onChange(of: workspace.sidebarMode) { _, mode in
+                      if mode == .explorer && themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
+                          workspace.revealFile(workspace.focusedFileURL, explicit: false)
                       }
                   }
                   .onChange(of: workspace.rootURL) { _, _ in cursor = nil; anchor = nil }
@@ -386,6 +418,9 @@ private struct FileTreeActions {
 private struct FileTreeNodeView: View {
     @ObservedObject var item: FileItem
     let activeFilePath: String?
+    let inactiveSplitFilePath: String?
+    let selectedPaths: Set<String>
+    let treeFocused: Bool
     let gitIgnoredPaths: Set<String>
     let parentIgnored: Bool
     let uiFontSize: CGFloat
@@ -401,8 +436,16 @@ private struct FileTreeNodeView: View {
         return selected.contains(item.url) ? Array(selected) : [item.url]
     }
 
+    private var isActiveFile: Bool {
+        !item.isDirectory && activeFilePath == item.canonicalPath
+    }
+
+    private var isSecondarySplitFile: Bool {
+        !item.isDirectory && !isActiveFile && inactiveSplitFilePath == item.canonicalPath
+    }
+
     private var isSelected: Bool {
-        targeted || actions.workspace.explorerSelection.contains(item.url)
+        targeted || selectedPaths.contains(item.canonicalPath)
     }
 
     private var isIgnored: Bool {
@@ -437,30 +480,47 @@ private struct FileTreeNodeView: View {
                 }
 
                 Text(item.name)
-                    .fontWeight(activeFilePath == item.id ? .semibold : .regular)
+                    .fontWeight(isActiveFile ? .semibold : (isSecondarySplitFile ? .medium : .regular))
                     .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
                     .foregroundColor(
-                        isSelected
+                        (isActiveFile || isSelected)
                             ? Color(nsColor: ZedTheme.primaryText)
-                            : Color(nsColor: ignored ? ZedTheme.mutedText : ZedTheme.secondaryText)
+                            : Color(nsColor: ignored ? ZedTheme.mutedText : (isSecondarySplitFile ? ZedTheme.primaryText.withAlphaComponent(0.82) : ZedTheme.secondaryText))
                     )
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer()
             }
-            .opacity(ignored && !isSelected ? 0.65 : 1.0)
+            .opacity(ignored && !isSelected && !isActiveFile ? 0.65 : 1.0)
             .padding(.vertical, 3.5)
             .padding(.trailing, 8)
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(
                         isSelected
-                            ? Color(nsColor: ZedTheme.selectionBackground).opacity(0.75)
-                            : (isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear)
+                            ? Color(nsColor: ZedTheme.selectionBackground).opacity(treeFocused ? 0.78 : 0.48)
+                            : (isActiveFile
+                                ? Color(nsColor: ZedTheme.activeLineBackground).opacity(0.95)
+                                : (isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear))
                     )
                     .padding(.horizontal, 4)
             )
+            .overlay(alignment: .leading) {
+                if isActiveFile {
+                    RoundedRectangle(cornerRadius: 1.25)
+                        .fill(Color(nsColor: ZedTheme.cursor))
+                        .frame(width: 2.5)
+                        .padding(.vertical, 3)
+                        .padding(.leading, 4)
+                } else if isSecondarySplitFile {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color(nsColor: ZedTheme.mutedText).opacity(0.55))
+                        .frame(width: 2)
+                        .padding(.vertical, 4)
+                        .padding(.leading, 4)
+                }
+            }
             .contentShape(Rectangle())
             .onHover { hovering in
                 isHovered = hovering
@@ -537,6 +597,9 @@ private struct FileTreeNodeView: View {
                     FileTreeNodeView(
                         item: child,
                         activeFilePath: activeFilePath,
+                        inactiveSplitFilePath: inactiveSplitFilePath,
+                        selectedPaths: selectedPaths,
+                        treeFocused: treeFocused,
                         gitIgnoredPaths: gitIgnoredPaths,
                         parentIgnored: ignored,
                         uiFontSize: uiFontSize,

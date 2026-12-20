@@ -207,6 +207,43 @@ struct StatusBarView: View {
                         .help(L10n("statusbar.readOnly"))
                         .accessibilityLabel(Text(L10n("statusbar.readOnly")))
                 }
+                let effectiveWrap = workspace.effectiveWordWrap
+                let wrapLocked = workspace.hasWorkspaceOpen && workspace.projectSettings.wordWrap != nil
+                if !effectiveWrap && editorStatus.isHorizontallyScrolled {
+                    ChromeGhostPillButton(helpText: L10n("editor.scrollToLineStart.help")) {
+                        workspace.scrollFocusedEditorToLineStart()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.left.to.line")
+                                .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.0, minimum: 11)))
+                            Text(L10n("statusbar.scrollToLineStart"))
+                                .font(themeManager.uiSwiftUIFont(size: 11))
+                        }
+                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                    }
+                }
+                ChromeGhostPillButton(
+                    isActive: effectiveWrap,
+                    helpText: wrapLocked
+                        ? L10n("statusbar.wrap.lockedHelp")
+                        : L10n(effectiveWrap ? "statusbar.wrap.onHelp" : "statusbar.wrap.offHelp")
+                ) {
+                    if !wrapLocked {
+                        themeManager.editing.wrap.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "text.word.spacing")
+                            .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.0, minimum: 11)))
+                        Text(L10n("statusbar.wrap.short"))
+                            .font(themeManager.uiSwiftUIFont(size: 11, weight: effectiveWrap ? .medium : .regular))
+                    }
+                    .foregroundColor(Color(nsColor: effectiveWrap ? ZedTheme.function : (wrapLocked ? ZedTheme.mutedText : ZedTheme.secondaryText)))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                }
                 if tab.isLargeFileMode {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")

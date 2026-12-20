@@ -4,6 +4,33 @@ import Foundation
 
 // MARK: - Concurrent, Deadlock-Free Git Runner & Parsers
 
+struct GitPushTargetInfo: Equatable, Sendable {
+    let localBranch: String
+    let isDetached: Bool
+    let upstreamRef: String?
+    let remoteName: String?
+    let remoteBranch: String?
+    let remoteURLDisplay: String?
+    let willSetUpstream: Bool
+    let availableRemotes: [String]
+    let aheadCommits: [GitCommitLogItem]
+    let unavailableReasonKey: String?
+
+    var displayTarget: String? {
+        if let upstreamRef, !upstreamRef.isEmpty {
+            return upstreamRef
+        }
+        if let remoteName, !remoteName.isEmpty, let remoteBranch, !remoteBranch.isEmpty {
+            return "\(remoteName)/\(remoteBranch)"
+        }
+        return nil
+    }
+
+    var canPushDirectly: Bool {
+        !isDetached && unavailableReasonKey == nil && displayTarget != nil
+    }
+}
+
 struct GitMetadataSnapshot: Sendable {
     let repoTopLevel: URL
     let branch: String
@@ -18,6 +45,7 @@ struct GitMetadataSnapshot: Sendable {
     let behindCount: Int
     let includesDetails: Bool
     let ignoredPaths: Set<String>
+    let pushTarget: GitPushTargetInfo?
 }
 
 enum GitGutterLineKind: Equatable, Sendable {
@@ -72,6 +100,29 @@ struct GitPorcelainV2Result: Equatable, Sendable {
     let hasUpstream: Bool
     let isDetached: Bool
     let ignoredPaths: Set<String>
+    let upstream: String?
+
+    init(
+        branch: String,
+        headOID: String,
+        aheadCount: Int,
+        behindCount: Int,
+        changes: [GitChangedFileItem],
+        hasUpstream: Bool,
+        isDetached: Bool,
+        ignoredPaths: Set<String>,
+        upstream: String? = nil
+    ) {
+        self.branch = branch
+        self.headOID = headOID
+        self.aheadCount = aheadCount
+        self.behindCount = behindCount
+        self.changes = changes
+        self.hasUpstream = hasUpstream
+        self.isDetached = isDetached
+        self.ignoredPaths = ignoredPaths
+        self.upstream = upstream
+    }
 }
 
 enum GitService {
@@ -140,7 +191,8 @@ enum GitService {
             aheadCount: parsed.aheadCount,
             behindCount: parsed.behindCount,
             includesDetails: false,
-            ignoredPaths: parsed.ignoredPaths
+            ignoredPaths: parsed.ignoredPaths,
+            pushTarget: nil
         )
     }
 
@@ -161,7 +213,7 @@ enum GitService {
             return fetchLightStatusSnapshot(in: root, knownTopLevel: repoTopLevel)
         }
 
-        async let statusTask = Task.detached(priority: .utility) {
+        async let statusAndPushTask: (GitPorcelainV2Result, GitPushTargetInfo) = Task.detached(priority: .utility) {
             let res = runGit(
                 ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching", "-uall"],
                 in: repoTopLevel,
@@ -169,7 +221,7 @@ enum GitService {
             )
             let parsed = parsePorcelainV2(res.stdout, repoTopLevel: repoTopLevel)
             let (ahead, behind) = resolveAheadBehind(for: parsed, in: repoTopLevel)
-            return GitPorcelainV2Result(
+            let status = GitPorcelainV2Result(
                 branch: parsed.branch,
                 headOID: parsed.headOID,
                 aheadCount: ahead,
@@ -177,8 +229,11 @@ enum GitService {
                 changes: parsed.changes,
                 hasUpstream: parsed.hasUpstream,
                 isDetached: parsed.isDetached,
-                ignoredPaths: parsed.ignoredPaths
+                ignoredPaths: parsed.ignoredPaths,
+                upstream: parsed.upstream
             )
+            let pushTarget = resolvePushTargetInfo(parsed: status, in: repoTopLevel)
+            return (status, pushTarget)
         }.value
 
         async let worktreeTask = Task.detached(priority: .utility) {
@@ -204,8 +259,8 @@ enum GitService {
             return res.exitCode == 0 ? parseCommitHistory(res.stdout) : []
         }.value
 
-        let (statusV2, worktrees, branches, history) = await (
-            statusTask,
+        let ((statusV2, pushTarget), worktrees, branches, history) = await (
+            statusAndPushTask,
             worktreeTask,
             branchTask,
             historyTask
@@ -235,7 +290,8 @@ enum GitService {
             aheadCount: statusV2.aheadCount,
             behindCount: statusV2.behindCount,
             includesDetails: true,
-            ignoredPaths: statusV2.ignoredPaths
+            ignoredPaths: statusV2.ignoredPaths,
+            pushTarget: pushTarget
         )
     }
 
@@ -245,6 +301,7 @@ enum GitService {
         var ahead = 0
         var behind = 0
         var hasUpstream = false
+        var upstream: String? = nil
         var isDetached = false
         var items: [GitChangedFileItem] = []
         var ignoredPaths = Set<String>()
@@ -263,6 +320,10 @@ enum GitService {
                 }
             } else if line.hasPrefix("# branch.upstream ") {
                 hasUpstream = true
+                let rawUpstream = String(line.dropFirst("# branch.upstream ".count)).trimmingCharacters(in: .whitespaces)
+                if !rawUpstream.isEmpty {
+                    upstream = rawUpstream
+                }
             } else if line.hasPrefix("# branch.ab ") {
                 hasUpstream = true
                 let parts = line.dropFirst("# branch.ab ".count).split(whereSeparator: { $0.isWhitespace })
@@ -350,7 +411,8 @@ enum GitService {
             changes: items,
             hasUpstream: hasUpstream,
             isDetached: isDetached,
-            ignoredPaths: ignoredPaths
+            ignoredPaths: ignoredPaths,
+            upstream: upstream
         )
     }
 
@@ -485,6 +547,197 @@ enum GitService {
             return ["push"]
         }
         return ["push", "-u", "--", targetRemote, resolvedBranch]
+    }
+
+    // MARK: - Push Target Info & Safe Remote URL Formatting
+
+    static func parseRemoteURLs(_ output: String) -> [String: String] {
+        var pushURLs: [String: String] = [:]
+        var fetchURLs: [String: String] = [:]
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let name = parts[0]
+            let url = parts[1]
+            let kind = parts.count >= 3 ? parts[2].lowercased() : ""
+            if kind.contains("push") {
+                pushURLs[name] = url
+            } else if fetchURLs[name] == nil {
+                fetchURLs[name] = url
+            }
+        }
+        var merged = fetchURLs
+        for (name, url) in pushURLs {
+            merged[name] = url
+        }
+        return merged
+    }
+
+    static func formatRemoteURLForDisplay(_ rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var sanitized = GitErrorDiagnostics.redactSensitiveTokens(trimmed)
+        if sanitized.hasSuffix(".git") {
+            sanitized = String(sanitized.dropLast(4))
+        }
+        if let schemeRange = sanitized.range(of: "://") {
+            var afterScheme = String(sanitized[schemeRange.upperBound...])
+            if let atIdx = afterScheme.lastIndex(of: "@") {
+                let hostPart = afterScheme[afterScheme.index(after: atIdx)...]
+                if sanitized.lowercased().hasPrefix("ssh://") || afterScheme.hasPrefix("***:***@") {
+                    afterScheme = String(hostPart)
+                }
+            }
+            return afterScheme
+        }
+        // SCP-style SSH URL: git@github.com:owner/repo
+        if let colonIdx = sanitized.firstIndex(of: ":"),
+           let atIdx = sanitized[..<colonIdx].lastIndex(of: "@") {
+            let host = sanitized[sanitized.index(after: atIdx)..<colonIdx]
+            let path = sanitized[sanitized.index(after: colonIdx)...]
+            if !host.isEmpty && !path.isEmpty && !host.contains("/") {
+                return "\(host)/\(path)"
+            }
+        }
+        return sanitized
+    }
+
+    static func splitUpstreamRef(_ upstream: String, remotes: [String]) -> (remoteName: String?, remoteBranch: String?) {
+        let sortedRemotes = remotes.sorted { $0.count > $1.count }
+        for remote in sortedRemotes {
+            let prefix = remote + "/"
+            if upstream.hasPrefix(prefix) {
+                let branch = String(upstream.dropFirst(prefix.count))
+                return (remote, branch.isEmpty ? nil : branch)
+            }
+        }
+        if let slash = upstream.firstIndex(of: "/") {
+            let r = String(upstream[..<slash])
+            let b = String(upstream[upstream.index(after: slash)...])
+            return (r.isEmpty ? nil : r, b.isEmpty ? nil : b)
+        }
+        return (nil, nil)
+    }
+
+    static func resolvePushTargetInfo(parsed: GitPorcelainV2Result, in repoDir: URL) -> GitPushTargetInfo {
+        let remoteRes = runGit(["--no-optional-locks", "remote", "-v"], in: repoDir, timeoutSeconds: 6)
+        let remoteURLMap = remoteRes.exitCode == 0 ? parseRemoteURLs(remoteRes.stdout) : [:]
+        var remotes = Array(remoteURLMap.keys).sorted()
+        if remotes.isEmpty {
+            let namesRes = runGit(["--no-optional-locks", "remote"], in: repoDir, timeoutSeconds: 6)
+            if namesRes.exitCode == 0 {
+                remotes = namesRes.stdout
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .sorted()
+            }
+        }
+
+        if parsed.isDetached || parsed.branch == "HEAD" {
+            return GitPushTargetInfo(
+                localBranch: parsed.branch,
+                isDetached: true,
+                upstreamRef: parsed.upstream,
+                remoteName: nil,
+                remoteBranch: nil,
+                remoteURLDisplay: nil,
+                willSetUpstream: false,
+                availableRemotes: remotes,
+                aheadCommits: [],
+                unavailableReasonKey: "git.push.detachedHead"
+            )
+        }
+
+        let upstreamRef = parsed.upstream
+        let remoteName: String?
+        let remoteBranch: String?
+        let willSetUpstream: Bool
+        var unavailableReasonKey: String? = nil
+
+        if let upstreamRef, !upstreamRef.isEmpty {
+            let split = splitUpstreamRef(upstreamRef, remotes: remotes)
+            remoteName = split.remoteName
+            remoteBranch = split.remoteBranch
+            willSetUpstream = false
+        } else if remotes.isEmpty {
+            remoteName = nil
+            remoteBranch = nil
+            willSetUpstream = false
+            unavailableReasonKey = "git.push.noRemote"
+        } else if remotes.contains("origin") {
+            remoteName = "origin"
+            remoteBranch = parsed.branch
+            willSetUpstream = true
+        } else if remotes.count == 1, let only = remotes.first {
+            remoteName = only
+            remoteBranch = parsed.branch
+            willSetUpstream = true
+        } else {
+            remoteName = nil
+            remoteBranch = nil
+            willSetUpstream = false
+            unavailableReasonKey = "git.push.multipleRemotesNoUpstream"
+        }
+
+        let remoteURLDisplay = remoteName.flatMap { remoteURLMap[$0] }.map(formatRemoteURLForDisplay)
+
+        var aheadCommits: [GitCommitLogItem] = []
+        if parsed.headOID != "(initial)" {
+            let logArgs: [String]?
+            if let upstreamRef, !upstreamRef.isEmpty {
+                logArgs = [
+                    "--no-optional-locks", "log", "-n", "20",
+                    "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+                    "\(upstreamRef)..HEAD"
+                ]
+            } else if let remoteName, let remoteBranch {
+                let candidateRef = "refs/remotes/\(remoteName)/\(remoteBranch)"
+                let verify = runGit(["--no-optional-locks", "rev-parse", "--verify", "--quiet", candidateRef], in: repoDir, timeoutSeconds: 4)
+                if verify.exitCode == 0 {
+                    logArgs = [
+                        "--no-optional-locks", "log", "-n", "20",
+                        "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+                        "\(candidateRef)..HEAD"
+                    ]
+                } else {
+                    logArgs = [
+                        "--no-optional-locks", "log", "-n", "20",
+                        "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+                        "HEAD", "--not", "--remotes"
+                    ]
+                }
+            } else if parsed.aheadCount > 0 {
+                logArgs = [
+                    "--no-optional-locks", "log", "-n", "20",
+                    "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+                    "HEAD", "--not", "--remotes"
+                ]
+            } else {
+                logArgs = nil
+            }
+            if let logArgs {
+                let logRes = runGit(logArgs, in: repoDir, timeoutSeconds: 6)
+                if logRes.exitCode == 0 {
+                    aheadCommits = parseCommitHistory(logRes.stdout)
+                }
+            }
+        }
+
+        return GitPushTargetInfo(
+            localBranch: parsed.branch,
+            isDetached: false,
+            upstreamRef: upstreamRef,
+            remoteName: remoteName,
+            remoteBranch: remoteBranch,
+            remoteURLDisplay: remoteURLDisplay,
+            willSetUpstream: willSetUpstream,
+            availableRemotes: remotes,
+            aheadCommits: aheadCommits,
+            unavailableReasonKey: unavailableReasonKey
+        )
     }
 
     // MARK: - Gutter Unified-Zero Diff Hunks & Virtual Diff Jump
@@ -898,6 +1151,7 @@ extension WorkspaceState {
         lastCommitShortHash = ""
         gitAheadCount = 0
         gitBehindCount = 0
+        gitPushTarget = nil
         let restored = gitCommitDraftsByProject[newRoot.standardized.path]
         gitDraft.commitActionMode = restored?.mode ?? .commitTracked
         gitDraft.commitMessage = restored?.message ?? ""
@@ -952,6 +1206,7 @@ extension WorkspaceState {
                     self.lastCommitShortHash = ""
                     self.gitAheadCount = 0
                     self.gitBehindCount = 0
+                    self.gitPushTarget = nil
                     self.onGitDiffUpdated?()
                     completion?()
                     return
@@ -978,6 +1233,7 @@ extension WorkspaceState {
                     }
                     self.lastCommitShortHash = snapshot.lastCommitShortHash
                     self.lastCommitSubject = snapshot.lastCommitSubject
+                    self.gitPushTarget = snapshot.pushTarget
                 } else {
                     if self.currentWorktreeName.isEmpty || self.currentWorktreeName == "main" {
                         self.currentWorktreeName = snapshot.branch
@@ -1533,19 +1789,43 @@ extension WorkspaceState {
         let expectedContext = gitContextID
         let normalized = action.lowercased()
         let args: [String]
+        let targetDisplay = gitPushTarget?.displayTarget
+        let aheadCountSnapshot = gitAheadCount
         switch normalized {
         case "fetch":
             args = ["fetch", "--prune"]
         case "pull":
             args = ["pull"]
         case "push":
+            if let pushTarget = gitPushTarget, let reasonKey = pushTarget.unavailableReasonKey {
+                let msg = L10n(reasonKey)
+                statusMessage = msg
+                gitWorkflow.lastGitSuccess = nil
+                gitWorkflow.lastGitError = msg
+                gitWorkflow.lastGitErrorDetail = nil
+                gitWorkflow.lastGitErrorCategory = pushTarget.availableRemotes.isEmpty ? .other : .noUpstream
+                return
+            }
             args = ["push"]
         default:
             return
         }
 
         beginGitOperation()
-        statusMessage = L10n("status.runningGitFormat", normalized)
+        gitWorkflow.lastGitError = nil
+        gitWorkflow.lastGitErrorDetail = nil
+        gitWorkflow.lastGitErrorCategory = nil
+        gitWorkflow.lastGitSuccess = nil
+        let runningMsg: String
+        if normalized == "push", let targetDisplay {
+            runningMsg = aheadCountSnapshot > 0
+                ? L10n("git.push.runningCountFormat", aheadCountSnapshot, targetDisplay)
+                : L10n("git.push.runningTargetFormat", targetDisplay)
+        } else {
+            runningMsg = L10n("status.runningGitFormat", normalized)
+        }
+        statusMessage = runningMsg
+        gitWorkflow.activeRemoteOperationMessage = runningMsg
 
         Task.detached(priority: .userInitiated) {
             let finalArgs = normalized == "push"
@@ -1557,25 +1837,46 @@ extension WorkspaceState {
                 self.endGitOperation()
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
+                self.gitWorkflow.activeRemoteOperationMessage = nil
                 if res.timedOut {
                     let msg = L10n("status.gitTimedOutFormat", normalized)
                     self.statusMessage = msg
                     self.gitWorkflow.lastGitError = msg
+                    self.gitWorkflow.lastGitErrorCategory = .timeout
+                    self.gitWorkflow.lastGitErrorDetail = nil
                 } else if res.exitCode == 0 {
                     if normalized == "pull" {
                         self.reloadWorkspace()
                         self.reloadUnmodifiedOpenTabs()
                     } else {
-                        self.refreshGitMetadata()
+                        self.refreshGitMetadata(includeDetails: true)
                     }
-                    let msg = L10n("status.gitCompletedFormat", normalized)
+                    let combined = (res.stdout + "\n" + res.stderr).lowercased()
+                    let msg: String
+                    if normalized == "push", let targetDisplay {
+                        if combined.contains("everything up-to-date") {
+                            msg = L10n("git.push.upToDateFormat", targetDisplay)
+                        } else if aheadCountSnapshot > 0 {
+                            msg = L10n("git.push.successCountFormat", aheadCountSnapshot, targetDisplay)
+                        } else {
+                            msg = L10n("git.push.successTargetFormat", targetDisplay)
+                        }
+                    } else {
+                        msg = L10n("status.gitCompletedFormat", normalized)
+                    }
                     self.statusMessage = msg
                     self.gitWorkflow.lastGitError = nil
+                    self.gitWorkflow.lastGitErrorDetail = nil
+                    self.gitWorkflow.lastGitErrorCategory = nil
                     self.gitWorkflow.lastGitSuccess = msg
                 } else {
+                    let raw = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let classified = GitErrorDiagnostics.classify(raw.isEmpty ? res.stdout : raw, timedOut: res.timedOut)
                     let msg = GitErrorDiagnostics.friendlyMessage(for: res, fallbackKey: "status.gitFailedFormat")
                     self.statusMessage = msg
                     self.gitWorkflow.lastGitError = msg
+                    self.gitWorkflow.lastGitErrorCategory = classified.category
+                    self.gitWorkflow.lastGitErrorDetail = classified.message.isEmpty ? nil : classified.message
                 }
             }
         }

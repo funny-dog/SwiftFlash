@@ -63,10 +63,84 @@ enum MarkdownBlock: Identifiable, Equatable, Sendable {
     }
 }
 
+struct MarkdownBlockSourceSpan: Equatable, Sendable {
+    let blockID: Int
+    /// 1-based inclusive start line in source Markdown.
+    let startLine: Int
+    /// 1-based inclusive end line in source Markdown.
+    let endLine: Int
+}
+
+enum MarkdownScrollMapper: Sendable {
+    struct PreviewTarget: Equatable, Sendable {
+        let blockID: Int
+        /// Clamped progress in [0, 1] inside the target block.
+        let fractionWithinBlock: Double
+    }
+
+    private static func clamp01(_ value: Double) -> Double {
+        if !value.isFinite { return 0 }
+        return min(1, max(0, value))
+    }
+
+    static func previewTarget(forSourceLine line: Int, in document: MarkdownDocument) -> PreviewTarget? {
+        guard !document.blockSpans.isEmpty else { return nil }
+        let clampedLine = max(1, line)
+        let spans = document.blockSpans
+        if clampedLine <= spans[0].startLine {
+            return PreviewTarget(blockID: spans[0].blockID, fractionWithinBlock: 0)
+        }
+        if let last = spans.last, clampedLine >= last.endLine {
+            return PreviewTarget(blockID: last.blockID, fractionWithinBlock: 1)
+        }
+        for (idx, span) in spans.enumerated() {
+            if clampedLine >= span.startLine && clampedLine <= span.endLine {
+                let height = Double(max(1, span.endLine - span.startLine + 1))
+                let frac = clamp01(Double(clampedLine - span.startLine) / height)
+                return PreviewTarget(blockID: span.blockID, fractionWithinBlock: frac)
+            }
+            if idx + 1 < spans.count {
+                let next = spans[idx + 1]
+                if clampedLine > span.endLine && clampedLine < next.startLine {
+                    return PreviewTarget(blockID: next.blockID, fractionWithinBlock: 0)
+                }
+            }
+        }
+        return PreviewTarget(blockID: spans[0].blockID, fractionWithinBlock: 0)
+    }
+
+    static func sourceLine(forBlockID blockID: Int, fractionWithinBlock: Double, in document: MarkdownDocument) -> Int {
+        guard let span = document.blockSpans.first(where: { $0.blockID == blockID }) else {
+            return sourceLine(forScrollFraction: fractionWithinBlock, in: document)
+        }
+        let f = clamp01(fractionWithinBlock)
+        let range = max(0, span.endLine - span.startLine)
+        return span.startLine + Int((f * Double(range)).rounded())
+    }
+
+    static func sourceLine(forScrollFraction fraction: Double, in document: MarkdownDocument) -> Int {
+        let total = max(1, document.lineCount)
+        let f = clamp01(fraction)
+        return max(1, min(total, 1 + Int((f * Double(max(0, total - 1))).rounded())))
+    }
+}
+
 struct MarkdownDocument: Equatable, Sendable {
-    static let empty = MarkdownDocument(blocks: [])
+    static let empty = MarkdownDocument(blocks: [], blockSpans: [], lineCount: 0)
 
     let blocks: [MarkdownBlock]
+    let blockSpans: [MarkdownBlockSourceSpan]
+    let lineCount: Int
+
+    init(blocks: [MarkdownBlock], blockSpans: [MarkdownBlockSourceSpan] = [], lineCount: Int = 0) {
+        self.blocks = blocks
+        self.blockSpans = blockSpans
+        self.lineCount = lineCount
+    }
+
+    func sourceSpan(forBlockID blockID: Int) -> MarkdownBlockSourceSpan? {
+        blockSpans.first { $0.blockID == blockID }
+    }
 
     // ponytail: zero-dependency line-based GFM block parser (depth cap 8);
     // swap to apple/swift-markdown if full CommonMark edge-case parity is ever needed.
@@ -79,8 +153,9 @@ struct MarkdownDocument: Equatable, Sendable {
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
         var nextID = 0
-        let blocks = parseLines(lines, depth: 0, nextID: &nextID)
-        return MarkdownDocument(blocks: blocks)
+        var spans: [MarkdownBlockSourceSpan] = []
+        let blocks = parseLines(lines, depth: 0, nextID: &nextID, lineOffset: 0, topLevelSpans: &spans)
+        return MarkdownDocument(blocks: blocks, blockSpans: spans, lineCount: lines.count)
     }
 
     static func codeLanguage(for infoString: String?) -> CodeLanguage {
@@ -187,9 +262,29 @@ struct MarkdownDocument: Equatable, Sendable {
     }
 
     private static func parseLines(_ lines: [String], depth: Int, nextID: inout Int) -> [MarkdownBlock] {
+        var ignoredSpans: [MarkdownBlockSourceSpan] = []
+        return parseLines(lines, depth: depth, nextID: &nextID, lineOffset: 0, topLevelSpans: &ignoredSpans)
+    }
+
+    private static func parseLines(
+        _ lines: [String],
+        depth: Int,
+        nextID: inout Int,
+        lineOffset: Int,
+        topLevelSpans: inout [MarkdownBlockSourceSpan]
+    ) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         var i = 0
         let count = lines.count
+
+        func appendBlock(_ block: MarkdownBlock, startIndex: Int, endExclusive: Int) {
+            blocks.append(block)
+            if depth == 0 {
+                let startLine = lineOffset + startIndex + 1
+                let endLine = max(startLine, lineOffset + endExclusive)
+                topLevelSpans.append(MarkdownBlockSourceSpan(blockID: block.id, startLine: startLine, endLine: endLine))
+            }
+        }
 
         while i < count {
             let line = lines[i]
@@ -220,6 +315,7 @@ struct MarkdownDocument: Equatable, Sendable {
 
             // Fenced code block (``` or ~~~).
             if let fence = parseFenceOpen(line) {
+                let blockStart = i
                 var codeLines: [String] = []
                 i += 1
                 while i < count {
@@ -230,37 +326,40 @@ struct MarkdownDocument: Equatable, Sendable {
                     codeLines.append(lines[i])
                     i += 1
                 }
-                blocks.append(.codeBlock(
+                appendBlock(.codeBlock(
                     id: allocateID(&nextID),
                     language: fence.language.isEmpty ? nil : fence.language,
                     code: codeLines.joined(separator: "\n")
-                ))
+                ), startIndex: blockStart, endExclusive: i)
                 continue
             }
 
             // ATX heading (# ... ######).
             if let heading = parseATXHeading(line) {
-                blocks.append(.heading(id: allocateID(&nextID), level: heading.level, text: heading.text))
+                let blockStart = i
                 i += 1
+                appendBlock(.heading(id: allocateID(&nextID), level: heading.level, text: heading.text), startIndex: blockStart, endExclusive: i)
                 continue
             }
 
             // Thematic break (---, ***, ___).
             if isThematicBreak(line) {
-                blocks.append(.thematicBreak(id: allocateID(&nextID)))
+                let blockStart = i
                 i += 1
+                appendBlock(.thematicBreak(id: allocateID(&nextID)), startIndex: blockStart, endExclusive: i)
                 continue
             }
 
             // Blockquote (> ...).
             if depth < maxNestingDepth, parseBlockquotePrefix(line) != nil {
+                let blockStart = i
                 var quotedLines: [String] = []
                 while i < count, let stripped = parseBlockquotePrefix(lines[i]) {
                     quotedLines.append(stripped)
                     i += 1
                 }
                 let inner = parseLines(quotedLines, depth: depth + 1, nextID: &nextID)
-                blocks.append(.blockquote(id: allocateID(&nextID), blocks: inner))
+                appendBlock(.blockquote(id: allocateID(&nextID), blocks: inner), startIndex: blockStart, endExclusive: i)
                 continue
             }
 
@@ -268,6 +367,7 @@ struct MarkdownDocument: Equatable, Sendable {
             if i + 1 < count, let alignments = parseTableSeparator(lines[i + 1], headerLine: line) {
                 let rawHeaders = splitTableCells(line)
                 if !rawHeaders.isEmpty && rawHeaders.count == alignments.count {
+                    let blockStart = i
                     var rows: [[String]] = []
                     i += 2
                     while i < count {
@@ -287,32 +387,39 @@ struct MarkdownDocument: Equatable, Sendable {
                         rows.append(cells)
                         i += 1
                     }
-                    blocks.append(.table(
+                    appendBlock(.table(
                         id: allocateID(&nextID),
                         headers: rawHeaders,
                         alignments: alignments,
                         rows: rows
-                    ))
+                    ), startIndex: blockStart, endExclusive: i)
                     continue
                 }
             }
 
             // Image-only line: `![alt](src)`, `[![alt](src)](link)`, `<img ...>`, or multiple on one line.
             if let images = parseImageOnlyLine(trimmed, nextID: &nextID) {
-                blocks.append(.images(id: allocateID(&nextID), items: images))
+                let blockStart = i
                 i += 1
+                appendBlock(.images(id: allocateID(&nextID), items: images), startIndex: blockStart, endExclusive: i)
                 continue
             }
 
             // Bullet or ordered list.
             if depth < maxNestingDepth, let firstMarker = parseListMarker(line) {
+                let blockStart = i
                 let listResult = parseList(lines, startIndex: i, firstMarker: firstMarker, depth: depth, nextID: &nextID)
-                blocks.append(listResult.block)
                 i = listResult.nextIndex
+                var endExclusive = i
+                while endExclusive > blockStart + 1 && lines[endExclusive - 1].trimmingCharacters(in: .whitespaces).isEmpty {
+                    endExclusive -= 1
+                }
+                appendBlock(listResult.block, startIndex: blockStart, endExclusive: endExclusive)
                 continue
             }
 
             // Paragraph (or Setext heading when followed by === or ---).
+            let blockStart = i
             var paragraphLines: [String] = []
             var setextLevel: Int?
             while i < count {
@@ -347,9 +454,9 @@ struct MarkdownDocument: Equatable, Sendable {
             let joined = joinParagraphLines(paragraphLines)
             if !joined.isEmpty {
                 if let level = setextLevel {
-                    blocks.append(.heading(id: allocateID(&nextID), level: level, text: joined))
+                    appendBlock(.heading(id: allocateID(&nextID), level: level, text: joined), startIndex: blockStart, endExclusive: i)
                 } else {
-                    blocks.append(.paragraph(id: allocateID(&nextID), text: joined))
+                    appendBlock(.paragraph(id: allocateID(&nextID), text: joined), startIndex: blockStart, endExclusive: i)
                 }
             }
         }

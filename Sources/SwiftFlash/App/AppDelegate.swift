@@ -770,6 +770,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ThemeManager.shared.editing.wrap.toggle()
     }
 
+    @objc private func scrollToLineStartAction(_ sender: Any?) {
+        activeWorkspace?.scrollFocusedEditorToLineStart()
+    }
+
     @objc private func editorCommandAction(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? EditorCommand, let ws = activeWorkspace else { return }
         ws.handlers(for: ws.focusedEditorPane)?.performEdit?(command)
@@ -1112,6 +1116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let wrap = makeItem(L10n("editing.wrap"), action: #selector(toggleWrapAction(_:)), key: "z")
         wrap.keyEquivalentModifierMask = [.option]
         viewMenu.addItem(wrap)
+        viewMenu.addItem(NSMenuItem(title: L10n("command.scrollToLineStart"), action: #selector(scrollToLineStartAction(_:)), keyEquivalent: ""))
         viewMenu.addItem(makeItem(L10n("menu.view.zoomIn"), action: #selector(zoomInAction(_:)), key: "="))
         viewMenu.addItem(makeItem(L10n("menu.view.zoomOut"), action: #selector(zoomOutAction(_:)), key: "-"))
         viewMenu.addItem(makeItem(L10n("menu.view.resetZoom"), action: #selector(resetZoomAction(_:)), key: "0"))

@@ -329,6 +329,7 @@ extension WorkspaceState {
         url: URL,
         atLine line: Int? = nil,
         atColumn column: Int? = nil,
+        matchLength: Int? = nil,
         recordHistory: Bool = true,
         targetPane: EditorPane? = nil,
         closed: ClosedFile? = nil
@@ -358,11 +359,17 @@ extension WorkspaceState {
             }
 
             if let line {
+                let effectiveLength = (matchLength ?? 0) > 0 ? matchLength : nil
                 if alreadyShowingInPane {
-                    handlers(for: resolvedPane)?.jumpToLocation?(line, column)
+                    if let jumpToMatch = handlers(for: resolvedPane)?.jumpToMatch {
+                        jumpToMatch(line, column, effectiveLength)
+                    } else {
+                        handlers(for: resolvedPane)?.jumpToLocation?(line, column)
+                    }
                 } else {
                     openTabs[existingIdx].pendingJumpLine = line
                     openTabs[existingIdx].pendingJumpColumn = column
+                    openTabs[existingIdx].pendingJumpLength = effectiveLength
                 }
             }
             syncFindStateAfterTabOrFocusChange()
@@ -403,6 +410,7 @@ extension WorkspaceState {
             var tab = restoredTab(payload)
             tab.pendingJumpLine = line
             tab.pendingJumpColumn = column
+            tab.pendingJumpLength = (matchLength ?? 0) > 0 ? matchLength : nil
             if let closed {
                 tab.isPinned = closed.pinned
                 tabViewStates[tab.id] = closed.state

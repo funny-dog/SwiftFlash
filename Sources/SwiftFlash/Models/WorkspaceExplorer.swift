@@ -83,15 +83,40 @@ extension WorkspaceState {
     }
 
     func revealFile(_ url: URL?, explicit: Bool = true) {
-        guard let url, hasWorkspaceOpen, url.path.hasPrefix(rootURL.path + "/") else {
+        guard let url, hasWorkspaceOpen else {
+            if explicit { statusMessage = L10n("tree.outside") }
+            return
+        }
+        let targetStd = url.standardized
+        let rootStd = rootURL.standardized
+        let targetResolved = targetStd.resolvingSymlinksInPath().standardized
+        let rootResolved = rootStd.resolvingSymlinksInPath().standardized
+        let inStdRoot = targetStd.path.hasPrefix(rootStd.path + "/")
+        let inResolvedRoot = targetResolved.path.hasPrefix(rootResolved.path + "/")
+        guard inStdRoot || inResolvedRoot else {
             if explicit { statusMessage = L10n("tree.outside") }
             return
         }
         if explicit { onEnsureSidebarModeAction?(.explorer) }
+        func matches(_ itemPath: String, _ targetPath: String, _ resolvedItemPath: String) -> Bool {
+            itemPath == targetPath || resolvedItemPath == targetResolved.path
+        }
+        func contains(_ itemPath: String, _ targetPath: String, _ resolvedItemPath: String) -> Bool {
+            itemPath == targetPath
+                || targetPath.hasPrefix(itemPath + "/")
+                || resolvedItemPath == targetResolved.path
+                || targetResolved.path.hasPrefix(resolvedItemPath + "/")
+        }
         var level = rootItems
-        while let item = level.first(where: { url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/") }) {
-            if item.url.path == url.path {
-                explorerSelection = [url]
+        while let item = level.first(where: {
+            let itemStd = $0.url.standardized.path
+            let itemRes = $0.url.resolvingSymlinksInPath().standardized.path
+            return contains(itemStd, targetStd.path, itemRes)
+        }) {
+            let itemStd = item.url.standardized.path
+            let itemRes = item.url.resolvingSymlinksInPath().standardized.path
+            if matches(itemStd, targetStd.path, itemRes) {
+                explorerSelection = [item.url.standardized]
                 revealRequest = UUID()
                 return
             }

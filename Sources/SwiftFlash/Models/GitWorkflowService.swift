@@ -364,7 +364,10 @@ final class GitWorkflowState {
     @ObservationIgnored var comparisonTask: Task<Void, Never>?
     var diffSessionsByKey: [String: GitDiffSessionContext] = [:]
     var lastGitError: String? = nil
+    var lastGitErrorDetail: String? = nil
+    var lastGitErrorCategory: GitErrorCategory? = nil
     var lastGitSuccess: String? = nil
+    var activeRemoteOperationMessage: String? = nil
 
     func reset() {
         stashes = []
@@ -379,7 +382,10 @@ final class GitWorkflowState {
         comparisonTask?.cancel()
         diffSessionsByKey = [:]
         lastGitError = nil
+        lastGitErrorDetail = nil
+        lastGitErrorCategory = nil
         lastGitSuccess = nil
+        activeRemoteOperationMessage = nil
     }
 }
 

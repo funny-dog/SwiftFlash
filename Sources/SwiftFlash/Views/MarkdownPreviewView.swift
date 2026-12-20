@@ -169,10 +169,152 @@ private final class MarkdownImageCache {
     }
 }
 
+// MARK: - Block Frame Tracking & AppKit Scroll Bridge (macOS 14+ Compatible)
+
+private struct MarkdownBlockFramesKey: PreferenceKey {
+    static let defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+@MainActor
+private final class MarkdownScrollController {
+    weak var scrollView: NSScrollView?
+    var onUserScroll: ((CGFloat, CGFloat, CGFloat) -> Void)?
+    var suppressBroadcastUntil: ContinuousClock.Instant?
+    private var lastReportedTopY: CGFloat = -.greatestFiniteMagnitude
+    private var lastBroadcastTime: ContinuousClock.Instant = .now.advanced(by: .seconds(-1))
+
+    private func topDownVisibleY(in scrollView: NSScrollView) -> CGFloat {
+        let visible = scrollView.documentVisibleRect
+        guard let docView = scrollView.documentView else { return max(0, visible.origin.y) }
+        if !docView.isFlipped {
+            return max(0, docView.bounds.height - visible.maxY)
+        }
+        return max(0, visible.origin.y)
+    }
+
+    func handleBoundsChanged() {
+        guard let scrollView else { return }
+        if let until = suppressBroadcastUntil, ContinuousClock.now < until {
+            return
+        }
+        let now = ContinuousClock.now
+        let visibleTop = topDownVisibleY(in: scrollView)
+        if abs(visibleTop - lastReportedTopY) < 2 && now < lastBroadcastTime.advanced(by: .milliseconds(24)) {
+            return
+        }
+        lastReportedTopY = visibleTop
+        lastBroadcastTime = now
+        let contentHeight = scrollView.documentView?.bounds.height ?? 0
+        let viewportHeight = scrollView.documentVisibleRect.height
+        onUserScroll?(visibleTop, contentHeight, viewportHeight)
+    }
+
+    func scroll(toY targetY: CGFloat) {
+        guard let scrollView else { return }
+        suppressBroadcastUntil = ContinuousClock.now.advanced(by: .milliseconds(180))
+        let contentHeight = scrollView.documentView?.bounds.height ?? 0
+        let viewportHeight = scrollView.documentVisibleRect.height
+        let maxY = max(0, contentHeight - viewportHeight)
+        let clampedY = min(maxY, max(0, targetY))
+        lastReportedTopY = clampedY
+        let isFlipped = scrollView.documentView?.isFlipped ?? true
+        let nativeY = isFlipped ? clampedY : max(0, contentHeight - viewportHeight - clampedY)
+        scrollView.contentView.scroll(to: NSPoint(x: scrollView.documentVisibleRect.origin.x, y: nativeY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+}
+
+private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
+    let controller: MarkdownScrollController
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.controller = controller
+        nsView.attachIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: BridgeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var controller: MarkdownScrollController
+        private weak var observedClipView: NSClipView?
+        private var observer: NSObjectProtocol?
+
+        init(controller: MarkdownScrollController) {
+            self.controller = controller
+        }
+
+        func attach(to scrollView: NSScrollView) {
+            controller.scrollView = scrollView
+            let clipView = scrollView.contentView
+            guard observedClipView !== clipView else { return }
+            detach()
+            observedClipView = clipView
+            clipView.postsBoundsChangedNotifications = true
+            observer = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.controller.handleBoundsChanged()
+                }
+            }
+        }
+
+        func detach() {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+                self.observer = nil
+            }
+            observedClipView = nil
+        }
+    }
+
+    final class BridgeView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            attachIfNeeded()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            attachIfNeeded()
+        }
+
+        func attachIfNeeded() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let scrollView = self.enclosingScrollView else { return }
+                self.coordinator?.attach(to: scrollView)
+            }
+        }
+    }
+}
+
 // MARK: - Native Zero-Dependency Markdown Preview View
 
 struct MarkdownPreviewView: View {
     private static let syncParseMaxBytes = 64 * 1024
+    private static let scrollCoordSpace = "markdownPreviewScroll"
 
     @ObservedObject var workspace: WorkspaceState
     let tab: EditorTab
@@ -183,6 +325,14 @@ struct MarkdownPreviewView: View {
     @State private var parseGeneration: Int = 0
     @State private var parseTask: Task<Void, Never>? = nil
     @State private var debounceTask: Task<Void, Never>? = nil
+    @State private var blockFrames: [Int: CGRect] = [:]
+    @State private var scrollController = MarkdownScrollController()
+    @State private var pendingInitialAlign = false
+    @State private var pendingProgrammaticBlockTarget: MarkdownScrollMapper.PreviewTarget? = nil
+
+    private var sourceKey: String {
+        workspace.markdownSourceKeyForTab(tab)
+    }
 
     private var baseFontSize: CGFloat {
         max(12, themeManager.editorFontSize)
@@ -212,35 +362,96 @@ struct MarkdownPreviewView: View {
             previewHeader
                 .layoutPriority(1)
 
-            ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(document.blocks) { block in
-                        MarkdownBlockView(
-                            block: block,
-                            baseFontSize: baseFontSize,
-                            baseDirectory: documentBaseDirectory,
-                            allowedLocalRoot: allowedLocalRoot,
-                            themePalette: themeManager.resolvedColors.palette
-                        )
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(document.blocks) { block in
+                            let span = document.sourceSpan(forBlockID: block.id)
+                            MarkdownBlockView(
+                                block: block,
+                                baseFontSize: baseFontSize,
+                                baseDirectory: documentBaseDirectory,
+                                allowedLocalRoot: allowedLocalRoot,
+                                themePalette: themeManager.resolvedColors.palette
+                            )
+                            .id(block.id)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: MarkdownBlockFramesKey.self,
+                                        value: [block.id: geo.frame(in: .named(Self.scrollCoordSpace))]
+                                    )
+                                }
+                            )
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(
+                                TapGesture().modifiers(.option).onEnded {
+                                    if let line = span?.startLine {
+                                        workspace.jumpToMarkdownSourceLine(line, fromPreviewTabID: tab.id)
+                                    }
+                                }
+                            )
+                            .contextMenu {
+                                if let line = span?.startLine {
+                                    Button(L10n("editor.markdown.jumpToSourceLineFormat", line)) {
+                                        workspace.jumpToMarkdownSourceLine(line, fromPreviewTabID: tab.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .background(MarkdownPreviewScrollBridge(controller: scrollController))
+                    .coordinateSpace(name: Self.scrollCoordSpace)
+                }
+                .onPreferenceChange(MarkdownBlockFramesKey.self) { frames in
+                    blockFrames = frames
+                    if let target = pendingProgrammaticBlockTarget, let rect = frames[target.blockID] {
+                        pendingProgrammaticBlockTarget = nil
+                        let targetY = rect.minY + CGFloat(target.fractionWithinBlock) * max(0, rect.height - 20)
+                        scrollController.scroll(toY: targetY)
                     }
                 }
-                .frame(maxWidth: 780, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 24)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+                .onReceive(workspace.markdownScrollSync) { signal in
+                    guard signal.origin == .editor,
+                          signal.sourceKey == sourceKey,
+                          signal.force || themeManager.editing.markdownPreviewSyncScroll else {
+                        return
+                    }
+                    scrollToSourceLine(signal.line, proxy: proxy)
+                }
+                .onAppear {
+                    configureScrollController()
+                    pendingInitialAlign = true
+                    parseInitial(tab.content)
+                    alignToCurrentSourceIfNeeded(proxy: proxy)
+                }
+                .onChange(of: tab.id) { _, _ in
+                    blockFrames.removeAll()
+                    configureScrollController()
+                    pendingInitialAlign = true
+                    parseInitial(tab.content)
+                    alignToCurrentSourceIfNeeded(proxy: proxy)
+                }
+                .onChange(of: document) { _, _ in
+                    if pendingInitialAlign {
+                        alignToCurrentSourceIfNeeded(proxy: proxy)
+                    }
+                }
+                .onChange(of: themeManager.editing.markdownPreviewSyncScroll) { _, enabled in
+                    if enabled {
+                        alignToCurrentSourceIfNeeded(proxy: proxy)
+                    }
+                }
             }
             .environment(\.openURL, OpenURLAction { url in
                 handleLinkOpen(url)
             })
         }
         .background(themeManager.windowLayoutStyle == .floatingIslands ? Color.clear : Color(nsColor: ZedTheme.background))
-        .onAppear {
-            parseInitial(tab.content)
-        }
-        .onChange(of: tab.id) { _, _ in
-            parseInitial(tab.content)
-        }
         .onChange(of: tab.externalReloadRevision) { _, _ in
             scheduleBackgroundParse(tab.content)
         }
@@ -279,6 +490,36 @@ struct MarkdownPreviewView: View {
 
             Spacer()
 
+            if workspace.isSplitShowingMarkdownPair(sourceKey: sourceKey) {
+                let syncOn = themeManager.editing.markdownPreviewSyncScroll
+                ChromeGhostIconButton(
+                    icon: syncOn ? "arrow.up.arrow.down.circle.fill" : "arrow.up.arrow.down.circle",
+                    iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.05, minimum: 12),
+                    isActive: syncOn,
+                    accentColor: syncOn ? ZedTheme.function : nil,
+                    helpText: L10n(syncOn ? "editor.markdown.syncScrollOnHelp" : "editor.markdown.syncScrollOffHelp")
+                ) {
+                    themeManager.editing.markdownPreviewSyncScroll.toggle()
+                }
+                if !syncOn {
+                    ChromeGhostIconButton(
+                        icon: "scope",
+                        iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.0, minimum: 12),
+                        helpText: L10n("editor.markdown.alignToSourceHelp")
+                    ) {
+                        if let line = workspace.currentMarkdownSourceTopLine(forPreviewTabID: tab.id) {
+                            workspace.markdownScrollSync.send(.init(
+                                sourceKey: sourceKey,
+                                origin: .editor,
+                                line: line,
+                                fractionWithinLine: 0,
+                                force: true
+                            ))
+                        }
+                    }
+                }
+            }
+
             if workspace.isSplitEditorActive {
                 ChromeGhostIconButton(
                     icon: "arrow.up.left.and.arrow.down.right",
@@ -316,6 +557,82 @@ struct MarkdownPreviewView: View {
             } else {
                 ChromeHairline(opacity: 0.45)
             }
+        }
+    }
+
+    // MARK: - Bidirectional Scroll Sync Helpers
+
+    private func configureScrollController() {
+        scrollController.onUserScroll = { visibleTop, contentHeight, viewportHeight in
+            guard themeManager.editing.markdownPreviewSyncScroll,
+                  workspace.isSplitShowingMarkdownPair(sourceKey: sourceKey),
+                  !document.blocks.isEmpty else {
+                return
+            }
+            let targetLine: Int
+            if let hit = findVisibleBlockProgress(at: visibleTop) {
+                targetLine = MarkdownScrollMapper.sourceLine(
+                    forBlockID: hit.blockID,
+                    fractionWithinBlock: hit.fraction,
+                    in: document
+                )
+            } else {
+                let scrollable = max(1, contentHeight - viewportHeight)
+                let fraction = Double(min(1, max(0, visibleTop / scrollable)))
+                targetLine = MarkdownScrollMapper.sourceLine(forScrollFraction: fraction, in: document)
+            }
+            workspace.markdownScrollSync.send(.init(
+                sourceKey: sourceKey,
+                origin: .preview,
+                line: targetLine,
+                fractionWithinLine: 0,
+                force: false
+            ))
+        }
+    }
+
+    private func findVisibleBlockProgress(at visibleTop: CGFloat) -> (blockID: Int, fraction: Double)? {
+        guard !blockFrames.isEmpty else { return nil }
+        let ordered = document.blocks.compactMap { block -> (Int, CGRect)? in
+            guard let frame = blockFrames[block.id] else { return nil }
+            return (block.id, frame)
+        }
+        guard !ordered.isEmpty else { return nil }
+        if let containing = ordered.first(where: { visibleTop >= $0.1.minY && visibleTop <= $0.1.maxY }) {
+            let h = max(1, containing.1.height)
+            let frac = Double(min(1, max(0, (visibleTop - containing.1.minY) / h)))
+            return (containing.0, frac)
+        }
+        if let next = ordered.first(where: { $0.1.minY > visibleTop }) {
+            return (next.0, 0)
+        }
+        if let last = ordered.last {
+            return (last.0, 1)
+        }
+        return nil
+    }
+
+    private func scrollToSourceLine(_ line: Int, proxy: ScrollViewProxy) {
+        guard let target = MarkdownScrollMapper.previewTarget(forSourceLine: line, in: document) else { return }
+        if let rect = blockFrames[target.blockID] {
+            let targetY = rect.minY + CGFloat(target.fractionWithinBlock) * max(0, rect.height - 20)
+            scrollController.scroll(toY: targetY)
+        } else {
+            scrollController.suppressBroadcastUntil = ContinuousClock.now.advanced(by: .milliseconds(220))
+            pendingProgrammaticBlockTarget = target
+            proxy.scrollTo(target.blockID, anchor: .top)
+        }
+    }
+
+    private func alignToCurrentSourceIfNeeded(proxy: ScrollViewProxy) {
+        guard themeManager.editing.markdownPreviewSyncScroll,
+              !document.blocks.isEmpty,
+              let line = workspace.currentMarkdownSourceTopLine(forPreviewTabID: tab.id) else {
+            return
+        }
+        pendingInitialAlign = false
+        DispatchQueue.main.async {
+            scrollToSourceLine(line, proxy: proxy)
         }
     }
 
@@ -876,14 +1193,14 @@ private struct MarkdownImageView: View {
 
     @ViewBuilder
     private func renderedImage(_ image: NSImage) -> some View {
-        let size = displaySize(for: image)
+        let limits = displayLimits(for: image)
         VStack(alignment: .leading, spacing: 4) {
             Image(nsImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(width: size.width, height: size.height, alignment: .leading)
-                .cornerRadius(size.height <= 32 ? 3 : 6)
-            if !item.alt.isEmpty && size.height > 40 {
+                .frame(maxWidth: limits.maxWidth, maxHeight: limits.maxHeight, alignment: .leading)
+                .cornerRadius(limits.isCompact ? 3 : 6)
+            if !item.alt.isEmpty && !limits.isCompact {
                 Text(item.alt)
                     .font(.system(size: max(10.5, baseFontSize - 2)))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
@@ -918,17 +1235,17 @@ private struct MarkdownImageView: View {
         )
     }
 
-    private func displaySize(for image: NSImage) -> CGSize {
+    private func displayLimits(for image: NSImage) -> (maxWidth: CGFloat, maxHeight: CGFloat, isCompact: Bool) {
         let natural = image.size
         guard natural.width > 0 && natural.height > 0 else {
-            return CGSize(width: 120, height: 24)
+            return (120, 24, true)
         }
         let maxW: CGFloat = (item.requestedWidth ?? 0) > 0
-            ? min(720, item.requestedWidth!)
-            : 720
-        let maxH: CGFloat = 460
-        let scale = min(1.0, min(maxW / natural.width, maxH / natural.height))
-        return CGSize(width: natural.width * scale, height: natural.height * scale)
+            ? item.requestedWidth!
+            : natural.width
+        let maxH: CGFloat = min(natural.height, 520)
+        let scaledH = natural.height * min(1.0, min(maxW / natural.width, maxH / natural.height))
+        return (maxW, maxH, scaledH <= 40)
     }
 
     private func loadImage(forKey key: String) async {

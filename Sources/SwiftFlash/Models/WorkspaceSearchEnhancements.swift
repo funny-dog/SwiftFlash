@@ -867,10 +867,12 @@ extension WorkspaceState {
 
     func openSearchMatch(_ match: SearchMatch, inSideSplit: Bool) {
         searchState.selectedMatchID = match.id
+        let matchLen = (match.previewMatchRange?.length ?? 0) > 0 ? match.previewMatchRange?.length : nil
         openFile(
             url: match.url,
             atLine: match.lineNumber,
             atColumn: match.column,
+            matchLength: matchLen,
             recordHistory: true,
             targetPane: inSideSplit ? .secondary : nil
         )

@@ -156,4 +156,109 @@ final class Phase3GitTests: XCTestCase {
         XCTAssertEqual(branches[0].ahead, 1)
         XCTAssertEqual(branches[0].behind, 0)
     }
+
+    func testPorcelainV2ExtractsUpstreamName() {
+        let output = """
+        # branch.oid abcdef1234567890
+        # branch.head feature/ux-polish
+        # branch.upstream origin/feature/ux-polish
+        # branch.ab +2 -1
+        """
+        let parsed = GitService.parsePorcelainV2(output, repoTopLevel: URL(fileURLWithPath: "/tmp/repo"))
+        XCTAssertEqual(parsed.branch, "feature/ux-polish")
+        XCTAssertEqual(parsed.upstream, "origin/feature/ux-polish")
+        XCTAssertTrue(parsed.hasUpstream)
+        XCTAssertEqual(parsed.aheadCount, 2)
+        XCTAssertEqual(parsed.behindCount, 1)
+    }
+
+    func testFormatRemoteURLRedactsCredentials() {
+        XCTAssertEqual(
+            GitService.formatRemoteURLForDisplay("https://user:ghp_secret1234567890abcdef@github.com/org/repo.git"),
+            "github.com/org/repo"
+        )
+        XCTAssertEqual(
+            GitService.formatRemoteURLForDisplay("git@github.com:org/repo.git"),
+            "github.com/org/repo"
+        )
+        XCTAssertEqual(
+            GitService.formatRemoteURLForDisplay("https://github.com/org/repo.git"),
+            "github.com/org/repo"
+        )
+    }
+
+    func testResolvePushTargetInfoLocalBareRepoScenarios() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("SwiftFlashPushTarget-\(UUID().uuidString)")
+        let bare = base.appendingPathComponent("origin.git")
+        let repo = base.appendingPathComponent("work")
+        try fm.createDirectory(at: bare, withIntermediateDirectories: true)
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        func git(_ args: [String], in dir: URL) {
+            let res = GitService.runGit(args, in: dir)
+            XCTAssertEqual(res.exitCode, 0, "git \(args.joined(separator: " ")) failed: \(res.stderr)")
+        }
+
+        git(["init", "--bare", "-b", "main"], in: bare)
+        git(["init", "-b", "main"], in: repo)
+        git(["config", "user.email", "test@swiftflash.local"], in: repo)
+        git(["config", "user.name", "Test User"], in: repo)
+        git(["remote", "add", "origin", bare.path], in: repo)
+
+        let file = repo.appendingPathComponent("README.md")
+        try "hello\n".write(to: file, atomically: true, encoding: .utf8)
+        git(["add", "README.md"], in: repo)
+        git(["commit", "-m", "initial commit"], in: repo)
+        // Push once to local bare temp repo only to establish tracking ref for subsequent offline checks.
+        git(["push", "-u", "origin", "main"], in: repo)
+
+        try "second\n".write(to: file, atomically: true, encoding: .utf8)
+        git(["add", "README.md"], in: repo)
+        git(["commit", "-m", "feat: add second line"], in: repo)
+
+        // Scenario 1: Tracked branch ahead by 1.
+        let trackedRaw = GitService.runGit(["status", "--porcelain=v2", "--branch"], in: repo).stdout
+        let trackedParsed = GitService.parsePorcelainV2(trackedRaw, repoTopLevel: repo)
+        let trackedInfo = GitService.resolvePushTargetInfo(parsed: trackedParsed, in: repo)
+        XCTAssertEqual(trackedInfo.displayTarget, "origin/main")
+        XCTAssertEqual(trackedInfo.remoteName, "origin")
+        XCTAssertEqual(trackedInfo.remoteBranch, "main")
+        XCTAssertFalse(trackedInfo.willSetUpstream)
+        XCTAssertTrue(trackedInfo.canPushDirectly)
+        XCTAssertEqual(trackedInfo.aheadCommits.count, 1)
+        XCTAssertEqual(trackedInfo.aheadCommits.first?.subject, "feat: add second line")
+
+        // Scenario 2: New branch with slash, no upstream yet -> falls back to origin/<branch> with -u.
+        git(["checkout", "-b", "feature/ux-polish"], in: repo)
+        let newBranchRaw = GitService.runGit(["status", "--porcelain=v2", "--branch"], in: repo).stdout
+        let newBranchParsed = GitService.parsePorcelainV2(newBranchRaw, repoTopLevel: repo)
+        let newBranchInfo = GitService.resolvePushTargetInfo(parsed: newBranchParsed, in: repo)
+        XCTAssertEqual(newBranchInfo.displayTarget, "origin/feature/ux-polish")
+        XCTAssertTrue(newBranchInfo.willSetUpstream)
+        XCTAssertTrue(newBranchInfo.canPushDirectly)
+        XCTAssertEqual(newBranchInfo.aheadCommits.count, 1)
+
+        // Scenario 3: Multiple remotes without upstream and no origin -> unavailableReasonKey set.
+        git(["remote", "rename", "origin", "upstream"], in: repo)
+        git(["remote", "add", "mirror", bare.path], in: repo)
+        let multiRemoteInfo = GitService.resolvePushTargetInfo(parsed: newBranchParsed, in: repo)
+        XCTAssertFalse(multiRemoteInfo.canPushDirectly)
+        XCTAssertEqual(multiRemoteInfo.unavailableReasonKey, "git.push.multipleRemotesNoUpstream")
+
+        // Scenario 4: Detached HEAD -> unavailableReasonKey set.
+        git(["checkout", "--detach", "HEAD"], in: repo)
+        let detachedRaw = GitService.runGit(["status", "--porcelain=v2", "--branch"], in: repo).stdout
+        let detachedParsed = GitService.parsePorcelainV2(detachedRaw, repoTopLevel: repo)
+        let detachedInfo = GitService.resolvePushTargetInfo(parsed: detachedParsed, in: repo)
+        XCTAssertTrue(detachedInfo.isDetached)
+        XCTAssertFalse(detachedInfo.canPushDirectly)
+        XCTAssertEqual(detachedInfo.unavailableReasonKey, "git.push.detachedHead")
+
+        // Scenario 5: Split upstream ref with slash in branch name and remote name.
+        let split = GitService.splitUpstreamRef("my-remote/feature/nested/branch", remotes: ["origin", "my-remote"])
+        XCTAssertEqual(split.remoteName, "my-remote")
+        XCTAssertEqual(split.remoteBranch, "feature/nested/branch")
+    }
 }

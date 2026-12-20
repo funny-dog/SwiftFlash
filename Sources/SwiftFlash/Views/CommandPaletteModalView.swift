@@ -34,7 +34,7 @@ struct CommandPaletteModalView: View {
                 if let tab = workspace.focusedTab { workspace.revertFile(tab) }
             },
             PaletteCommand(id: "tab.reopen", title: L10n("tab.reopen"), category: "File", shortcut: "⌘⇧T", icon: "arrow.uturn.backward", keywords: "reopen closed tab") { workspace.reopenClosedFile() },
-            PaletteCommand(id: "tree.reveal", title: L10n("tree.reveal"), category: "File", shortcut: "", icon: "scope", keywords: "reveal in explorer") { workspace.revealFile(workspace.focusedTab?.url) },
+            PaletteCommand(id: "tree.reveal", title: L10n("tree.reveal"), category: "File", shortcut: "", icon: "scope", keywords: "reveal in explorer") { workspace.revealFile(workspace.focusedFileURL) },
             PaletteCommand(
                 id: "file.quickOpen",
                 title: L10n("menu.view.quickOpen"),
@@ -657,6 +657,9 @@ struct CommandPaletteModalView: View {
         ] + [
             PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") {
                 if workspace.projectSettings.wordWrap == nil { themeManager.editing.wrap.toggle() }
+            },
+            PaletteCommand(id: "editor.scrollToLineStart", title: L10n("command.scrollToLineStart"), category: "Editor", shortcut: "", icon: "arrow.left.to.line", keywords: "scroll left edge line start horizontal origin") {
+                workspace.scrollFocusedEditorToLineStart()
             }
         ] + EditorCommand.allCases.map { command in
             PaletteCommand(id: command.key, title: L10n(command.key), category: "Editor", shortcut: "", icon: "textformat", keywords: command.rawValue) {
