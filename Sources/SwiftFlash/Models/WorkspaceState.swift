@@ -300,6 +300,7 @@ final class WorkspaceState: ObservableObject {
         case editor
         case shortcuts
         case typography
+        case updates
         case commitAI
         case languageServers
     }

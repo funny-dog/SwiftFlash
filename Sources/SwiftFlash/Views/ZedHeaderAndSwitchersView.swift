@@ -285,6 +285,8 @@ struct ZedTopHeaderBarView: View {
                     ) {
                         workspace.toggleOverlay(.settings)
                     }
+
+                    TopBarUpdateButton(style: .classic(fontSize: headerFont))
                 }
             }
             .padding(.trailing, 10)

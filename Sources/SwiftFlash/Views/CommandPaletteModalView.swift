@@ -14,6 +14,7 @@ struct PaletteCommand: Identifiable {
 struct CommandPaletteModalView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var autoUpdater = AutoUpdateManager.shared
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @State private var countBox = SwitcherCountBox()
@@ -588,6 +589,17 @@ struct CommandPaletteModalView: View {
                 action: { workspace.openSettings(section: .languageServers) }
             ),
             PaletteCommand(
+                id: "app.checkForUpdates",
+                title: L10n("command.checkForUpdates"),
+                category: "App",
+                shortcut: "",
+                icon: "arrow.triangle.2.circlepath",
+                keywords: "update check version upgrade release",
+                action: {
+                    NSApp.sendAction(#selector(AppDelegate.checkForUpdatesAction(_:)), to: nil, from: nil)
+                }
+            ),
+            PaletteCommand(
                 id: "settings.toggleInvisibles",
                 title: L10n("command.toggleInvisibles"),
                 category: "View",
@@ -654,7 +666,21 @@ struct CommandPaletteModalView: View {
                     UserScriptRunner.openScriptsFolder()
                 }
             )
-        ] + [
+        ] + (autoUpdater.readyRelease.map { release in
+            [
+                PaletteCommand(
+                    id: "app.restartToUpdate",
+                    title: L10n("command.restartToUpdateFormat", release.version),
+                    category: "App",
+                    shortcut: "",
+                    icon: "arrow.triangle.2.circlepath",
+                    keywords: "update upgrade restart install new version",
+                    action: {
+                        AutoUpdateManager.shared.restartAndApplyUpdate()
+                    }
+                )
+            ]
+        } ?? []) + [
             PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") {
                 if workspace.projectSettings.wordWrap == nil { themeManager.editing.wrap.toggle() }
             },

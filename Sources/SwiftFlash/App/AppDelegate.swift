@@ -208,6 +208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var hasFinishedLaunching = false
     private var scriptsMenu: NSMenu?
     private var recentMenu: NSMenu?
+    private var checkForUpdatesMenuItem: NSMenuItem?
+    private var isRestartingPrepared = false
     private var tabMonitor: Any?
 
     var workspaces: [WorkspaceState] { windowControllers.map(\.workspace) }
@@ -319,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !remainingURLs.isEmpty {
             mainController.workspace.openExternalURLs(remainingURLs)
         }
+        AutoUpdateManager.shared.startBackgroundPollingIfEligible()
     }
 
     @discardableResult
@@ -389,7 +392,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             controller.persistWindowGeometry()
             controller.workspace.persistCurrentProjectSession()
         }
+        isRestartingPrepared = true
         return true
+    }
+
+    func cancelPreparedRestart() {
+        isRestartingPrepared = false
     }
 
     private func applyAppThemeAppearance() {
@@ -424,6 +432,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isRestartingPrepared {
+            return .terminateNow
+        }
         for controller in windowControllers {
             if !controller.workspace.confirmTerminationWithUnsavedChanges() {
                 return .terminateCancel
@@ -433,6 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AutoUpdateManager.shared.stopBackgroundPolling()
         if let tabMonitor { NSEvent.removeMonitor(tabMonitor) }
         themeCancellable?.cancel()
         themeCancellable = nil
@@ -740,6 +752,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         activeWorkspace?.toggleOverlay(.settings)
     }
 
+    @objc func checkForUpdatesAction(_ sender: Any?) {
+        let updater = AutoUpdateManager.shared
+        if updater.readyRelease != nil {
+            updater.restartAndApplyUpdate()
+            return
+        }
+        Task { @MainActor [weak self] in
+            await updater.checkForUpdates(userInitiated: true)
+            guard let self else { return }
+            switch updater.state {
+            case .upToDate:
+                let msg = L10n("update.status.upToDateFormat", updater.currentVersionString)
+                if let ws = self.activeWorkspace {
+                    ws.statusMessage = msg
+                } else {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = L10n("command.checkForUpdates")
+                    alert.informativeText = msg
+                    alert.addButton(withTitle: L10n("common.done"))
+                    alert.runModal()
+                }
+            case .readyToRestart(let release):
+                self.activeWorkspace?.statusMessage = L10n("update.status.readyFormat", release.version)
+            case .failed(let errorMessage):
+                let msg = L10n("update.status.failedFormat", errorMessage)
+                if let ws = self.activeWorkspace {
+                    ws.statusMessage = msg
+                } else {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = L10n("command.checkForUpdates")
+                    alert.informativeText = msg
+                    alert.addButton(withTitle: L10n("common.done"))
+                    alert.runModal()
+                }
+            case .idle, .checking, .downloading:
+                break
+            }
+        }
+    }
+
     @objc private func zoomInAction(_ sender: Any?) {
         ThemeManager.shared.increaseFontSize()
     }
@@ -977,8 +1031,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
+        appMenu.delegate = self
         appMenuItem.submenu = appMenu
         appMenu.addItem(withTitle: L10n("menu.app.about"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let updateItem = NSMenuItem(title: L10n("menu.app.checkForUpdates"), action: #selector(checkForUpdatesAction(_:)), keyEquivalent: "")
+        updateItem.target = self
+        appMenu.addItem(updateItem)
+        self.checkForUpdatesMenuItem = updateItem
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(makeItem(L10n("menu.app.settings"), action: #selector(openSettingsAction(_:)), key: ","))
         appMenu.addItem(NSMenuItem.separator())
@@ -1182,6 +1241,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: - Dynamic User Scripts Menu (NSMenuDelegate)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let updateItem = checkForUpdatesMenuItem, menu === updateItem.menu {
+            if let release = AutoUpdateManager.shared.readyRelease {
+                updateItem.title = L10n("menu.app.restartToUpdateFormat", release.version)
+            } else {
+                updateItem.title = L10n("menu.app.checkForUpdates")
+            }
+        }
         if menu === recentMenu {
             menu.removeAllItems()
             for url in activeWorkspace?.recentFiles ?? [] {

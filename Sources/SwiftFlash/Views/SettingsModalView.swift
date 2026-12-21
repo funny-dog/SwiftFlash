@@ -508,6 +508,7 @@ private struct SettingsSidebarItem: View {
     let title: String
     let icon: String
     let isSelected: Bool
+    var showBadgeDot: Bool = false
     let action: () -> Void
 
     @State private var isHovering = false
@@ -525,6 +526,11 @@ private struct SettingsSidebarItem: View {
                     .foregroundColor(Color(nsColor: isSelected ? ZedTheme.primaryText : ZedTheme.secondaryText))
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                if showBadgeDot {
+                    Circle()
+                        .fill(Color(nsColor: ZedTheme.function))
+                        .frame(width: 6, height: 6)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
@@ -556,6 +562,7 @@ struct ThemeAndFontSettingsModalView: View {
     @ObservedObject private var pluginManager = PluginManager.shared
     @ObservedObject private var localizationManager = LocalizationManager.shared
     @ObservedObject private var commitSettings = CommitMessageSettingsStore.shared
+    @ObservedObject private var autoUpdater = AutoUpdateManager.shared
     @State private var escapeMonitor: Any?
     @State private var pendingInstallEntry: RemotePluginEntry?
     @State private var isCloseHovered = false
@@ -571,12 +578,16 @@ struct ThemeAndFontSettingsModalView: View {
     }
 
     private let sidebarGroups: [SidebarGroup] = [
-        SidebarGroup(id: "general", titleKey: "settings.group.general", sections: [.appearance, .editor, .typography, .shortcuts]),
+        SidebarGroup(id: "general", titleKey: "settings.group.general", sections: [.appearance, .editor, .typography, .shortcuts, .updates]),
         SidebarGroup(id: "intelligence", titleKey: "settings.group.intelligence", sections: [.commitAI, .languageServers])
     ]
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+    }
+
+    private var appBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
     }
 
     private func navTitle(for section: WorkspaceState.SettingsSection) -> String {
@@ -585,6 +596,7 @@ struct ThemeAndFontSettingsModalView: View {
         case .shortcuts: return L10n("keys.title")
         case .editor: return L10n("settings.nav.editor")
         case .typography: return L10n("settings.nav.typography")
+        case .updates: return L10n("settings.nav.updates")
         case .commitAI: return L10n("settings.nav.commitAI")
         case .languageServers: return L10n("settings.nav.languageServers")
         }
@@ -596,6 +608,7 @@ struct ThemeAndFontSettingsModalView: View {
         case .shortcuts: return "keyboard"
         case .editor: return "slider.horizontal.3"
         case .typography: return "textformat.size"
+        case .updates: return "arrow.triangle.2.circlepath"
         case .commitAI: return "sparkles"
         case .languageServers: return "server.rack"
         }
@@ -715,7 +728,8 @@ struct ThemeAndFontSettingsModalView: View {
                                     section: section,
                                     title: navTitle(for: section),
                                     icon: navIcon(for: section),
-                                    isSelected: workspace.preferredSettingsSection == section
+                                    isSelected: workspace.preferredSettingsSection == section,
+                                    showBadgeDot: section == .updates && autoUpdater.readyRelease != nil
                                 ) {
                                     workspace.preferredSettingsSection = section
                                 }
@@ -734,9 +748,22 @@ struct ThemeAndFontSettingsModalView: View {
                 .padding(.bottom, 8)
 
             HStack {
-                Text(verbatim: "v\(appVersion)")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                Button {
+                    workspace.preferredSettingsSection = .updates
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(verbatim: "v\(appVersion)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        if autoUpdater.readyRelease != nil {
+                            Circle()
+                                .fill(Color(nsColor: ZedTheme.function))
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .cursor(.pointingHand)
                 Spacer()
                 Text(verbatim: "ESC")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -769,6 +796,8 @@ struct ThemeAndFontSettingsModalView: View {
             editorPage
         case .typography:
             typographyPage
+        case .updates:
+            updatesPage
         case .commitAI:
             commitAIPage
         case .languageServers:
@@ -777,6 +806,159 @@ struct ThemeAndFontSettingsModalView: View {
                 subtitle: L10n("settings.page.languageServers.subtitle")
             ) {
                 LSPSettingsView(workspace: workspace)
+            }
+        }
+    }
+
+    // MARK: - Page: Updates
+
+    private var updatesPage: some View {
+        SettingsPage(
+            title: L10n("settings.nav.updates"),
+            subtitle: L10n("settings.page.updates.subtitle")
+        ) {
+            SettingsSection(L10n("settings.section.updates")) {
+                SettingsCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .center, spacing: 12) {
+                            Image(systemName: autoUpdater.readyRelease != nil ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.seal")
+                                .font(.system(size: 20))
+                                .foregroundColor(Color(nsColor: autoUpdater.readyRelease != nil ? ZedTheme.function : ZedTheme.mutedText))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L10n("update.status.currentVersionFormat", appVersion, appBuild))
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                                Text(updateStatusSubtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Color(nsColor: updateStatusColor))
+                            }
+
+                            Spacer(minLength: 8)
+
+                            updatePrimaryActionButton
+                        }
+
+                        if case .downloading(_, let progress) = autoUpdater.state {
+                            if let progress {
+                                ProgressView(value: min(max(progress, 0), 1))
+                                    .progressViewStyle(.linear)
+                            } else {
+                                ProgressView()
+                                    .progressViewStyle(.linear)
+                            }
+                        }
+
+                        if let release = autoUpdater.readyRelease {
+                            SettingsDivider()
+                            VStack(alignment: .leading, spacing: 8) {
+                                let notes = release.releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !notes.isEmpty {
+                                    Text(notes)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                                        .lineLimit(8)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                HStack {
+                                    Spacer()
+                                    SettingsSmallActionButton(
+                                        title: L10n("update.viewReleaseNotes"),
+                                        systemImage: "arrow.up.right.square"
+                                    ) {
+                                        autoUpdater.openReleaseNotes()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+
+            SettingsSection(L10n("settings.nav.updates")) {
+                SettingsCard {
+                    SettingsRow(
+                        L10n("settings.updates.autoCheck"),
+                        subtitle: L10n("settings.updates.autoCheckDesc")
+                    ) {
+                        SettingsSwitch(
+                            label: L10n("settings.updates.autoCheck"),
+                            isOn: $autoUpdater.automaticallyCheckForUpdates
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var updateStatusSubtitle: String {
+        switch autoUpdater.state {
+        case .idle:
+            if let checked = autoUpdater.lastCheckedAt {
+                return DateFormatter.localizedString(from: checked, dateStyle: .short, timeStyle: .short)
+            }
+            return L10n("update.status.upToDateFormat", appVersion)
+        case .checking:
+            return L10n("update.checking")
+        case .downloading(let version, let progress):
+            if let progress {
+                let pct = Int((min(max(progress, 0), 1) * 100).rounded())
+                return L10n("update.downloadingPercentFormat", version, pct)
+            }
+            return L10n("update.downloadingShortFormat", version)
+        case .readyToRestart(let release):
+            return L10n("update.status.readyFormat", release.version)
+        case .upToDate:
+            return L10n("update.status.upToDateFormat", appVersion)
+        case .failed(let message):
+            return L10n("update.status.failedFormat", message)
+        }
+    }
+
+    private var updateStatusColor: NSColor {
+        switch autoUpdater.state {
+        case .readyToRestart:
+            return ZedTheme.function
+        case .failed:
+            return ZedTheme.attribute
+        default:
+            return ZedTheme.mutedText
+        }
+    }
+
+    @ViewBuilder
+    private var updatePrimaryActionButton: some View {
+        switch autoUpdater.state {
+        case .readyToRestart:
+            SettingsSmallActionButton(
+                title: L10n("update.restartToUpdate"),
+                systemImage: "arrow.triangle.2.circlepath",
+                isPrimary: true
+            ) {
+                autoUpdater.restartAndApplyUpdate()
+            }
+        case .checking:
+            SettingsSmallActionButton(
+                title: L10n("update.checking"),
+                systemImage: nil
+            ) {}
+            .disabled(true)
+        case .downloading(let version, _):
+            SettingsSmallActionButton(
+                title: L10n("update.downloadingShortFormat", version),
+                systemImage: nil
+            ) {}
+            .disabled(true)
+        default:
+            SettingsSmallActionButton(
+                title: L10n("update.checkNow"),
+                systemImage: "arrow.triangle.2.circlepath",
+                isPrimary: true
+            ) {
+                Task {
+                    await autoUpdater.checkForUpdates(userInitiated: true)
+                }
             }
         }
     }

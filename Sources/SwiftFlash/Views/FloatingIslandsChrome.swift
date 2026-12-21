@@ -1196,6 +1196,10 @@ struct FloatingTopHeaderBarView: View {
             ) {
                 workspace.toggleOverlay(.settings)
             }
+
+            TopBarUpdateButton(
+                style: .floatingIslands(height: headerCapsuleHeight, fontSize: headerFontSize)
+            )
         }
     }
 }
