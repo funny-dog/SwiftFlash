@@ -16,19 +16,14 @@ case "${1:-all}" in
     ;;
 esac
 
-SPM_FLAGS=()
-if [ -f "Package.resolved" ]; then
-  SPM_FLAGS+=(--only-use-versions-from-resolved-file)
-fi
-
 run_tests() {
   echo "=== [CI] 1. 运行单元测试 (swift test) ==="
-  swift test "${SPM_FLAGS[@]}"
+  swift test
 }
 
 run_release_build() {
   echo "=== [CI] 2. 编译 Release 版本 (swift build -c release) ==="
-  swift build -c release "${SPM_FLAGS[@]}"
+  swift build -c release
 }
 
 run_static_checks() {
