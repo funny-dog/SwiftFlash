@@ -107,6 +107,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码 Git 时间戳（启用增量编译）
+        run: bash scripts/restore-git-mtime.sh
       - name: 工具链版本
         id: swift
         run: |
@@ -133,6 +137,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 还原源码 Git 时间戳（启用增量编译）
+        run: bash scripts/restore-git-mtime.sh
       - name: 工具链版本
         id: swift
         run: |
