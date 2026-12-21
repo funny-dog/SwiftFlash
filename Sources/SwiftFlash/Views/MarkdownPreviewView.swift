@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Darwin
 import SwiftUI
 
@@ -593,20 +592,24 @@ struct MarkdownPreviewView: View {
 
     private func findVisibleBlockProgress(at visibleTop: CGFloat) -> (blockID: Int, fraction: Double)? {
         guard !blockFrames.isEmpty else { return nil }
-        let ordered = document.blocks.compactMap { block -> (Int, CGRect)? in
-            guard let frame = blockFrames[block.id] else { return nil }
-            return (block.id, frame)
+        var firstAfter: (Int, CGRect)?
+        var lastSeen: (Int, CGRect)?
+        for block in document.blocks {
+            guard let frame = blockFrames[block.id] else { continue }
+            if visibleTop >= frame.minY && visibleTop <= frame.maxY {
+                let h = max(1, frame.height)
+                let frac = Double(min(1, max(0, (visibleTop - frame.minY) / h)))
+                return (block.id, frac)
+            }
+            if firstAfter == nil && frame.minY > visibleTop {
+                firstAfter = (block.id, frame)
+            }
+            lastSeen = (block.id, frame)
         }
-        guard !ordered.isEmpty else { return nil }
-        if let containing = ordered.first(where: { visibleTop >= $0.1.minY && visibleTop <= $0.1.maxY }) {
-            let h = max(1, containing.1.height)
-            let frac = Double(min(1, max(0, (visibleTop - containing.1.minY) / h)))
-            return (containing.0, frac)
-        }
-        if let next = ordered.first(where: { $0.1.minY > visibleTop }) {
+        if let next = firstAfter {
             return (next.0, 0)
         }
-        if let last = ordered.last {
+        if let last = lastSeen {
             return (last.0, 1)
         }
         return nil
@@ -725,8 +728,7 @@ private struct MarkdownBlockView: View {
                 MarkdownMermaidBlockView(
                     language: language,
                     code: code,
-                    fontSize: max(11, baseFontSize - 1),
-                    palette: themePalette
+                    fontSize: max(11, baseFontSize - 1)
                 )
             } else {
                 MarkdownCodeBlockView(

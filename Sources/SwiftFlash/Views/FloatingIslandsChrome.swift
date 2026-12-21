@@ -136,14 +136,6 @@ enum IslandGlassPalette {
         ZedTheme.cursor.withAlphaComponent(ZedTheme.isDark ? 0.26 : 0.16)
     }
 
-    static var aiAccentTint: NSColor {
-        ZedTheme.typeName
-    }
-
-    static var aiAccentSoftFill: NSColor {
-        ZedTheme.typeName.withAlphaComponent(ZedTheme.isDark ? 0.22 : 0.16)
-    }
-
     static var shadowColor: NSColor {
         NSColor.black.withAlphaComponent(ZedTheme.isDark ? 0.42 : 0.16)
     }

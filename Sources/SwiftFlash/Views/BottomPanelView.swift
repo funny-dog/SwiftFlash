@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import SwiftUI
 
 enum BottomPanelTab: String, CaseIterable, Sendable {
@@ -16,12 +15,10 @@ struct BottomPanelView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var showOutputSearch = false
     @State private var isUserScrolledUp = false
-    @State private var elapsedTick: Date = Date()
     @State private var problemScope: ProblemScopeFilter = .workspace
     @State private var problemSeverity: ProblemSeverityFilter = .all
     @State private var problemKeyword: String = ""
     @State private var selectedReferenceIndex: Int = 0
-    private let elapsedTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     private var consoleFont: Font {
         themeManager.editorSwiftUIFont(size: max(11, themeManager.editorFontSize - 1))
@@ -242,10 +239,12 @@ struct BottomPanelView: View {
                     .scaleEffect(0.5)
                     .frame(width: 12, height: 12)
                 if let start = taskRunner.activeTaskStartTime {
-                    let secs = max(0, elapsedTick.timeIntervalSince(start))
-                    Text(String(format: "%.1fs", secs))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    TimelineView(.periodic(from: start, by: 0.5)) { context in
+                        let secs = max(0, context.date.timeIntervalSince(start))
+                        Text(String(format: "%.1fs", secs))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
                 }
                 quickChip(L10n("runner.stop"), color: ZedTheme.attribute) {
                     taskRunner.stop()
@@ -280,11 +279,6 @@ struct BottomPanelView: View {
             }
             ChromeGhostIconButton(icon: "trash", iconSize: iconSz, helpText: L10n("runner.clearHelp")) {
                 taskRunner.clear()
-            }
-        }
-        .onReceive(elapsedTimer) { now in
-            if taskRunner.isRunning {
-                elapsedTick = now
             }
         }
     }

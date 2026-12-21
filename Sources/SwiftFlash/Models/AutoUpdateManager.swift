@@ -186,22 +186,6 @@ protocol AutoUpdateTransport: Sendable {
 }
 
 final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
-    private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        nonisolated func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            if request.url?.scheme?.lowercased() == "https" {
-                completionHandler(request)
-            } else {
-                completionHandler(nil)
-            }
-        }
-    }
-
     private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         private let destinationURL: URL
         private let maxBytes: Int64
@@ -225,21 +209,19 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
         }
 
         func attachContinuation(_ cont: CheckedContinuation<Void, Error>) {
-            lock.lock()
-            self.continuation = cont
-            lock.unlock()
+            lock.withLock {
+                self.continuation = cont
+            }
         }
 
         private func resumeOnce(_ result: Result<Void, Error>) {
-            lock.lock()
-            guard !hasResumed else {
-                lock.unlock()
-                return
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard !hasResumed else { return nil }
+                hasResumed = true
+                let pending = continuation
+                continuation = nil
+                return pending
             }
-            hasResumed = true
-            let cont = continuation
-            continuation = nil
-            lock.unlock()
             switch result {
             case .success:
                 cont?.resume()
@@ -249,19 +231,19 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
         }
 
         private func recordDeferredError(_ error: Error) {
-            lock.lock()
-            if deferredError == nil {
-                deferredError = error
+            lock.withLock {
+                if deferredError == nil {
+                    deferredError = error
+                }
             }
-            lock.unlock()
         }
 
         private func takeDeferredError() -> Error? {
-            lock.lock()
-            defer { lock.unlock() }
-            let err = deferredError
-            deferredError = nil
-            return err
+            lock.withLock {
+                let err = deferredError
+                deferredError = nil
+                return err
+            }
         }
 
         func urlSession(
@@ -294,16 +276,14 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
             guard totalBytesExpectedToWrite > 0 else { return }
             let fraction = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
             let now = ProcessInfo.processInfo.systemUptime
-            let shouldReport: Bool
-            lock.lock()
-            if fraction >= 1.0 || (fraction - lastReportedFraction >= 0.05) || (now - lastReportTime >= 0.15) {
-                lastReportedFraction = fraction
-                lastReportTime = now
-                shouldReport = true
-            } else {
-                shouldReport = false
+            let shouldReport: Bool = lock.withLock {
+                if fraction >= 1.0 || (fraction - lastReportedFraction >= 0.05) || (now - lastReportTime >= 0.15) {
+                    lastReportedFraction = fraction
+                    lastReportTime = now
+                    return true
+                }
+                return false
             }
-            lock.unlock()
             if shouldReport {
                 onProgress(fraction)
             }
@@ -337,9 +317,9 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
                     return
                 }
                 try fm.moveItem(at: location, to: destinationURL)
-                lock.lock()
-                movedFile = true
-                lock.unlock()
+                lock.withLock {
+                    movedFile = true
+                }
             } catch {
                 recordDeferredError(error)
             }
@@ -360,9 +340,7 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
                 }
                 return
             }
-            lock.lock()
-            let didMove = movedFile
-            lock.unlock()
+            let didMove = lock.withLock { movedFile }
             if didMove {
                 onProgress(1.0)
                 resumeOnce(.success(()))
@@ -372,7 +350,13 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
         }
     }
 
-    func fetchLatestRelease(url: URL, etag: String?, userAgent: String) async throws -> ReleaseFetchResult {
+    private func fetchHTTPData(
+        url: URL,
+        etag: String?,
+        accept: String?,
+        userAgent: String,
+        nonHTTPErrorDetail: String
+    ) async throws -> (statusCode: Int, data: Data, etag: String?) {
         guard AutoUpdateManager.isAllowedHTTPSURL(url) else {
             throw AutoUpdateError.invalidURL(url.absoluteString)
         }
@@ -383,7 +367,9 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        if let accept, !accept.isEmpty {
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+        }
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let etag, !etag.isEmpty {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
@@ -391,44 +377,43 @@ final class URLSessionAutoUpdateTransport: AutoUpdateTransport, Sendable {
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
-            throw AutoUpdateError.invalidReleasePayload("Non-HTTP response")
-        }
-        if http.statusCode == 304 {
-            return .notModified
+            throw AutoUpdateError.invalidReleasePayload(nonHTTPErrorDetail)
         }
         if http.statusCode == 403 || http.statusCode == 429 {
             throw AutoUpdateError.rateLimited
         }
-        guard (200...299).contains(http.statusCode) else {
-            throw AutoUpdateError.httpStatus(http.statusCode)
+        return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    func fetchLatestRelease(url: URL, etag: String?, userAgent: String) async throws -> ReleaseFetchResult {
+        let response = try await fetchHTTPData(
+            url: url,
+            etag: etag,
+            accept: "application/vnd.github+json",
+            userAgent: userAgent,
+            nonHTTPErrorDetail: "Non-HTTP response"
+        )
+        if response.statusCode == 304 {
+            return .notModified
         }
-        let newETag = http.value(forHTTPHeaderField: "ETag")
-        return .fetched(data: data, etag: newETag)
+        guard (200...299).contains(response.statusCode) else {
+            throw AutoUpdateError.httpStatus(response.statusCode)
+        }
+        return .fetched(data: response.data, etag: response.etag)
     }
 
     func fetchText(url: URL, userAgent: String) async throws -> String {
-        guard AutoUpdateManager.isAllowedHTTPSURL(url) else {
-            throw AutoUpdateError.invalidURL(url.absoluteString)
+        let response = try await fetchHTTPData(
+            url: url,
+            etag: nil,
+            accept: nil,
+            userAgent: userAgent,
+            nonHTTPErrorDetail: "Non-HTTP checksum response"
+        )
+        guard (200...299).contains(response.statusCode) else {
+            throw AutoUpdateError.httpStatus(response.statusCode)
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: config, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AutoUpdateError.invalidReleasePayload("Non-HTTP checksum response")
-        }
-        if http.statusCode == 403 || http.statusCode == 429 {
-            throw AutoUpdateError.rateLimited
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw AutoUpdateError.httpStatus(http.statusCode)
-        }
-        guard data.count <= 16_384, let text = String(data: data, encoding: .utf8) else {
+        guard response.data.count <= 16_384, let text = String(data: response.data, encoding: .utf8) else {
             throw AutoUpdateError.missingChecksum
         }
         return text
@@ -524,7 +509,6 @@ final class AutoUpdateManager: ObservableObject {
     private let alertPresenter: (@MainActor (_ title: String, _ message: String, _ releaseURL: URL?, _ revealURL: URL?) -> Void)?
 
     private var pollingTask: Task<Void, Never>?
-    private var activeCheckTask: Task<Void, Never>?
     private var lastETag: String?
     private var lastReleasePayload: Data?
     private var dismissedVersion: String?
@@ -643,7 +627,11 @@ final class AutoUpdateManager: ObservableObject {
     // MARK: - Polling Lifecycle
 
     func startBackgroundPollingIfEligible() {
-        cleanupStaleStagedUpdates()
+        let updatesRoot = updatesRootDirectory
+        let currentVer = currentVersion
+        Task.detached(priority: .utility) {
+            Self.cleanupStaleStagedUpdates(in: updatesRoot, currentVersion: currentVer)
+        }
         guard pollingTask == nil else { return }
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         guard currentAppBundleURL.pathExtension == "app" else { return }
@@ -674,26 +662,20 @@ final class AutoUpdateManager: ObservableObject {
     func stopBackgroundPolling() {
         pollingTask?.cancel()
         pollingTask = nil
-        activeCheckTask?.cancel()
-        activeCheckTask = nil
     }
 
     // MARK: - Update Check & Download Flow
 
     func checkForUpdates(userInitiated: Bool) async {
-        if case .checking = state {
+        switch state {
+        case .checking, .downloading:
             if userInitiated {
                 isManualCheckActive = true
                 isBannerDismissedForSession = false
             }
             return
-        }
-        if case .downloading = state {
-            if userInitiated {
-                isManualCheckActive = true
-                isBannerDismissedForSession = false
-            }
-            return
+        default:
+            break
         }
 
         let previousReadyRelease = readyRelease
@@ -763,13 +745,18 @@ final class AutoUpdateManager: ObservableObject {
             }
 
             // Skip re-download if this exact verified release is already staged on disk.
-            if Self.hasValidStagedUpdate(
-                for: release,
-                updatesRoot: updatesRoot,
-                expectedBundleID: Self.expectedBundleIdentifier,
-                currentAppURL: currentAppURL,
-                verifyBundle: verifier
-            ) {
+            // Run off the main actor so lipo/codesign subprocess checks never block UI.
+            let hasValidStaged = await Task.detached(priority: .utility) {
+                Self.hasValidStagedUpdate(
+                    for: release,
+                    updatesRoot: updatesRoot,
+                    expectedBundleID: Self.expectedBundleIdentifier,
+                    currentAppURL: currentAppURL,
+                    verifyBundle: verifier
+                )
+            }.value
+            if Task.isCancelled { return }
+            if hasValidStaged {
                 if dismissedVersion != release.version {
                     isBannerDismissedForSession = false
                 }
@@ -867,39 +854,29 @@ final class AutoUpdateManager: ObservableObject {
             return
         }
 
-        let installability = installabilityChecker(currentAppBundleURL)
         let targetAppURL: URL
-        switch installability {
+        let unavailableMessage: String?
+        switch installabilityChecker(currentAppBundleURL) {
         case .canReplaceInPlace(let resolvedTarget):
             targetAppURL = resolvedTarget
+            unavailableMessage = nil
         case .notAnAppBundle:
-            presentAlert(
-                title: L10n("update.alert.cannotReplaceTitle"),
-                message: L10n("update.alert.notAppBundle"),
-                releaseURL: release.htmlURL,
-                revealURL: stagedApp
-            )
-            return
+            targetAppURL = currentAppBundleURL
+            unavailableMessage = L10n("update.alert.notAppBundle")
         case .appTranslocated:
-            presentAlert(
-                title: L10n("update.alert.cannotReplaceTitle"),
-                message: L10n("update.alert.appTranslocated"),
-                releaseURL: release.htmlURL,
-                revealURL: stagedApp
-            )
-            return
+            targetAppURL = currentAppBundleURL
+            unavailableMessage = L10n("update.alert.appTranslocated")
         case .readOnlyVolume:
-            presentAlert(
-                title: L10n("update.alert.cannotReplaceTitle"),
-                message: L10n("update.alert.readOnlyVolume"),
-                releaseURL: release.htmlURL,
-                revealURL: stagedApp
-            )
-            return
+            targetAppURL = currentAppBundleURL
+            unavailableMessage = L10n("update.alert.readOnlyVolume")
         case .notWritable(let path):
+            targetAppURL = currentAppBundleURL
+            unavailableMessage = L10n("update.alert.notWritableFormat", path)
+        }
+        if let unavailableMessage {
             presentAlert(
                 title: L10n("update.alert.cannotReplaceTitle"),
-                message: L10n("update.alert.notWritableFormat", path),
+                message: unavailableMessage,
                 releaseURL: release.htmlURL,
                 revealURL: stagedApp
             )
@@ -970,18 +947,21 @@ final class AutoUpdateManager: ObservableObject {
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = message
+
+        var actions: [() -> Void] = [{}]
         alert.addButton(withTitle: L10n("common.cancel"))
-        if releaseURL != nil {
+        if let releaseURL {
             alert.addButton(withTitle: L10n("update.alert.openReleasePage"))
+            actions.append { NSWorkspace.shared.open(releaseURL) }
         }
-        if revealURL != nil {
+        if let revealURL {
             alert.addButton(withTitle: L10n("update.alert.revealUpdate"))
+            actions.append { NSWorkspace.shared.activateFileViewerSelecting([revealURL]) }
         }
         let response = alert.runModal()
-        if response == .alertSecondButtonReturn, let releaseURL {
-            NSWorkspace.shared.open(releaseURL)
-        } else if response == .alertThirdButtonReturn, let revealURL {
-            NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+        let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        if actions.indices.contains(index) {
+            actions[index]()
         }
     }
 
@@ -996,8 +976,12 @@ final class AutoUpdateManager: ObservableObject {
     }
 
     func cleanupStaleStagedUpdates() {
+        Self.cleanupStaleStagedUpdates(in: updatesRootDirectory, currentVersion: currentVersion)
+    }
+
+    nonisolated static func cleanupStaleStagedUpdates(in updatesRoot: URL, currentVersion: SemanticVersion) {
         let fm = FileManager.default
-        let base = Self.stagedBaseDirectory(updatesRoot: updatesRootDirectory)
+        let base = stagedBaseDirectory(updatesRoot: updatesRoot)
         guard let children = try? fm.contentsOfDirectory(
             at: base,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -1006,11 +990,8 @@ final class AutoUpdateManager: ObservableObject {
             return
         }
         for child in children {
-            let name = child.lastPathComponent
-            if let version = SemanticVersion(parsing: name) {
-                if version <= currentVersion {
-                    try? fm.removeItem(at: child)
-                }
+            if let version = SemanticVersion(parsing: child.lastPathComponent), version <= currentVersion {
+                try? fm.removeItem(at: child)
             }
         }
     }
@@ -1161,35 +1142,17 @@ final class AutoUpdateManager: ObservableObject {
     }
 
     nonisolated static func validateZipArchiveBeforeExtraction(zipURL: URL) throws {
-        // Inspect archive entries using Python's stdlib zipfile to reject path traversal and zip bombs before ditto runs.
-        // Note: internal macOS bundle symlinks are allowed in the zip; escaping symlinks are rejected right after extraction.
-        let script = """
-        import sys, zipfile
-        path, max_files, max_bytes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-        with zipfile.ZipFile(path) as zf:
-            infos = zf.infolist()
-            if len(infos) > max_files:
-                print("Too many archive entries", file=sys.stderr)
-                sys.exit(2)
-            total = 0
-            for info in infos:
-                name = info.filename
-                if name.startswith("/") or "\\\\" in name or ".." in name.split("/"):
-                    print(f"Unsafe entry path: {name}", file=sys.stderr)
-                    sys.exit(3)
-                total += info.file_size
-                if total > max_bytes:
-                    print("Archive uncompressed size exceeds limit", file=sys.stderr)
-                    sys.exit(5)
-        """
-        let res = ProcessRunner.run(
-            executablePath: "/usr/bin/python3",
-            arguments: ["-c", script, zipURL.path, "\(maxExtractedFiles)", "\(maxExtractedBytes)"],
-            timeoutSeconds: 30
-        )
-        guard res.exitCode == 0 else {
-            let reason = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AutoUpdateError.unsafeArchive(reason.isEmpty ? "Archive validation failed" : reason)
+        // Internal macOS bundle symlinks are allowed in the zip; escaping symlinks are rejected right after extraction.
+        do {
+            try ZipArchiveValidator.validate(
+                zipURL: zipURL,
+                maxFiles: maxExtractedFiles,
+                maxBytes: maxExtractedBytes,
+                disallowSymlinks: false,
+                timeoutSeconds: 30
+            )
+        } catch let error as ZipArchiveValidationError {
+            throw AutoUpdateError.unsafeArchive(error.localizedDescription)
         }
     }
 

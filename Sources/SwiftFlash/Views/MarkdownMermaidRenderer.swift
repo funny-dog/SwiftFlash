@@ -123,8 +123,7 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
     private var nextRequestID = 1
     private var pendingJobs: [RenderJob] = []
     private var isProcessingQueue = false
-    private var cachedScriptSource: String?
-    private var didAttemptLoadScript = false
+    private var didFailLoadScript = false
 
     private override init() {
         super.init()
@@ -315,11 +314,10 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
         if webView != nil && isPageLoaded {
             return true
         }
-        guard let scriptSource = loadBundledScript() else {
-            return false
-        }
-
         if webView == nil {
+            guard let scriptSource = loadBundledScript() else {
+                return false
+            }
             let contentController = WKUserContentController()
             let mermaidScript = WKUserScript(
                 source: scriptSource,
@@ -372,19 +370,13 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
     }
 
     private func loadBundledScript() -> String? {
-        if let cachedScriptSource {
-            return cachedScriptSource
-        }
-        if didAttemptLoadScript {
-            return nil
-        }
-        didAttemptLoadScript = true
+        guard !didFailLoadScript else { return nil }
         guard let url = Self.bundledMermaidScriptURL(),
               let data = try? Data(contentsOf: url),
               let source = String(data: data, encoding: .utf8) else {
+            didFailLoadScript = true
             return nil
         }
-        cachedScriptSource = source
         return source
     }
 
@@ -579,7 +571,6 @@ struct MarkdownMermaidBlockView: View {
     let language: String?
     let code: String
     let fontSize: CGFloat
-    let palette: ThemePalette
 
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var renderedImage: NSImage? = nil

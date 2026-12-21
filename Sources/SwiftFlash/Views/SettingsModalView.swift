@@ -583,11 +583,11 @@ struct ThemeAndFontSettingsModalView: View {
     ]
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        autoUpdater.currentVersionString
     }
 
     private var appBuild: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        autoUpdater.currentBuildString
     }
 
     private func navTitle(for section: WorkspaceState.SettingsSection) -> String {

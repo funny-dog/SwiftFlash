@@ -603,6 +603,8 @@ extension GitService {
         return parseCommitFiles(res.stdout)
     }
 
+    private static let diffHunkHeaderRegex = try! NSRegularExpression(pattern: #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+
     static func parseSideBySideDiff(_ unifiedDiff: String, relativePath: String? = nil) -> GitParsedDiffDocument {
         let lines = unifiedDiff.components(separatedBy: "\n")
         let isBinary = lines.contains { $0 == "GIT binary patch" || ($0.hasPrefix("Binary files ") && $0.hasSuffix(" differ")) }
@@ -622,7 +624,7 @@ extension GitService {
 
         var isTruncated = lines.count > maxStructuredDiffLines || unifiedDiff.utf8.count > maxDiffOutputBytes
         let cappedLines = lines.prefix(maxStructuredDiffLines)
-        let headerRegex = try! NSRegularExpression(pattern: #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+        let headerRegex = Self.diffHunkHeaderRegex
 
         var rows: [GitSideBySideRow] = []
         var hunkIndices: [Int] = []

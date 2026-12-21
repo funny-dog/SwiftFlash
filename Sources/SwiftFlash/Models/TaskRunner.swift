@@ -113,6 +113,13 @@ enum ProjectTaskDetector {
 
     /// Detects XCTest (`func test...` inside an `XCTestCase` class) and Swift Testing (`@Test func ...`)
     /// functions along with their 0-based line numbers for Gutter run icons & Command Palette execution.
+    private static let swiftTypeDeclRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(?:class|struct|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\b(.*)$"#
+    )
+    private static let swiftFuncDeclRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|static|class|override|nonisolated|mutating)\s+)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#
+    )
+
     static func detectSwiftTests(in content: String, symbols: [LSPDocumentSymbol] = []) -> [SwiftTestTargetDescriptor] {
         _ = symbols
         let lines = content.components(separatedBy: "\n")
@@ -124,12 +131,8 @@ enum ProjectTaskDetector {
             let entryDepth: Int
         }
 
-        let typeDeclRegex = try? NSRegularExpression(
-            pattern: #"^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect)\s+)*(?:class|struct|actor)\s+([A-Za-z_][A-Za-z0-9_]*)\b(.*)$"#
-        )
-        let funcDeclRegex = try? NSRegularExpression(
-            pattern: #"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*(?:(?:public|internal|private|fileprivate|open|static|class|override|nonisolated|mutating)\s+)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#
-        )
+        let typeDeclRegex: NSRegularExpression? = Self.swiftTypeDeclRegex
+        let funcDeclRegex: NSRegularExpression? = Self.swiftFuncDeclRegex
 
         var braceDepth = 0
         var scopeStack: [TypeScope] = []
