@@ -9,20 +9,26 @@ case "${1:-all}" in
   all|--all) MODE="all" ;;
   --test-only) MODE="test" ;;
   --release-only) MODE="release" ;;
+  --static-only) MODE="static" ;;
   *)
-    echo "用法：bash scripts/ci.sh [--all | --test-only | --release-only]" >&2
+    echo "用法：bash scripts/ci.sh [--all | --test-only | --release-only | --static-only]" >&2
     exit 1
     ;;
 esac
 
+SPM_FLAGS=()
+if [ -f "Package.resolved" ]; then
+  SPM_FLAGS+=(--only-use-versions-from-resolved-file)
+fi
+
 run_tests() {
   echo "=== [CI] 1. 运行单元测试 (swift test) ==="
-  swift test
+  swift test "${SPM_FLAGS[@]}"
 }
 
 run_release_build() {
   echo "=== [CI] 2. 编译 Release 版本 (swift build -c release) ==="
-  swift build -c release
+  swift build -c release "${SPM_FLAGS[@]}"
 }
 
 run_static_checks() {
@@ -88,5 +94,8 @@ case "$MODE" in
     ;;
   release)
     run_release_build
+    ;;
+  static)
+    run_static_checks
     ;;
 esac
