@@ -82,7 +82,8 @@ private final class MermaidScriptMessageProxy: NSObject, WKScriptMessageHandler 
 
 @MainActor
 final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
-    enum RenderResult {
+    // MarkdownMermaidRenderer is strictly @MainActor-isolated; NSImage only crosses the continuation within the main actor.
+    enum RenderResult: @unchecked Sendable {
         case success(NSImage)
         case failure(String)
     }
@@ -101,7 +102,7 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
         let continuation: CheckedContinuation<RenderResult, Never>
     }
 
-    private struct BridgeOutcome {
+    private struct BridgeOutcome: Sendable {
         let ok: Bool
         let width: CGFloat
         let height: CGFloat
@@ -225,7 +226,7 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
         config.afterScreenUpdates = true
 
         do {
-            let image = try await takeSnapshot(webView: webView, configuration: config)
+            let image = try await webView.takeSnapshot(configuration: config)
             return .success(image)
         } catch {
             return .failure(error.localizedDescription)
@@ -285,27 +286,6 @@ final class MarkdownMermaidRenderer: NSObject, WKNavigationDelegate {
                 error: error
             )
         )
-    }
-
-    private func takeSnapshot(
-        webView: WKWebView,
-        configuration: WKSnapshotConfiguration
-    ) async throws -> NSImage {
-        try await withCheckedThrowingContinuation { continuation in
-            webView.takeSnapshot(with: configuration) { image, error in
-                if let image {
-                    continuation.resume(returning: image)
-                } else {
-                    continuation.resume(
-                        throwing: error ?? NSError(
-                            domain: "dev.swiftflash.mermaid",
-                            code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: "Snapshot returned empty image"]
-                        )
-                    )
-                }
-            }
-        }
     }
 
     // MARK: - Sandboxed Offscreen WebView Bootstrap
