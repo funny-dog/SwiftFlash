@@ -23,7 +23,7 @@ struct CommandPaletteModalView: View {
     @FocusState private var isInputFocused: Bool
 
     private var allCommands: [PaletteCommand] {
-        [
+        var commands: [PaletteCommand] = [
             PaletteCommand(id: "file.compare", title: L10n("compare.title"), category: "File", shortcut: "", icon: "arrow.left.arrow.right", keywords: "compare files diff") { workspace.chooseFilesToCompare() },
             PaletteCommand(id: "file.open", title: L10n("file.open"), category: "File", shortcut: "⌘O", icon: "doc", keywords: "open files folder") { workspace.openFilesPanel() },
             PaletteCommand(id: "file.saveAs", title: L10n("file.saveAs"), category: "File", shortcut: "⌘⇧S", icon: "square.and.arrow.down", keywords: "save as") { workspace.saveAs() },
@@ -666,8 +666,9 @@ struct CommandPaletteModalView: View {
                     UserScriptRunner.openScriptsFolder()
                 }
             )
-        ] + (autoUpdater.readyRelease.map { release in
-            [
+        ]
+        if let release = autoUpdater.readyRelease {
+            commands.append(
                 PaletteCommand(
                     id: "app.restartToUpdate",
                     title: L10n("command.restartToUpdateFormat", release.version),
@@ -679,19 +680,24 @@ struct CommandPaletteModalView: View {
                         AutoUpdateManager.shared.restartAndApplyUpdate()
                     }
                 )
-            ]
-        } ?? []) + [
+            )
+        }
+        commands.append(
             PaletteCommand(id: "editing.wrap", title: L10n("editing.wrap"), category: "Editor", shortcut: "⌥Z", icon: "text.word.spacing", keywords: "word wrap") {
                 if workspace.projectSettings.wordWrap == nil { themeManager.editing.wrap.toggle() }
-            },
+            }
+        )
+        commands.append(
             PaletteCommand(id: "editor.scrollToLineStart", title: L10n("command.scrollToLineStart"), category: "Editor", shortcut: "", icon: "arrow.left.to.line", keywords: "scroll left edge line start horizontal origin") {
                 workspace.scrollFocusedEditorToLineStart()
             }
-        ] + EditorCommand.allCases.map { command in
+        )
+        commands.append(contentsOf: EditorCommand.allCases.map { command in
             PaletteCommand(id: command.key, title: L10n(command.key), category: "Editor", shortcut: "", icon: "textformat", keywords: command.rawValue) {
                 workspace.handlers(for: workspace.focusedEditorPane)?.performEdit?(command)
             }
-        } + discoveredScripts.map { script in
+        })
+        commands.append(contentsOf: discoveredScripts.map { script in
             PaletteCommand(
                 id: "scripts.run.\(script.id)",
                 title: L10n("scripts.command.runFormat", script.name),
@@ -703,7 +709,8 @@ struct CommandPaletteModalView: View {
                     workspace.runUserScript(script)
                 }
             )
-        }
+        })
+        return commands
     }
 
     private var filteredCommands: [PaletteCommand] {
