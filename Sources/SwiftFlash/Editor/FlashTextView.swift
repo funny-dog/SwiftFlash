@@ -10,6 +10,32 @@ final class FlashTextView: TextView {
     var indentStyle: IndentStyle = .spaces(4)
     var shouldSuppressCursorRects: (() -> Bool)?
 
+    /// Extra context-menu entries (AI actions) supplied by the host editor view.
+    struct ContextMenuEntry {
+        let title: String
+        let action: () -> Void
+    }
+    var extraContextMenuEntries: (() -> [ContextMenuEntry])?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let menu = super.menu(for: event) else { return nil }
+        let entries = extraContextMenuEntries?() ?? []
+        if !entries.isEmpty {
+            menu.addItem(.separator())
+            for entry in entries {
+                let item = NSMenuItem(title: entry.title, action: #selector(runContextMenuEntry(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.action
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    @objc private func runContextMenuEntry(_ sender: NSMenuItem) {
+        (sender.representedObject as? () -> Void)?()
+    }
+
     override func resetCursorRects() {
         if shouldSuppressCursorRects?() == true {
             discardCursorRects()

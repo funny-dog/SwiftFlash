@@ -11,6 +11,8 @@ struct StatusBarView: View {
         self.editorStatus = workspace.editorStatus
     }
 
+    @ObservedObject private var aiSettings = AIAssistantSettings.shared
+
     private var isExplorerActive: Bool {
         workspace.isSidebarVisible && workspace.sidebarMode == .explorer
     }
@@ -269,6 +271,19 @@ struct StatusBarView: View {
                         .foregroundColor(Color(nsColor: tab.language.iconColor).opacity(0.9))
                         .padding(.horizontal, 4)
                 }
+                }
+            }
+
+            if aiSettings.chatEnabled {
+                ChromeHairline(axis: .vertical)
+                    .frame(height: 11)
+
+                StatusBarDockButton(isActive: workspace.isAISidebarVisible, helpText: L10n("statusbar.dock.aiHelp")) {
+                    workspace.toggleAISidebar()
+                } icon: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: ThemeManager.iconSize(forFontSize: themeManager.uiMetaFontSize, ratio: 1.15, minimum: 13), weight: .medium))
+                        .foregroundColor(Color(nsColor: workspace.isAISidebarVisible ? ZedTheme.function : ZedTheme.secondaryText))
                 }
             }
         }

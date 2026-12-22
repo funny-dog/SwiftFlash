@@ -101,6 +101,7 @@ struct EditorPaneHandlers {
     var scrollToLineStart: (() -> Void)?
     var scrollToSourceLine: ((Int, Bool) -> Void)?
     var currentTopVisibleLine: (() -> Int?)?
+    var openInlineAI: ((String?, Bool) -> Void)?
 }
 
 // MARK: - WorkspaceState (Coordinator)
@@ -167,6 +168,7 @@ final class WorkspaceState: ObservableObject {
 
     @Published var sidebarMode: SidebarMode = .explorer
     @Published var isSidebarVisible: Bool = true
+    @Published var isAISidebarVisible: Bool = false
     @Published var isTerminalVisible: Bool = true
     @Published var activeOverlay: OverlayPanelMode = .none
 
@@ -392,6 +394,10 @@ final class WorkspaceState: ObservableObject {
         get { activePaneHandlers?.replaceText }
         set { setLegacyHandler(\.replaceText, newValue) }
     }
+    var onOpenInlineAIRequested: ((String?, Bool) -> Void)? {
+        get { activePaneHandlers?.openInlineAI }
+        set { setLegacyHandler(\.openInlineAI, newValue) }
+    }
     var onReplaceAllTextInActiveEditor: ((String) -> Void)? {
         get { activePaneHandlers?.replaceAllText }
         set { setLegacyHandler(\.replaceAllText, newValue) }
@@ -459,6 +465,8 @@ final class WorkspaceState: ObservableObject {
     var onToggleSidebarAction: (() -> Void)?
     var onSelectSidebarModeAction: ((SidebarMode) -> Void)?
     var onEnsureSidebarModeAction: ((SidebarMode) -> Void)?
+    var onToggleAISidebarAction: (() -> Void)?
+    var onShowAISidebarAction: (() -> Void)?
     var onToggleTerminalAction: (() -> Void)?
     var onShowBottomPanelAction: ((BottomPanelTab) -> Void)?
     var onNewTerminalTabAction: (() -> Void)?

@@ -26,6 +26,7 @@ struct ZedTopHeaderBarView: View {
     @ObservedObject private var taskRunner: TaskRunnerState
     @ObservedObject private var navHistory: NavigationHistory
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var aiSettings = AIAssistantSettings.shared
     @State private var isTaskMenuHovered = false
 
     init(workspace: WorkspaceState) {
@@ -276,6 +277,16 @@ struct ZedTopHeaderBarView: View {
                         helpText: L10n("header.terminal.help")
                     ) {
                         workspace.onToggleTerminalAction?()
+                    }
+
+                    if aiSettings.chatEnabled {
+                        ChromeGhostIconButton(
+                            icon: "sparkles",
+                            isActive: workspace.isAISidebarVisible,
+                            helpText: L10n("statusbar.dock.aiHelp")
+                        ) {
+                            workspace.toggleAISidebar()
+                        }
                     }
 
                     ChromeGhostIconButton(

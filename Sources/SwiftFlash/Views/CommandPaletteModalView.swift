@@ -474,6 +474,33 @@ struct CommandPaletteModalView: View {
                 action: { workspace.onDeleteLinesAction?() }
             ),
             PaletteCommand(
+                id: "ai.chat",
+                title: L10n("ai.palette.openChat"),
+                category: "AI",
+                shortcut: "",
+                icon: "sparkles",
+                keywords: "ai chat assistant ask llm",
+                action: { workspace.showAIChat() }
+            ),
+            PaletteCommand(
+                id: "ai.explain",
+                title: L10n("ai.palette.explain"),
+                category: "AI",
+                shortcut: "",
+                icon: "text.magnifyingglass",
+                keywords: "ai explain selection code",
+                action: { workspace.aiExplainSelection() }
+            ),
+            PaletteCommand(
+                id: "ai.edit",
+                title: L10n("ai.palette.edit"),
+                category: "AI",
+                shortcut: "",
+                icon: "wand.and.stars",
+                keywords: "ai edit refactor rewrite selection",
+                action: { workspace.promptAIEditSelection() }
+            ),
+            PaletteCommand(
                 id: "edit.toggleComment",
                 title: L10n("menu.edit.toggleComment"),
                 category: "Edit",

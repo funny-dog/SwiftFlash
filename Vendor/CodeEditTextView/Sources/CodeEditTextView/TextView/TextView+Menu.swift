@@ -8,7 +8,7 @@
 import AppKit
 
 extension TextView {
-    override public func menu(for event: NSEvent) -> NSMenu? {
+    override open func menu(for event: NSEvent) -> NSMenu? {
         guard event.type == .rightMouseDown else { return nil }
 
         let menu = NSMenu()

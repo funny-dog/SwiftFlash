@@ -7,6 +7,7 @@ struct SidebarView: View {
     @State private var isCreatingFile = false
     @State private var anchor: URL?
     @State private var cursor: URL?
+    @State private var revealedCursorPath: String?
     @State private var treeFocused = false
     @State private var rootTargeted = false
     @State private var newFileName = ""
@@ -179,37 +180,10 @@ struct SidebarView: View {
 
                 if workspace.hasWorkspaceOpen {
                     ChromeGhostIconButton(
-                        icon: themeManager.editing.followFile ? "link" : "link",
-                        isActive: themeManager.editing.followFile,
-                        accentColor: themeManager.editing.followFile ? ZedTheme.function : nil,
-                        helpText: L10n(themeManager.editing.followFile ? "tree.followToggle.onHelp" : "tree.followToggle.offHelp")
-                    ) {
-                        themeManager.editing.followFile.toggle()
-                        if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
-                            workspace.revealFile(workspace.focusedFileURL, explicit: false)
-                        }
-                    }
-                    ChromeGhostIconButton(
                         icon: "scope",
                         isDisabled: workspace.focusedFileURL == nil,
                         helpText: L10n("tree.reveal")
                     ) { workspace.revealFile(workspace.focusedFileURL, explicit: true) }
-                    ChromeGhostIconButton(icon: "arrow.up.left.and.arrow.down.right", helpText: L10n("tree.collapse")) {
-                        @MainActor func collapse(_ items: [FileItem]) {
-                            for item in items where item.isDirectory {
-                                item.isExpanded = false
-                                collapse(item.children ?? [])
-                            }
-                        }
-                        collapse(workspace.rootItems)
-                    }
-                    ChromeGhostIconButton(
-                        icon: "arrow.clockwise",
-                        iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13),
-                        helpText: L10n("sidebar.explorer.refreshHelp")
-                    ) {
-                        workspace.reloadWorkspace()
-                    }
                 }
             }
             .padding(.leading, 12)
@@ -342,14 +316,28 @@ struct SidebarView: View {
                     .background(TreeResponder(requestFocus: $treeFocused, handle: treeKey))
                   }
                   .onChange(of: cursor) { _, value in
+                      if let suppressed = revealedCursorPath {
+                          revealedCursorPath = nil
+                          if suppressed == value?.standardized.path { return }
+                      }
                       if let value { reader.scrollTo(value.standardized.path) }
                   }
-                  .onChange(of: workspace.revealRequest, initial: true) { _, _ in
+                  .onChange(of: workspace.revealRequest, initial: true) { _, requestID in
                       if let url = workspace.explorerSelection.first {
                           let std = url.standardized
                           anchor = std
-                          cursor = std
-                          DispatchQueue.main.async { reader.scrollTo(std.path, anchor: .center) }
+                          if cursor?.standardized != std {
+                              revealedCursorPath = std.path
+                              cursor = std
+                          }
+                          DispatchQueue.main.async {
+                              guard workspace.revealRequest == requestID else { return }
+                              reader.scrollTo(std.path, anchor: .center)
+                          }
+                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                              guard workspace.revealRequest == requestID else { return }
+                              reader.scrollTo(std.path, anchor: .center)
+                          }
                       }
                   }
                   .onChange(of: currentPath, initial: true) { _, _ in

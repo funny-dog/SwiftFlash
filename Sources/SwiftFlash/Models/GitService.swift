@@ -1699,7 +1699,8 @@ extension WorkspaceState {
         }
 
         let fallbackMessage = buildFallbackDraftCommitMessage(targetItems: targetItems)
-        guard let config = CommitMessageSettingsStore.shared.resolvedConfig() else {
+        guard AIAssistantSettings.shared.commitEnabled,
+              let config = CommitMessageSettingsStore.shared.resolvedConfig() else {
             gitCommitMessage = fallbackMessage
             statusMessage = L10n("status.generatedDraft")
             return

@@ -126,8 +126,12 @@ final class MainSplitViewController: NSViewController {
     let workspace: WorkspaceState
     private(set) var splitContainer: IslandSplitContainerView!
     private(set) var sidebarWrapper: IslandWrapperViewController!
+    private(set) var editorAISplitContainer: IslandSplitContainerView!
+    private(set) var aiSidebarWrapper: IslandWrapperViewController!
     private(set) var rightSplitController: EditorTerminalSplitController!
     private var sidebarVisibleCancellable: AnyCancellable?
+    private var aiSidebarVisibleCancellable: AnyCancellable?
+    private var aiChatEnabledCancellable: AnyCancellable?
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
@@ -147,10 +151,34 @@ final class MainSplitViewController: NSViewController {
         rightSplitController = EditorTerminalSplitController(workspace: workspace)
         addChild(rightSplitController)
 
+        let aiVC = NSHostingController(rootView: AIChatView(workspace: workspace))
+        aiVC.safeAreaRegions = []
+        aiSidebarWrapper = IslandWrapperViewController(kind: .sidebar, wrapping: aiVC)
+        addChild(aiSidebarWrapper)
+
+        editorAISplitContainer = IslandSplitContainerView(
+            axis: .horizontal,
+            pinnedSide: .second,
+            firstView: rightSplitController.view,
+            secondView: aiSidebarWrapper.view
+        )
+        editorAISplitContainer.firstMinThickness = 360
+        editorAISplitContainer.secondMinThickness = 260
+        editorAISplitContainer.secondMaxThickness = 520
+        editorAISplitContainer.secondPreferredThickness = 340
+        editorAISplitContainer.isSecondCollapsed = !workspace.isAISidebarVisible
+        editorAISplitContainer.onCollapseStateChanged = { [weak self] in
+            guard let self else { return }
+            let visible = !self.editorAISplitContainer.isSecondCollapsed
+            if self.workspace.isAISidebarVisible != visible {
+                self.workspace.isAISidebarVisible = visible
+            }
+        }
+
         splitContainer = IslandSplitContainerView(
             axis: .horizontal,
             firstView: sidebarWrapper.view,
-            secondView: rightSplitController.view
+            secondView: editorAISplitContainer
         )
         splitContainer.firstMinThickness = 200
         splitContainer.firstMaxThickness = 440
@@ -178,6 +206,12 @@ final class MainSplitViewController: NSViewController {
         }
         workspace.onEnsureSidebarModeAction = { [weak self] mode in
             self?.ensureSidebarVisible(mode: mode)
+        }
+        workspace.onToggleAISidebarAction = { [weak self] in
+            self?.toggleAISidebar()
+        }
+        workspace.onShowAISidebarAction = { [weak self] in
+            self?.showAISidebar()
         }
         workspace.onToggleTerminalAction = { [weak self] in
             self?.toggleTerminal()
@@ -239,10 +273,47 @@ final class MainSplitViewController: NSViewController {
                     split.isFirstCollapsed = shouldCollapse
                 }
             }
+
+        aiSidebarVisibleCancellable = workspace.$isAISidebarVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                guard let self, let split = self.editorAISplitContainer else { return }
+                let shouldCollapse = !visible
+                if split.isSecondCollapsed != shouldCollapse {
+                    split.isSecondCollapsed = shouldCollapse
+                }
+            }
+
+        aiChatEnabledCancellable = AIAssistantSettings.shared.$chatEnabled
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                guard let self, !enabled else { return }
+                if self.workspace.isAISidebarVisible {
+                    self.workspace.isAISidebarVisible = false
+                }
+            }
     }
 
     func toggleSidebar() {
         splitContainer.isFirstCollapsed = !splitContainer.isFirstCollapsed
+    }
+
+    func toggleAISidebar() {
+        guard AIAssistantSettings.shared.chatEnabled else {
+            workspace.statusMessage = L10n("ai.chat.disabled")
+            return
+        }
+        editorAISplitContainer.isSecondCollapsed = !editorAISplitContainer.isSecondCollapsed
+    }
+
+    func showAISidebar() {
+        guard AIAssistantSettings.shared.chatEnabled else {
+            workspace.statusMessage = L10n("ai.chat.disabled")
+            return
+        }
+        if editorAISplitContainer.isSecondCollapsed {
+            editorAISplitContainer.isSecondCollapsed = false
+        }
     }
 
     func ensureSidebarVisible(mode: SidebarMode) {
@@ -274,6 +345,10 @@ final class MainSplitViewController: NSViewController {
         splitContainer?.floatingSpacing = metrics.islandSpacing
         splitContainer?.refreshDividerAppearance()
         sidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
+        editorAISplitContainer?.isFloatingMode = isFloating
+        editorAISplitContainer?.floatingSpacing = metrics.islandSpacing
+        editorAISplitContainer?.refreshDividerAppearance()
+        aiSidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
         rightSplitController?.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
     }
 

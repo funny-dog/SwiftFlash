@@ -562,6 +562,7 @@ struct ThemeAndFontSettingsModalView: View {
     @ObservedObject private var pluginManager = PluginManager.shared
     @ObservedObject private var localizationManager = LocalizationManager.shared
     @ObservedObject private var commitSettings = CommitMessageSettingsStore.shared
+    @ObservedObject private var aiAssistant = AIAssistantSettings.shared
     @ObservedObject private var autoUpdater = AutoUpdateManager.shared
     @State private var escapeMonitor: Any?
     @State private var pendingInstallEntry: RemotePluginEntry?
@@ -1229,6 +1230,43 @@ struct ThemeAndFontSettingsModalView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
+
+                    SettingsDivider()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(L10n("settings.aiChatFontFamily"))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            Spacer()
+                            let aiFontDisplay = themeManager.aiChatFontFamily == ThemeManager.systemUIDisplayName
+                                ? L10n("settings.font.systemUI")
+                                : themeManager.aiChatFontFamily
+                            SettingsCapsulePicker(
+                                label: L10n("settings.aiChatFontFamily"),
+                                title: aiFontDisplay,
+                                selection: $themeManager.aiChatFontFamily
+                            ) {
+                                ForEach(themeManager.availableUIFonts, id: \.self) { family in
+                                    Text(family == ThemeManager.systemUIDisplayName ? L10n("settings.font.systemUI") : family)
+                                        .tag(family)
+                                }
+                            }
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(themeManager.availableUIFonts.prefix(6), id: \.self) { family in
+                                    let label = family == ThemeManager.systemUIDisplayName ? L10n("settings.font.systemUI") : family
+                                    fontChip(title: label, isSelected: themeManager.aiChatFontFamily == family) {
+                                        themeManager.aiChatFontFamily = family
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
             }
 
@@ -1277,6 +1315,16 @@ struct ThemeAndFontSettingsModalView: View {
                             onReset: nil
                         )
                     }
+
+                    SettingsDivider()
+                    SettingsRow(L10n("settings.aiChatFontSize")) {
+                        stepperControls(
+                            valueText: "\(Int(themeManager.aiChatFontSize)) pt",
+                            onMinus: { themeManager.decreaseAIChatFontSize() },
+                            onPlus: { themeManager.increaseAIChatFontSize() },
+                            onReset: { themeManager.resetAIChatFontSize() }
+                        )
+                    }
                 }
             }
 
@@ -1311,7 +1359,55 @@ struct ThemeAndFontSettingsModalView: View {
             title: L10n("settings.nav.commitAI"),
             subtitle: L10n("settings.page.commitAI.subtitle")
         ) {
+            aiFeaturesSection
             commitAISection
+        }
+    }
+
+    private var aiFeaturesSection: some View {
+        SettingsSection(L10n("settings.section.aiFeatures")) {
+            SettingsCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsRow(
+                        L10n("settings.aiFeature.commit"),
+                        subtitle: L10n("settings.aiFeature.commitHelp")
+                    ) {
+                        SettingsSwitch(label: L10n("settings.aiFeature.commit"), isOn: $aiAssistant.commitEnabled)
+                    }
+                    SettingsDivider()
+                    SettingsRow(
+                        L10n("settings.aiInline.enable"),
+                        subtitle: L10n("settings.aiInline.enableHelp")
+                    ) {
+                        SettingsSwitch(label: L10n("settings.aiInline.enable"), isOn: $aiAssistant.inlineCompletionEnabled)
+                    }
+                    if aiAssistant.inlineCompletionEnabled {
+                        commitAIFieldRow(
+                            label: L10n("settings.aiInline.model"),
+                            placeholder: L10n("settings.aiInline.modelPlaceholder"),
+                            text: $aiAssistant.inlineCompletionModel
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    }
+                    SettingsDivider()
+                    SettingsRow(
+                        L10n("settings.aiFeature.chat"),
+                        subtitle: L10n("settings.aiFeature.chatHelp")
+                    ) {
+                        SettingsSwitch(label: L10n("settings.aiFeature.chat"), isOn: $aiAssistant.chatEnabled)
+                    }
+                    if aiAssistant.chatEnabled {
+                        commitAIFieldRow(
+                            label: L10n("settings.aiInline.chatModel"),
+                            placeholder: L10n("settings.aiInline.modelPlaceholder"),
+                            text: $aiAssistant.chatModel
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 12)
+                    }
+                }
+            }
         }
     }
 

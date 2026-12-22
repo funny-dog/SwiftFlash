@@ -494,11 +494,17 @@ final class IslandDividerHandleView: NSView {
 @MainActor
 final class IslandSplitContainerView: NSView {
     enum Axis {
-        case horizontal // firstView = left (fixed/draggable), secondView = right (flex)
+        case horizontal // firstView = left, secondView = right
         case vertical   // firstView = top (flex), secondView = bottom (fixed/draggable)
     }
 
+    enum PinnedSide {
+        case first
+        case second
+    }
+
     let axis: Axis
+    let pinnedSide: PinnedSide
     let firstView: NSView
     let secondView: NSView
     let dividerView: IslandDividerHandleView
@@ -530,7 +536,7 @@ final class IslandSplitContainerView: NSView {
 
     var isFirstCollapsed: Bool = false {
         didSet {
-            guard axis == .horizontal, oldValue != isFirstCollapsed else { return }
+            guard pinnedSide == .first, oldValue != isFirstCollapsed else { return }
             firstView.isHidden = isFirstCollapsed
             dividerView.isHidden = isFirstCollapsed
             needsLayout = true
@@ -541,7 +547,7 @@ final class IslandSplitContainerView: NSView {
 
     var isSecondCollapsed: Bool = false {
         didSet {
-            guard axis == .vertical, oldValue != isSecondCollapsed else { return }
+            guard pinnedSide == .second, oldValue != isSecondCollapsed else { return }
             secondView.isHidden = isSecondCollapsed
             dividerView.isHidden = isSecondCollapsed
             needsLayout = true
@@ -572,8 +578,9 @@ final class IslandSplitContainerView: NSView {
         isFloatingMode ? .clear : ZedTheme.border
     }
 
-    init(axis: Axis, firstView: NSView, secondView: NSView) {
+    init(axis: Axis, pinnedSide: PinnedSide? = nil, firstView: NSView, secondView: NSView) {
         self.axis = axis
+        self.pinnedSide = pinnedSide ?? (axis == .horizontal ? .first : .second)
         self.firstView = firstView
         self.secondView = secondView
         self.dividerView = IslandDividerHandleView(isVerticalSplit: axis == .horizontal)
@@ -589,15 +596,28 @@ final class IslandSplitContainerView: NSView {
 
         dividerView.onDragBegan = { [weak self] in
             guard let self else { return }
-            self.dragStartThickness = self.axis == .horizontal ? self.firstView.frame.width : self.secondView.frame.height
+            switch self.axis {
+            case .horizontal:
+                self.dragStartThickness = self.pinnedSide == .first
+                    ? self.firstView.frame.width
+                    : self.secondView.frame.width
+            case .vertical:
+                self.dragStartThickness = self.secondView.frame.height
+            }
         }
         dividerView.onDragDelta = { [weak self] delta in
             guard let self else { return }
             switch self.axis {
             case .horizontal:
-                let maxAllowed = min(self.firstMaxThickness, max(self.firstMinThickness, self.bounds.width - self.dividerThickness - self.secondMinThickness))
-                let next = min(max(self.dragStartThickness + delta, self.firstMinThickness), maxAllowed)
-                self.firstPreferredThickness = round(next)
+                if self.pinnedSide == .first {
+                    let maxAllowed = min(self.firstMaxThickness, max(self.firstMinThickness, self.bounds.width - self.dividerThickness - self.secondMinThickness))
+                    let next = min(max(self.dragStartThickness + delta, self.firstMinThickness), maxAllowed)
+                    self.firstPreferredThickness = round(next)
+                } else {
+                    let maxAllowed = min(self.secondMaxThickness, max(self.secondMinThickness, self.bounds.width - self.dividerThickness - self.firstMinThickness))
+                    let next = min(max(self.dragStartThickness - delta, self.secondMinThickness), maxAllowed)
+                    self.secondPreferredThickness = round(next)
+                }
                 self.layoutSubtreeIfNeeded()
             case .vertical:
                 // Dragging divider UP (positive delta in non-flipped AppKit coords) increases bottom panel height.
@@ -622,19 +642,37 @@ final class IslandSplitContainerView: NSView {
         let gap = dividerThickness
         switch axis {
         case .horizontal:
-            if isFirstCollapsed {
-                firstView.isHidden = true
-                dividerView.isHidden = true
-                secondView.frame = bounds
+            if pinnedSide == .first {
+                if isFirstCollapsed {
+                    firstView.isHidden = true
+                    dividerView.isHidden = true
+                    secondView.frame = bounds
+                } else {
+                    firstView.isHidden = false
+                    dividerView.isHidden = false
+                    let maxFirst = max(firstMinThickness, w - gap - secondMinThickness)
+                    let clampedFirst = min(max(firstPreferredThickness, firstMinThickness), min(firstMaxThickness, maxFirst))
+                    let firstW = min(clampedFirst, max(0, w - gap))
+                    firstView.frame = NSRect(x: 0, y: 0, width: firstW, height: h)
+                    dividerView.frame = NSRect(x: firstW, y: 0, width: gap, height: h)
+                    secondView.frame = NSRect(x: firstW + gap, y: 0, width: max(0, w - firstW - gap), height: h)
+                }
             } else {
-                firstView.isHidden = false
-                dividerView.isHidden = false
-                let maxFirst = max(firstMinThickness, w - gap - secondMinThickness)
-                let clampedFirst = min(max(firstPreferredThickness, firstMinThickness), min(firstMaxThickness, maxFirst))
-                let firstW = min(clampedFirst, max(0, w - gap))
-                firstView.frame = NSRect(x: 0, y: 0, width: firstW, height: h)
-                dividerView.frame = NSRect(x: firstW, y: 0, width: gap, height: h)
-                secondView.frame = NSRect(x: firstW + gap, y: 0, width: max(0, w - firstW - gap), height: h)
+                if isSecondCollapsed {
+                    secondView.isHidden = true
+                    dividerView.isHidden = true
+                    firstView.frame = bounds
+                } else {
+                    secondView.isHidden = false
+                    dividerView.isHidden = false
+                    let maxSecond = max(secondMinThickness, w - gap - firstMinThickness)
+                    let clampedSecond = min(max(secondPreferredThickness, secondMinThickness), min(secondMaxThickness, maxSecond))
+                    let secondW = min(clampedSecond, max(0, w - gap))
+                    let firstW = max(0, w - secondW - gap)
+                    firstView.frame = NSRect(x: 0, y: 0, width: firstW, height: h)
+                    dividerView.frame = NSRect(x: firstW, y: 0, width: gap, height: h)
+                    secondView.frame = NSRect(x: firstW + gap, y: 0, width: secondW, height: h)
+                }
             }
         case .vertical:
             if isSecondCollapsed {
@@ -693,6 +731,7 @@ struct FloatingTopHeaderBarView: View {
     @ObservedObject private var taskRunner: TaskRunnerState
     @ObservedObject private var navHistory: NavigationHistory
     @ObservedObject private var themeManager = ThemeManager.shared
+    @ObservedObject private var aiSettings = AIAssistantSettings.shared
     @ObservedObject var chromeState: FloatingChromeState
     let isCompact: Bool
     let isFullScreen: Bool
@@ -1175,6 +1214,19 @@ struct FloatingTopHeaderBarView: View {
                 helpText: L10n("header.terminal.help")
             ) {
                 workspace.onToggleTerminalAction?()
+            }
+
+            if aiSettings.chatEnabled {
+                FloatingCapsuleIconButton(
+                    icon: "sparkles",
+                    iconSize: standaloneIconSize,
+                    size: headerCapsuleHeight,
+                    isActive: workspace.isAISidebarVisible,
+                    accentColor: workspace.isAISidebarVisible ? ZedTheme.function : nil,
+                    helpText: L10n("statusbar.dock.aiHelp")
+                ) {
+                    workspace.toggleAISidebar()
+                }
             }
 
             // Settings Button

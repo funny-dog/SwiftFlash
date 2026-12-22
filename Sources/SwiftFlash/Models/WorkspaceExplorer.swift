@@ -277,17 +277,36 @@ extension WorkspaceState {
         let sources = Self.topLevelItems(urls)
         guard !sources.isEmpty else { return }
         let alert = NSAlert()
-        alert.messageText = L10n("tree.trash", sources.count)
-        alert.informativeText = sources.prefix(6).map(\.lastPathComponent).joined(separator: "\n")
+        alert.alertStyle = .warning
+        if sources.count == 1, let only = sources.first {
+            let isDir = Self.isExistingDirectory(only)
+            alert.messageText = L10n("explorer.dialog.deleteTitle", only.lastPathComponent)
+            alert.informativeText = L10n(isDir ? "explorer.dialog.deleteFolderMessage" : "explorer.dialog.deleteFileMessage")
+        } else {
+            alert.messageText = L10n("tree.trash", sources.count)
+            alert.informativeText = sources.prefix(6).map(\.lastPathComponent).joined(separator: "\n")
+        }
+        let confirmButton = alert.addButton(withTitle: L10n("explorer.dialog.deleteConfirm"))
+        confirmButton.hasDestructiveAction = true
         alert.addButton(withTitle: L10n("common.cancel"))
-        alert.addButton(withTitle: L10n("explorer.dialog.deleteConfirm"))
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
         defer { explorerSelection = []; reloadWorkspace() }
-        let root = rootURL.resolvingSymlinksInPath().standardized.path
+        var normalizedRoot = rootURL.standardized.path
+        if normalizedRoot.count > 1, normalizedRoot.hasSuffix("/") {
+            normalizedRoot.removeLast()
+        }
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardized.path
+        let fm = FileManager.default
+        var trashedNames: [String] = []
+
         for url in sources {
+            guard fm.fileExists(atPath: url.path) else { continue }
             let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardized.path
-            guard hasWorkspaceOpen, url.standardized.path.hasPrefix(rootURL.path + "/"), !containsProjectRoot(url),
-                  parent == root || parent.hasPrefix(root + "/"),
+            guard hasWorkspaceOpen,
+                  url.standardized.path.hasPrefix(normalizedRoot + "/"),
+                  !containsProjectRoot(url),
+                  parent == resolvedRoot || parent.hasPrefix(resolvedRoot + "/"),
                   !url.pathComponents.contains(where: { $0.lowercased() == ".git" }) else {
                 statusMessage = L10n("status.invalidPath")
                 return
@@ -305,12 +324,17 @@ extension WorkspaceState {
                 for tab in ws.openTabs.filter(affected) where ws.closeTab(id: tab.id) != .closed { return }
             }
             do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                try fm.trashItem(at: url, resultingItemURL: nil)
                 for ws in liveWorkspaces { ws.closeOpenTabsForDeletedItem(at: url, isDirectory: folder) }
+                trashedNames.append(url.lastPathComponent)
             } catch {
                 statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
                 return
             }
+        }
+        if !trashedNames.isEmpty {
+            let summary = trashedNames.count == 1 ? trashedNames[0] : "\(trashedNames.count)"
+            statusMessage = L10n("status.movedToTrashFormat", summary)
         }
     }
 }

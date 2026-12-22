@@ -803,6 +803,7 @@ final class ThemeManager: ObservableObject {
     static let editorialSansDisplayName = "Editorial Sans"
     private static let legacyEditorialSansDisplayName = "Claude Sans"
     static let systemUIDisplayName = "System UI"
+    static let defaultAIChatFontSize: CGFloat = 14
 
     private enum Keys {
         static let themeID = "swiftflash.themeID"
@@ -814,6 +815,8 @@ final class ThemeManager: ObservableObject {
         static let terminalFontSize = "swiftflash.terminalFontSize"
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
         static let uiFontSize = "swiftflash.uiFontSize"
+        static let aiChatFontFamily = "swiftflash.aiChatFontFamily"
+        static let aiChatFontSize = "swiftflash.aiChatFontSize"
         static let formatOnSave = "swiftflash.formatOnSave"
         static let autoSaveMode = "swiftflash.autoSaveMode"
         static let autoSaveDelay = "swiftflash.autoSaveDelay"
@@ -1000,6 +1003,23 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var aiChatFontFamily: String {
+        didSet {
+            UserDefaults.standard.set(aiChatFontFamily, forKey: Keys.aiChatFontFamily)
+        }
+    }
+
+    @Published var aiChatFontSize: CGFloat {
+        didSet {
+            let clamped = min(max(aiChatFontSize, 10), 22)
+            if clamped != aiChatFontSize {
+                aiChatFontSize = clamped
+                return
+            }
+            UserDefaults.standard.set(Double(clamped), forKey: Keys.aiChatFontSize)
+        }
+    }
+
     @Published var editing = EditingPreferences.load(from: .standard) {
         didSet {
             if let data = try? JSONEncoder().encode(editing) {
@@ -1160,7 +1180,15 @@ final class ThemeManager: ObservableObject {
     }
 
     func uiSwiftUIFont(size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        if uiFontFamily == Self.systemUIDisplayName {
+        Self.makeSwiftUIFont(family: uiFontFamily, size: size, weight: weight)
+    }
+
+    func aiChatSwiftUIFont(size: CGFloat? = nil, weight: Font.Weight = .regular) -> Font {
+        Self.makeSwiftUIFont(family: aiChatFontFamily, size: size ?? aiChatFontSize, weight: weight)
+    }
+
+    private static func makeSwiftUIFont(family: String, size: CGFloat, weight: Font.Weight) -> Font {
+        if family == Self.systemUIDisplayName {
             return .system(size: size, weight: weight)
         }
         let nsWeight: NSFont.Weight = {
@@ -1177,7 +1205,7 @@ final class ThemeManager: ObservableObject {
             default: return .regular
             }
         }()
-        if let nsFont = Self.resolveNSFont(family: uiFontFamily, size: size, weight: nsWeight) {
+        if let nsFont = Self.resolveNSFont(family: family, size: size, weight: nsWeight) {
             return Font(nsFont)
         }
         return .system(size: size, weight: weight)
@@ -1272,6 +1300,18 @@ final class ThemeManager: ObservableObject {
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 13.0
 
+        let savedAIChatFamily = defaults.string(forKey: Keys.aiChatFontFamily)
+        if let savedAIChatFamily, Self.isFontAvailable(savedAIChatFamily) {
+            self.aiChatFontFamily = savedAIChatFamily
+        } else {
+            self.aiChatFontFamily = Self.systemUIDisplayName
+        }
+
+        let savedAIChatFontSize = defaults.double(forKey: Keys.aiChatFontSize)
+        self.aiChatFontSize = savedAIChatFontSize >= 10 && savedAIChatFontSize <= 22
+            ? CGFloat(savedAIChatFontSize)
+            : Self.defaultAIChatFontSize
+
         self.formatOnSave = defaults.bool(forKey: Keys.formatOnSave)
         if let savedAutoSave = defaults.string(forKey: Keys.autoSaveMode),
            let parsedAutoSave = AutoSaveMode(rawValue: savedAutoSave) {
@@ -1360,5 +1400,17 @@ final class ThemeManager: ObservableObject {
 
     func resetTerminalFontSize() {
         terminalFontSize = Self.defaultTerminalSize
+    }
+
+    func increaseAIChatFontSize() {
+        aiChatFontSize = min(22, aiChatFontSize + 1)
+    }
+
+    func decreaseAIChatFontSize() {
+        aiChatFontSize = max(10, aiChatFontSize - 1)
+    }
+
+    func resetAIChatFontSize() {
+        aiChatFontSize = Self.defaultAIChatFontSize
     }
 }

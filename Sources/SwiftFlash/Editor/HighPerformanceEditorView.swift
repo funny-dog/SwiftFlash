@@ -506,6 +506,29 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var currentReloadRevision: Int = 0
     private var currentLanguage: CodeLanguage = .swift
     private var isProgrammaticUpdate = false
+    private(set) lazy var inlineCompletion: InlineCompletionController = {
+        let controller = InlineCompletionController(textView: textView)
+        controller.contextProvider = { [weak self] in
+            guard let self, let tab = self.displayedTab, tab.virtualKey == nil,
+                  tab.language != .diff, tab.language != .markdown else { return nil }
+            let name = tab.url?.lastPathComponent ?? tab.title
+            return InlineCompletionController.FileContext(
+                fileName: name,
+                path: tab.url?.path,
+                language: tab.language.rawValue
+            )
+        }
+        controller.isSuppressed = { [weak self] in
+            guard let self else { return true }
+            return self.isProgrammaticUpdate
+                || self.completionState.isVisible
+                || self.activeSnippetSession?.isActive == true
+        }
+        controller.onError = { [weak self] message in
+            self?.workspace?.statusMessage = message
+        }
+        return controller
+    }()
     private var highlightRevision: Int = 0
     private var needsHighlightAfterIME = false
     private var highlightTask: Task<Void, Never>?
@@ -549,6 +572,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     let hoverState = HoverPopupState()
     private var hoverHostingView: NSHostingView<HoverPopupView>?
+
+    let inlineAIState = InlineAIChatState()
+    private var inlineAIHostingView: NSHostingView<InlineAIChatPopoverView>?
+    private var inlineAIPillWorkItem: DispatchWorkItem?
+    private var inlineAICancellables: Set<AnyCancellable> = []
 
     private var editorFont: NSFont {
         ThemeManager.shared.editorFont
@@ -746,9 +774,73 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         hoverHosting.isHidden = true
         addSubview(hoverHosting, positioned: .above, relativeTo: scrollView)
         self.hoverHostingView = hoverHosting
+
+        let inlineAIPopover = InlineAIChatPopoverView(
+            state: inlineAIState,
+            onOpenDialog: { [weak self] prompt, autoSend in
+                self?.openInlineAI(initialPrompt: prompt, autoSend: autoSend)
+            },
+            onApplyCode: { [weak self] code in
+                self?.applyInlineAICode(code)
+            },
+            onMoveToSidebar: { [weak self] in
+                guard let self else { return }
+                let existing = self.inlineAIState.messages
+                self.inlineAIState.dismiss()
+                if !existing.isEmpty {
+                    AIChatStore.shared.adoptConversation(existing)
+                }
+                self.workspace?.showAIChat()
+            },
+            onDismiss: { [weak self] in
+                guard let self else { return }
+                self.inlineAIState.dismiss()
+                self.window?.makeFirstResponder(self.textView)
+            }
+        )
+        let inlineAIHosting = NSHostingView(rootView: inlineAIPopover)
+        inlineAIHosting.wantsLayer = true
+        inlineAIHosting.layer?.zPosition = 510
+        inlineAIHosting.sizingOptions = []
+        inlineAIHosting.isHidden = true
+        addSubview(inlineAIHosting, positioned: .above, relativeTo: scrollView)
+        self.inlineAIHostingView = inlineAIHosting
+
+        Publishers.Merge3(
+            inlineAIState.$mode.map { _ in () },
+            inlineAIState.$messages.map { _ in () },
+            inlineAIState.$isSending.map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.updateInlineAIPopoverLayout()
+        }
+        .store(in: &inlineAICancellables)
     }
 
     private func setupObservers() {
+        textView.extraContextMenuEntries = { [weak self] in
+            guard let self, let workspace = self.workspace,
+                  AIAssistantSettings.shared.chatEnabled,
+                  self.displayedTab?.virtualKey == nil else { return [] }
+            var entries: [FlashTextView.ContextMenuEntry] = []
+            let hasSelection = (self.textView.selectionManager.textSelections.first?.range.length ?? 0) > 0
+            if hasSelection {
+                entries.append(.init(title: L10n("ai.palette.inlineChat")) { [weak self] in
+                    self?.openInlineAI(initialPrompt: nil, autoSend: false)
+                })
+                entries.append(.init(title: L10n("ai.palette.explain")) { [weak self] in
+                    self?.openInlineAI(initialPrompt: L10n("ai.chat.explainPrompt"), autoSend: true)
+                })
+                entries.append(.init(title: L10n("ai.palette.edit")) { [weak self] in
+                    self?.openInlineAI(initialPrompt: nil, autoSend: false)
+                })
+            }
+            entries.append(.init(title: L10n("ai.palette.openChat")) { [weak workspace] in
+                workspace?.showAIChat()
+            })
+            return entries
+        }
         scrollView.contentView.postsBoundsChangedNotifications = true
 
         let textDidChangeObs = NotificationCenter.default.addObserver(
@@ -768,6 +860,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     self.pendingCompletionInsertedString = nil
                     self.textView.layoutManager.layoutLines()
                     self.handleTypingForCompletion(insertedString: inserted)
+                }
+                if self.isProgrammaticUpdate {
+                    self.inlineCompletion.dismiss()
+                } else {
+                    self.inlineCompletion.scheduleRequest()
                 }
             }
         }
@@ -799,6 +896,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 if self.hoverState.isVisible {
                     self.dismissHover()
                 }
+                if self.inlineAIState.mode == .pill {
+                    self.inlineAIPillWorkItem?.cancel()
+                    self.inlineAIState.dismiss()
+                } else if self.inlineAIState.mode == .dialog {
+                    self.positionInlineAIView()
+                }
             }
         }
         resourceBag.addObserver(scrollObs)
@@ -810,7 +913,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.inlineCompletion.selectionChanged()
                 self.updateCursorStatus()
+                self.handleSelectionChangeForInlineAI()
                 if self.needsHighlightAfterIME && !self.textView.hasMarkedText() {
                     self.needsHighlightAfterIME = false
                     self.scheduleViewportHighlight(debounceMs: 12)
@@ -845,6 +950,16 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                         self.dismissHover()
                     }
                 }
+                if let inlineHost = self.inlineAIHostingView, !inlineHost.isHidden {
+                    if !inlineHost.frame.contains(ptInContainer) {
+                        self.inlineAIPillWorkItem?.cancel()
+                        if self.inlineAIState.mode == .dialog {
+                            self.inlineAIState.dismiss()
+                        } else if self.inlineAIState.mode == .pill {
+                            self.inlineAIState.dismiss()
+                        }
+                    }
+                }
                 if isInsideContainer {
                     let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                     let ptInClip = self.scrollView.contentView.convert(event.locationInWindow, from: nil)
@@ -870,10 +985,25 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
             guard window.firstResponder === self.textView,
                   !self.textView.hasMarkedText() else {
+                if self.inlineAIState.mode == .dialog, Int(event.keyCode) == 53,
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                    self.inlineAIState.dismiss()
+                    window.makeFirstResponder(self.textView)
+                    return nil
+                }
                 return event
             }
 
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if self.inlineAIState.mode == .pill,
+               modifiers.isDisjoint(with: [.command, .control, .option]) {
+                self.inlineAIPillWorkItem?.cancel()
+                self.inlineAIState.dismiss()
+            }
+            if self.inlineAIState.mode == .dialog, Int(event.keyCode) == 53, modifiers.isEmpty {
+                self.inlineAIState.dismiss()
+                return nil
+            }
             // Signature help overload switching with Up/Down when visible
             if self.hoverState.isVisible && self.hoverState.isSignatureMode && !self.completionState.isVisible,
                let sig = self.hoverState.signatureHelp, sig.signatures.count > 1,
@@ -893,6 +1023,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             if self.hoverState.isVisible && !self.hoverState.isSignatureMode {
                 self.dismissHover()
+            }
+
+            // Inline AI ghost text: Tab accepts, Esc dismisses.
+            if self.inlineCompletion.isShowingSuggestion {
+                if Int(event.keyCode) == 48, modifiers.isEmpty, self.inlineCompletion.accept() {
+                    return nil
+                }
+                if Int(event.keyCode) == 53, modifiers.isEmpty {
+                    self.inlineCompletion.dismiss()
+                    return nil
+                }
             }
 
             // Completion popup navigation & acceptance
@@ -2709,6 +2850,186 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         completionHostingView?.isHidden = true
     }
 
+    // MARK: - Inline AI Selection Pill & Chat Dialog
+
+    private func handleSelectionChangeForInlineAI() {
+        inlineAIPillWorkItem?.cancel()
+        inlineAIPillWorkItem = nil
+
+        guard AIAssistantSettings.shared.chatEnabled,
+              let tab = displayedTab, tab.virtualKey == nil,
+              !isProgrammaticUpdate,
+              !completionState.isVisible,
+              textView.selectionManager.textSelections.count == 1,
+              let sel = textView.selectionManager.textSelections.first?.range,
+              sel.length > 0,
+              let storage = textView.textStorage,
+              NSMaxRange(sel) <= storage.length else {
+            if inlineAIState.mode == .pill {
+                inlineAIState.dismiss()
+            }
+            return
+        }
+
+        guard inlineAIState.mode != .dialog else { return }
+
+        let tabID = tab.id
+        let fileName = tab.url?.lastPathComponent ?? tab.title
+        let language = tab.language.rawValue
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      AIAssistantSettings.shared.chatEnabled,
+                      self.displayedTab?.id == tabID,
+                      self.inlineAIState.mode != .dialog,
+                      !self.completionState.isVisible,
+                      self.textView.selectionManager.textSelections.count == 1,
+                      let currentSel = self.textView.selectionManager.textSelections.first?.range,
+                      currentSel == sel,
+                      let curStorage = self.textView.textStorage,
+                      NSMaxRange(currentSel) <= curStorage.length else { return }
+                let snippet = (curStorage.string as NSString).substring(with: currentSel)
+                guard !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                self.inlineAIState.showPill(
+                    tabID: tabID,
+                    range: currentSel,
+                    selectedText: snippet,
+                    fileName: fileName,
+                    language: language
+                )
+            }
+        }
+        inlineAIPillWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180), execute: item)
+    }
+
+    func openInlineAI(initialPrompt: String?, autoSend: Bool) {
+        inlineAIPillWorkItem?.cancel()
+        inlineAIPillWorkItem = nil
+
+        guard AIAssistantSettings.shared.chatEnabled else {
+            workspace?.statusMessage = L10n("ai.chat.disabled")
+            return
+        }
+        guard let tab = displayedTab, tab.virtualKey == nil else {
+            workspace?.statusMessage = L10n("ai.edit.noEditor")
+            return
+        }
+        guard let storage = textView.textStorage,
+              let sel = textView.selectionManager.textSelections.first?.range,
+              sel.length > 0,
+              NSMaxRange(sel) <= storage.length else {
+            workspace?.showAIChat()
+            return
+        }
+
+        let snippet = (storage.string as NSString).substring(with: sel)
+        let fileName = tab.url?.lastPathComponent ?? tab.title
+        inlineAIState.openDialog(
+            tabID: tab.id,
+            range: sel,
+            selectedText: snippet,
+            fileName: fileName,
+            language: tab.language.rawValue,
+            initialPrompt: initialPrompt,
+            autoSend: autoSend
+        )
+        updateInlineAIPopoverLayout()
+    }
+
+    private func applyInlineAICode(_ code: String) {
+        guard let expectedTabID = inlineAIState.tabID,
+              displayedTab?.id == expectedTabID,
+              displayedTab?.virtualKey == nil,
+              let storage = textView.textStorage else {
+            workspace?.statusMessage = L10n("ai.edit.noEditor")
+            return
+        }
+        let range = inlineAIState.selectionRange
+        let original = inlineAIState.selectedText
+        guard NSMaxRange(range) <= storage.length,
+              (storage.string as NSString).substring(with: range) == original else {
+            workspace?.statusMessage = L10n("ai.edit.stale")
+            return
+        }
+        var finalCode = code
+        if original.hasSuffix("\n"), !finalCode.hasSuffix("\n") {
+            finalCode += "\n"
+        }
+        replaceRange(range, with: finalCode)
+        inlineAIState.dismiss()
+        workspace?.statusMessage = L10n("ai.edit.applied")
+        window?.makeFirstResponder(textView)
+    }
+
+    private func updateInlineAIPopoverLayout() {
+        guard let hosting = inlineAIHostingView else { return }
+        switch inlineAIState.mode {
+        case .hidden:
+            hosting.isHidden = true
+        case .pill, .dialog:
+            positionInlineAIView()
+            hosting.isHidden = false
+            hosting.invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func positionInlineAIView() {
+        guard let hosting = inlineAIHostingView,
+              inlineAIState.mode != .hidden else { return }
+
+        textView.layoutManager.layoutLines()
+        let range = inlineAIState.selectionRange
+        let storageLen = textView.textStorage?.length ?? 0
+        let safeStart = max(0, min(range.location, storageLen))
+        let safeEnd = max(safeStart, min(NSMaxRange(range), storageLen))
+
+        let startRect: NSRect
+        if let r = textView.layoutManager.rectForOffset(safeStart) {
+            startRect = r
+        } else if safeStart > 0, let prev = textView.layoutManager.rectForOffset(safeStart - 1) {
+            startRect = NSRect(x: prev.maxX, y: prev.minY, width: 2, height: max(18, prev.height))
+        } else {
+            startRect = NSRect(x: textView.edgeInsets.left, y: scrollView.documentVisibleRect.origin.y + 8, width: 2, height: 18)
+        }
+
+        let endRect: NSRect
+        if safeEnd > safeStart, let r = textView.layoutManager.rectForOffset(safeEnd) {
+            endRect = r
+        } else if safeEnd > 0, let prev = textView.layoutManager.rectForOffset(safeEnd - 1) {
+            endRect = NSRect(x: prev.maxX, y: prev.minY, width: 2, height: max(18, prev.height))
+        } else {
+            endRect = startRect
+        }
+
+        let startTop = textView.convert(NSPoint(x: startRect.minX, y: startRect.minY), to: self)
+        let endBottom = textView.convert(NSPoint(x: endRect.minX, y: endRect.maxY), to: self)
+
+        if inlineAIState.mode == .pill {
+            let pillWidth: CGFloat = 176
+            let pillHeight: CGFloat = 26
+            let x = max(8, min(startTop.x, max(8, bounds.width - pillWidth - 8)))
+            // Non-flipped container: higher y is visually above.
+            var y = startTop.y + 6
+            if y + pillHeight > bounds.height - 8 {
+                y = endBottom.y - pillHeight - 6
+            }
+            y = max(8, min(y, max(8, bounds.height - pillHeight - 8)))
+            hosting.frame = NSRect(x: x, y: y, width: pillWidth, height: pillHeight)
+        } else {
+            let dialogWidth: CGFloat = min(430, max(280, bounds.width - 24))
+            let dialogHeight: CGFloat = min(inlineAIState.estimatedDialogHeight(), max(120, bounds.height - 24))
+            let x = max(10, min(startTop.x, max(10, bounds.width - dialogWidth - 10)))
+            // Prefer below the selection end; flip above if not enough room.
+            var y = endBottom.y - dialogHeight - 8
+            if y < 10 {
+                y = startTop.y + 8
+            }
+            y = max(10, min(y, max(10, bounds.height - dialogHeight - 10)))
+            hosting.frame = NSRect(x: x, y: y, width: dialogWidth, height: dialogHeight)
+        }
+    }
+
     private func exactNSRange(for lspRange: LSPRange) -> NSRange? {
         guard let storage = textView.textStorage else { return nil }
         guard let startLine = textView.layoutManager.textLineForIndex(lspRange.start.line) else { return nil }
@@ -3456,6 +3777,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             currentTopVisibleLine: { [weak view] in
                 view?.currentTopVisibleLineNumber()
+            },
+            openInlineAI: { [weak view] initialPrompt, autoSend in
+                view?.openInlineAI(initialPrompt: initialPrompt, autoSend: autoSend)
             }
         )
         workspace.registerEditorHandlers(handlers, for: pane)
