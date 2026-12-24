@@ -464,12 +464,20 @@ struct ZedWorktreeSwitcherView: View {
 // MARK: - 3. Zed Git Branch Switcher
 
 struct ZedBranchSwitcherView: View {
+    private enum BranchInlineMode: Equatable {
+        case create(startPoint: String)
+        case rename(branch: GitBranchItem)
+    }
+
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @State private var hoveredIndex: Int? = nil
     @State private var keyboardScrollNonce: Int = 0
+    @State private var inlineMode: BranchInlineMode? = nil
+    @State private var inlineDraft: String = ""
+    @State private var inlineSessionID = UUID()
 
     private var localBranches: [GitBranchItem] {
         workspace.gitBranches.filter { !$0.isRemote && switcherFuzzyMatches(query: query, candidate: $0.name) }
@@ -501,6 +509,11 @@ struct ZedBranchSwitcherView: View {
             }
 
             Divider().overlay(Color(nsColor: ZedTheme.border))
+
+            if let mode = inlineMode {
+                branchInlineInputBar(mode: mode)
+                Divider().overlay(Color(nsColor: ZedTheme.border))
+            }
 
             if !workspace.isGitRepository {
                 VStack(spacing: 10) {
@@ -603,9 +616,131 @@ struct ZedBranchSwitcherView: View {
                 selectedIndex: $selectedIndex,
                 keyboardScrollNonce: $keyboardScrollNonce,
                 hostWindow: { workspace.hostWindow },
-                onDismiss: { workspace.dismissOverlay() }
+                onDismiss: {
+                    if inlineMode != nil {
+                        inlineMode = nil
+                    } else {
+                        workspace.dismissOverlay()
+                    }
+                }
             )
         )
+    }
+
+    private func branchInlineInputBar(mode: BranchInlineMode) -> some View {
+        let title: String
+        let isRename: Bool
+        switch mode {
+        case .create(let startPoint):
+            title = L10n("git.branch.createFromFormat", startPoint)
+            isRename = false
+        case .rename(let branch):
+            title = L10n("git.branch.renameTitleFormat", branch.name)
+            isRename = true
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .lineLimit(1)
+
+            HStack(spacing: 6) {
+                InlineEditableTextField(
+                    sessionID: inlineSessionID,
+                    text: $inlineDraft,
+                    placeholder: "feature/my-branch",
+                    font: themeManager.uiNSFont(size: 12.5),
+                    textColor: ZedTheme.primaryText,
+                    selectAllOnFocus: isRename,
+                    onSubmit: {
+                        submitInlineBranch(checkout: true)
+                    },
+                    onCancel: {
+                        inlineMode = nil
+                    },
+                    onBlur: {}
+                )
+                .frame(height: 20)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(nsColor: ZedTheme.background))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color(nsColor: ZedTheme.cursor), lineWidth: 1)
+                )
+
+                if case .create = mode {
+                    Button {
+                        _ = submitInlineBranch(checkout: true)
+                    } label: {
+                        Text(L10n("git.branch.createAndCheckout"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.pillBackground)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        _ = submitInlineBranch(checkout: false)
+                    } label: {
+                        Text(L10n("git.branch.createOnly"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.hoverBackground)))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        _ = submitInlineBranch(checkout: true)
+                    } label: {
+                        Text(L10n("explorer.context.rename"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.pillBackground)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    inlineMode = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: ZedTheme.activeLineBackground).opacity(0.6))
+    }
+
+    private func submitInlineBranch(checkout: Bool) -> Bool {
+        guard let mode = inlineMode else { return true }
+        let name = inlineDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            inlineMode = nil
+            return true
+        }
+        switch mode {
+        case .create(let startPoint):
+            workspace.createGitBranch(named: name, startPoint: startPoint, checkout: checkout)
+        case .rename(let branch):
+            workspace.renameGitBranch(oldName: branch.name, newName: name)
+        }
+        inlineMode = nil
+        return true
     }
 
     private func branchRow(_ branch: GitBranchItem, index: Int) -> some View {
@@ -694,10 +829,18 @@ struct ZedBranchSwitcherView: View {
                 }
             } else {
                 Button(L10n("git.branch.createFromHere")) {
-                    workspace.promptCreateBranch(startPoint: branch.name)
+                    DispatchQueue.main.async {
+                        inlineDraft = ""
+                        inlineSessionID = UUID()
+                        inlineMode = .create(startPoint: branch.name)
+                    }
                 }
                 Button(L10n("git.branch.rename")) {
-                    workspace.promptRenameBranch(branch)
+                    DispatchQueue.main.async {
+                        inlineDraft = branch.name
+                        inlineSessionID = UUID()
+                        inlineMode = .rename(branch: branch)
+                    }
                 }
                 if !branch.isCurrent && !branch.isCheckedOutElsewhere {
                     Divider()

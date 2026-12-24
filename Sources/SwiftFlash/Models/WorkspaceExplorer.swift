@@ -82,6 +82,46 @@ extension WorkspaceState {
         return true
     }
 
+    func expandDirectory(at url: URL) {
+        guard hasWorkspaceOpen else { return }
+        let targetStd = url.standardized
+        let rootStd = rootURL.standardized
+        let targetResolved = targetStd.resolvingSymlinksInPath().standardized
+        let rootResolved = rootStd.resolvingSymlinksInPath().standardized
+        if targetStd.path == rootStd.path || targetResolved.path == rootResolved.path {
+            return
+        }
+        let inStdRoot = targetStd.path.hasPrefix(rootStd.path + "/")
+        let inResolvedRoot = targetResolved.path.hasPrefix(rootResolved.path + "/")
+        guard inStdRoot || inResolvedRoot else { return }
+
+        func matches(_ itemPath: String, _ resolvedItemPath: String) -> Bool {
+            itemPath == targetStd.path || resolvedItemPath == targetResolved.path
+        }
+        func contains(_ itemPath: String, _ resolvedItemPath: String) -> Bool {
+            itemPath == targetStd.path
+                || targetStd.path.hasPrefix(itemPath + "/")
+                || resolvedItemPath == targetResolved.path
+                || targetResolved.path.hasPrefix(resolvedItemPath + "/")
+        }
+        var level = rootItems
+        while let item = level.first(where: {
+            guard $0.isDirectory else { return false }
+            let itemStd = $0.url.standardized.path
+            let itemRes = $0.url.resolvingSymlinksInPath().standardized.path
+            return contains(itemStd, itemRes)
+        }) {
+            let itemStd = item.url.standardized.path
+            let itemRes = item.url.resolvingSymlinksInPath().standardized.path
+            item.loadChildrenIfNeeded()
+            item.isExpanded = true
+            if matches(itemStd, itemRes) {
+                return
+            }
+            level = item.children ?? []
+        }
+    }
+
     func revealFile(_ url: URL?, explicit: Bool = true) {
         guard let url, hasWorkspaceOpen else {
             if explicit { statusMessage = L10n("tree.outside") }
@@ -276,21 +316,133 @@ extension WorkspaceState {
     func trashFiles(_ urls: [URL]) {
         let sources = Self.topLevelItems(urls)
         guard !sources.isEmpty else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if sources.count == 1, let only = sources.first {
-            let isDir = Self.isExistingDirectory(only)
-            alert.messageText = L10n("explorer.dialog.deleteTitle", only.lastPathComponent)
-            alert.informativeText = L10n(isDir ? "explorer.dialog.deleteFolderMessage" : "explorer.dialog.deleteFileMessage")
-        } else {
-            alert.messageText = L10n("tree.trash", sources.count)
-            alert.informativeText = sources.prefix(6).map(\.lastPathComponent).joined(separator: "\n")
+        explorerPendingPermanentDelete = nil
+        let result = performDeleteItems(sources, permanently: false)
+        if !result.deletedNames.isEmpty {
+            let summary = result.deletedNames.count == 1 ? result.deletedNames[0] : "\(result.deletedNames.count)"
+            statusMessage = L10n("status.movedToTrashFormat", summary)
+            if !result.trashedRecords.isEmpty {
+                presentTrashUndoNotice(result.trashedRecords, summary: summary)
+            }
         }
-        let confirmButton = alert.addButton(withTitle: L10n("explorer.dialog.deleteConfirm"))
-        confirmButton.hasDestructiveAction = true
-        alert.addButton(withTitle: L10n("common.cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
 
+    func requestPermanentDelete(_ urls: [URL], anchor: URL? = nil) {
+        let sources = Self.topLevelItems(urls)
+        guard !sources.isEmpty, hasWorkspaceOpen else { return }
+        explorerInlineEdit = nil
+        onEnsureSidebarModeAction?(.explorer)
+        let anchorURL: URL
+        if let anchor {
+            let anchorStd = anchor.standardized
+            if sources.contains(where: { anchorStd.path == $0.standardized.path || anchorStd.path.hasPrefix($0.standardized.path + "/") }) {
+                anchorURL = anchorStd
+            } else {
+                anchorURL = sources[0].standardized
+            }
+        } else {
+            anchorURL = sources[0].standardized
+        }
+        expandDirectory(at: anchorURL.deletingLastPathComponent())
+        explorerPendingPermanentDelete = ExplorerPendingPermanentDelete(
+            id: UUID(),
+            anchorURL: anchorURL,
+            targets: sources
+        )
+    }
+
+    func cancelPendingPermanentDelete() {
+        explorerPendingPermanentDelete = nil
+    }
+
+    @discardableResult
+    func confirmPendingPermanentDelete() -> Bool {
+        guard let pending = explorerPendingPermanentDelete else { return false }
+        explorerPendingPermanentDelete = nil
+        let result = performDeleteItems(pending.targets, permanently: true)
+        if !result.deletedNames.isEmpty {
+            let summary = result.deletedNames.count == 1 ? result.deletedNames[0] : "\(result.deletedNames.count)"
+            statusMessage = L10n("status.deletedPermanentlyFormat", summary)
+            return true
+        }
+        return false
+    }
+
+    private func presentTrashUndoNotice(_ records: [TrashedFileRecord], summary: String) {
+        explorerTrashUndoDismissTask?.cancel()
+        let noticeID = UUID()
+        explorerTrashUndoNotice = ExplorerTrashUndoNotice(
+            id: noticeID,
+            items: records,
+            summaryName: summary
+        )
+        scheduleTrashUndoAutoDismiss(for: noticeID, delaySeconds: 6)
+    }
+
+    private func scheduleTrashUndoAutoDismiss(for noticeID: UUID, delaySeconds: Double) {
+        explorerTrashUndoDismissTask?.cancel()
+        explorerTrashUndoDismissTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(0.5, delaySeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self, self.explorerTrashUndoNotice?.id == noticeID else { return }
+            self.explorerTrashUndoNotice = nil
+            self.explorerTrashUndoDismissTask = nil
+        }
+    }
+
+    func setTrashUndoBannerHovered(_ hovered: Bool) {
+        guard let notice = explorerTrashUndoNotice else { return }
+        if hovered {
+            explorerTrashUndoDismissTask?.cancel()
+            explorerTrashUndoDismissTask = nil
+        } else {
+            scheduleTrashUndoAutoDismiss(for: notice.id, delaySeconds: 3)
+        }
+    }
+
+    func dismissTrashUndoNotice() {
+        explorerTrashUndoDismissTask?.cancel()
+        explorerTrashUndoDismissTask = nil
+        explorerTrashUndoNotice = nil
+    }
+
+    @discardableResult
+    func undoLastTrash() -> Bool {
+        guard let notice = explorerTrashUndoNotice else { return false }
+        dismissTrashUndoNotice()
+
+        let fm = FileManager.default
+        var restoredURLs: [URL] = []
+        var parentDirs: [URL] = []
+
+        for record in notice.items.reversed() {
+            guard fm.fileExists(atPath: record.trashedURL.path) else { continue }
+            let target = record.originalURL.standardized
+            if fm.fileExists(atPath: target.path) {
+                statusMessage = L10n("status.itemExistsFormat", target.lastPathComponent)
+                continue
+            }
+            let parent = target.deletingLastPathComponent()
+            do {
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                try fm.moveItem(at: record.trashedURL, to: target)
+                restoredURLs.append(target)
+                parentDirs.append(parent)
+            } catch {
+                statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
+            }
+        }
+
+        guard !restoredURLs.isEmpty else { return false }
+        reloadWorkspace(ensuringExpanded: parentDirs)
+        explorerSelection = Set(restoredURLs)
+        revealRequest = UUID()
+        let summary = restoredURLs.count == 1 ? restoredURLs[0].lastPathComponent : "\(restoredURLs.count)"
+        statusMessage = L10n("status.restoredFromTrashFormat", summary)
+        return true
+    }
+
+    private func performDeleteItems(_ sources: [URL], permanently: Bool) -> (deletedNames: [String], trashedRecords: [TrashedFileRecord]) {
         defer { explorerSelection = []; reloadWorkspace() }
         var normalizedRoot = rootURL.standardized.path
         if normalizedRoot.count > 1, normalizedRoot.hasSuffix("/") {
@@ -298,7 +450,8 @@ extension WorkspaceState {
         }
         let resolvedRoot = rootURL.resolvingSymlinksInPath().standardized.path
         let fm = FileManager.default
-        var trashedNames: [String] = []
+        var deletedNames: [String] = []
+        var trashedRecords: [TrashedFileRecord] = []
 
         for url in sources {
             guard fm.fileExists(atPath: url.path) else { continue }
@@ -309,7 +462,7 @@ extension WorkspaceState {
                   parent == resolvedRoot || parent.hasPrefix(resolvedRoot + "/"),
                   !url.pathComponents.contains(where: { $0.lowercased() == ".git" }) else {
                 statusMessage = L10n("status.invalidPath")
-                return
+                return (deletedNames, trashedRecords)
             }
             let folder = Self.isExistingDirectory(url)
             for ws in liveWorkspaces {
@@ -319,22 +472,33 @@ extension WorkspaceState {
                 }
                 if ws.projectSessions.contains(where: { $0.key != ws.rootURL.path && $0.value.openTabs.contains(where: affected) }) {
                     statusMessage = L10n("file.inUse", url.lastPathComponent)
-                    return
+                    return (deletedNames, trashedRecords)
                 }
-                for tab in ws.openTabs.filter(affected) where ws.closeTab(id: tab.id) != .closed { return }
+                for tab in ws.openTabs.filter(affected) where ws.closeTab(id: tab.id) != .closed {
+                    return (deletedNames, trashedRecords)
+                }
             }
             do {
-                try fm.trashItem(at: url, resultingItemURL: nil)
+                if permanently {
+                    try fm.removeItem(at: url)
+                } else {
+                    var resultingURL: NSURL? = nil
+                    try fm.trashItem(at: url, resultingItemURL: &resultingURL)
+                    if let trashed = resultingURL as URL? {
+                        trashedRecords.append(TrashedFileRecord(
+                            originalURL: url.standardized,
+                            trashedURL: trashed,
+                            isDirectory: folder
+                        ))
+                    }
+                }
                 for ws in liveWorkspaces { ws.closeOpenTabsForDeletedItem(at: url, isDirectory: folder) }
-                trashedNames.append(url.lastPathComponent)
+                deletedNames.append(url.lastPathComponent)
             } catch {
                 statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
-                return
+                return (deletedNames, trashedRecords)
             }
         }
-        if !trashedNames.isEmpty {
-            let summary = trashedNames.count == 1 ? trashedNames[0] : "\(trashedNames.count)"
-            statusMessage = L10n("status.movedToTrashFormat", summary)
-        }
+        return (deletedNames, trashedRecords)
     }
 }

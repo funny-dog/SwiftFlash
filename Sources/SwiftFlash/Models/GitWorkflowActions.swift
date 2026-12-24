@@ -135,39 +135,6 @@ extension WorkspaceState {
         }
     }
 
-    func promptCreateBranch(startPoint: String? = nil) {
-        let alert = NSAlert()
-        alert.messageText = L10n("git.branch.createTitle")
-        alert.informativeText = startPoint.map { L10n("git.branch.createFromFormat", $0) } ?? L10n("git.branch.createFromCurrent")
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.placeholderString = "feature/my-branch"
-        alert.accessoryView = input
-        alert.addButton(withTitle: L10n("git.branch.createAndCheckout"))
-        alert.addButton(withTitle: L10n("git.branch.createOnly"))
-        alert.addButton(withTitle: L10n("common.cancel"))
-        let response = alert.runModal()
-        let name = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        if response == .alertFirstButtonReturn {
-            createGitBranch(named: name, startPoint: startPoint, checkout: true)
-        } else if response == .alertSecondButtonReturn {
-            createGitBranch(named: name, startPoint: startPoint, checkout: false)
-        }
-    }
-
-    func promptRenameBranch(_ branch: GitBranchItem) {
-        let alert = NSAlert()
-        alert.messageText = L10n("git.branch.renameTitleFormat", branch.name)
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        input.stringValue = branch.name
-        alert.accessoryView = input
-        alert.addButton(withTitle: L10n("explorer.context.rename"))
-        alert.addButton(withTitle: L10n("common.cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            renameGitBranch(oldName: branch.name, newName: input.stringValue)
-        }
-    }
-
     // MARK: - B2: Git Stash Management
 
     func refreshGitStashes() {

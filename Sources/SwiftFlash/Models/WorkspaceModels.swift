@@ -272,6 +272,61 @@ enum CodeLanguage: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - File Tree & Editor Tab Models
 
+enum ExplorerInlineEditKind: Equatable {
+    case newFile(parentDirectory: URL)
+    case newFolder(parentDirectory: URL)
+    case rename(targetURL: URL, isDirectory: Bool)
+}
+
+struct ExplorerInlineEdit: Equatable, Identifiable {
+    let id: UUID
+    let kind: ExplorerInlineEditKind
+    var draftName: String
+    var errorMessage: String? = nil
+
+    var parentDirectoryPath: String {
+        switch kind {
+        case .newFile(let dir), .newFolder(let dir):
+            return dir.standardized.path
+        case .rename(let url, _):
+            return url.deletingLastPathComponent().standardized.path
+        }
+    }
+
+    var renameTargetPath: String? {
+        if case .rename(let url, _) = kind {
+            return url.standardized.path
+        }
+        return nil
+    }
+}
+
+struct ExplorerPendingPermanentDelete: Equatable, Identifiable {
+    let id: UUID
+    let anchorURL: URL
+    let targets: [URL]
+
+    var anchorPath: String {
+        anchorURL.standardized.path
+    }
+
+    var canonicalTargetPaths: Set<String> {
+        Set(targets.map { $0.resolvingSymlinksInPath().standardized.path })
+    }
+}
+
+struct TrashedFileRecord: Equatable {
+    let originalURL: URL
+    let trashedURL: URL
+    let isDirectory: Bool
+}
+
+struct ExplorerTrashUndoNotice: Equatable, Identifiable {
+    let id: UUID
+    let items: [TrashedFileRecord]
+    let summaryName: String
+}
+
 @MainActor
 final class FileItem: Identifiable, ObservableObject {
     let id: String

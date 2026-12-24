@@ -124,6 +124,10 @@ final class WorkspaceState: ObservableObject {
     @Published var rootURL: URL
     @Published var hasWorkspaceOpen: Bool
     @Published var explorerSelection: Set<URL> = []
+    @Published var explorerInlineEdit: ExplorerInlineEdit? = nil
+    @Published var explorerPendingPermanentDelete: ExplorerPendingPermanentDelete? = nil
+    @Published var explorerTrashUndoNotice: ExplorerTrashUndoNotice? = nil
+    var explorerTrashUndoDismissTask: Task<Void, Never>? = nil
     @Published var revealRequest = UUID()
     var cutChangeCount: Int?
     var onOpenTerminalAt: ((URL) -> Void)?
@@ -1755,6 +1759,9 @@ final class WorkspaceState: ObservableObject {
             fileWatcherGeneration &+= 1
 
             explorerSelection = []
+            explorerInlineEdit = nil
+            explorerPendingPermanentDelete = nil
+            dismissTrashUndoNotice()
             cutChangeCount = nil
             tabHistory.removeAll()
             cyclingTabs.removeAll()

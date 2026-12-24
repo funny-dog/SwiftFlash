@@ -11,6 +11,9 @@ struct ZedGitPanelView: View {
     @State private var stashIncludeUntracked = true
     @State private var showPushDetailsPopover = false
     @State private var showGitErrorDetail = false
+    @State private var creatingBranchForCommitHash: String? = nil
+    @State private var commitBranchDraft: String = ""
+    @State private var commitBranchSessionID = UUID()
 
     private var hasUnstagedOrUntracked: Bool {
         workspace.gitChanges.contains { $0.hasUnstagedChanges || $0.isUntracked }
@@ -488,9 +491,16 @@ struct ZedGitPanelView: View {
                                         NSPasteboard.general.setString(commit.subject, forType: .string)
                                     },
                                     onCreateBranchHere: {
-                                        workspace.promptCreateBranch(startPoint: commit.hash)
+                                        DispatchQueue.main.async {
+                                            commitBranchDraft = ""
+                                            commitBranchSessionID = UUID()
+                                            creatingBranchForCommitHash = commit.hash
+                                        }
                                     }
                                 )
+                                if creatingBranchForCommitHash == commit.hash {
+                                    inlineCommitBranchBar(commitHash: commit.hash, shortHash: commit.shortHash)
+                                }
                                 if workspace.gitWorkflow.expandedCommitHash == commit.hash,
                                    let files = workspace.gitWorkflow.commitFilesByHash[commit.hash] {
                                     VStack(alignment: .leading, spacing: 1) {
@@ -555,6 +565,80 @@ struct ZedGitPanelView: View {
     }
 
     // MARK: B2 Stash Section
+
+    private func inlineCommitBranchBar(commitHash: String, shortHash: String) -> some View {
+        let labelHash = shortHash.isEmpty ? String(commitHash.prefix(7)) : shortHash
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(L10n("git.branch.createFromFormat", labelHash))
+                .font(themeManager.uiSwiftUIFont(size: metaSize, weight: .medium))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .lineLimit(1)
+
+            HStack(spacing: 5) {
+                InlineEditableTextField(
+                    sessionID: commitBranchSessionID,
+                    text: $commitBranchDraft,
+                    placeholder: "feature/my-branch",
+                    font: themeManager.uiNSFont(size: compactSize),
+                    textColor: ZedTheme.primaryText,
+                    onSubmit: {
+                        submitCommitBranch(commitHash: commitHash, checkout: true)
+                    },
+                    onCancel: {
+                        creatingBranchForCommitHash = nil
+                    },
+                    onBlur: {}
+                )
+                .frame(height: 18)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(nsColor: ZedTheme.background))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color(nsColor: ZedTheme.cursor), lineWidth: 1)
+                )
+
+                Button {
+                    _ = submitCommitBranch(commitHash: commitHash, checkout: false)
+                } label: {
+                    Text(L10n("git.branch.createOnly"))
+                        .font(themeManager.uiSwiftUIFont(size: metaSize, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.hoverBackground)))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    creatingBranchForCommitHash = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: ZedTheme.activeLineBackground).opacity(0.65))
+    }
+
+    private func submitCommitBranch(commitHash: String, checkout: Bool) -> Bool {
+        let name = commitBranchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            creatingBranchForCommitHash = nil
+            return true
+        }
+        workspace.createGitBranch(named: name, startPoint: commitHash, checkout: checkout)
+        creatingBranchForCommitHash = nil
+        return true
+    }
 
     private var stashSection: some View {
         VStack(spacing: 0) {

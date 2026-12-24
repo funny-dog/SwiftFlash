@@ -24,6 +24,20 @@ struct CommandPaletteModalView: View {
 
     private var allCommands: [PaletteCommand] {
         var commands: [PaletteCommand] = [
+            PaletteCommand(id: "explorer.newFile", title: L10n("explorer.context.newFile"), category: "File", shortcut: "", icon: "doc.badge.plus", keywords: "new file create explorer") {
+                guard workspace.hasWorkspaceOpen else { return }
+                let targetDir = workspace.explorerSelection.first.map {
+                    WorkspaceState.isExistingDirectory($0) ? $0 : $0.deletingLastPathComponent()
+                } ?? workspace.rootURL
+                workspace.beginInlineNewFile(inside: targetDir)
+            },
+            PaletteCommand(id: "explorer.newFolder", title: L10n("explorer.context.newFolder"), category: "File", shortcut: "", icon: "folder.badge.plus", keywords: "new folder directory create explorer") {
+                guard workspace.hasWorkspaceOpen else { return }
+                let targetDir = workspace.explorerSelection.first.map {
+                    WorkspaceState.isExistingDirectory($0) ? $0 : $0.deletingLastPathComponent()
+                } ?? workspace.rootURL
+                workspace.beginInlineNewFolder(inside: targetDir)
+            },
             PaletteCommand(id: "file.compare", title: L10n("compare.title"), category: "File", shortcut: "", icon: "arrow.left.arrow.right", keywords: "compare files diff") { workspace.chooseFilesToCompare() },
             PaletteCommand(id: "file.open", title: L10n("file.open"), category: "File", shortcut: "⌘O", icon: "doc", keywords: "open files folder") { workspace.openFilesPanel() },
             PaletteCommand(id: "file.saveAs", title: L10n("file.saveAs"), category: "File", shortcut: "⌘⇧S", icon: "square.and.arrow.down", keywords: "save as") { workspace.saveAs() },

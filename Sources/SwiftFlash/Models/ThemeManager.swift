@@ -1179,6 +1179,13 @@ final class ThemeManager: ObservableObject {
         Self.iconSize(forFontSize: uiFontSize, ratio: ratio, minimum: minimum)
     }
 
+    func uiNSFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        if uiFontFamily == Self.systemUIDisplayName {
+            return NSFont.systemFont(ofSize: size, weight: weight)
+        }
+        return Self.resolveNSFont(family: uiFontFamily, size: size, weight: weight) ?? NSFont.systemFont(ofSize: size, weight: weight)
+    }
+
     func uiSwiftUIFont(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         Self.makeSwiftUIFont(family: uiFontFamily, size: size, weight: weight)
     }

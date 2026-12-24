@@ -575,6 +575,22 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     let inlineAIState = InlineAIChatState()
     private var inlineAIHostingView: NSHostingView<InlineAIChatPopoverView>?
+    private let inlineRenameState = InlineRenameState()
+    private var inlineRenameHostingView: NSHostingView<InlineRenamePopoverView>?
+    private var pendingRenameContext: PendingRenameContext?
+
+    private struct PendingRenameContext {
+        let tabID: UUID
+        let fileURL: URL
+        let language: CodeLanguage
+        let content: String
+        let line: Int
+        let character: Int
+        let workspaceRoot: URL
+        let renameVersion: UInt64
+        let initialName: String
+        let anchorOffset: Int
+    }
     private var inlineAIPillWorkItem: DispatchWorkItem?
     private var inlineAICancellables: Set<AnyCancellable> = []
 
@@ -679,6 +695,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
         let ptInContainer = convert(event.locationInWindow, from: nil)
+        if let renameView = inlineRenameHostingView, !renameView.isHidden {
+            return
+        }
         if let hoverView = hoverHostingView, !hoverView.isHidden, hoverView.frame.contains(ptInContainer) {
             return
         }
@@ -806,6 +825,26 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         addSubview(inlineAIHosting, positioned: .above, relativeTo: scrollView)
         self.inlineAIHostingView = inlineAIHosting
 
+        let inlineRenamePopover = InlineRenamePopoverView(
+            state: inlineRenameState,
+            onSubmit: { [weak self] in
+                self?.commitInlineRename() ?? true
+            },
+            onCancel: { [weak self] in
+                self?.dismissInlineRename(restoreEditorFocus: true)
+            },
+            onBlur: { [weak self] in
+                self?.dismissInlineRename(restoreEditorFocus: false)
+            }
+        )
+        let inlineRenameHosting = NSHostingView(rootView: inlineRenamePopover)
+        inlineRenameHosting.wantsLayer = true
+        inlineRenameHosting.layer?.zPosition = 520
+        inlineRenameHosting.sizingOptions = []
+        inlineRenameHosting.isHidden = true
+        addSubview(inlineRenameHosting, positioned: .above, relativeTo: scrollView)
+        self.inlineRenameHostingView = inlineRenameHosting
+
         Publishers.Merge3(
             inlineAIState.$mode.map { _ in () },
             inlineAIState.$messages.map { _ in () },
@@ -902,6 +941,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 } else if self.inlineAIState.mode == .dialog {
                     self.positionInlineAIView()
                 }
+                if self.inlineRenameState.isVisible {
+                    self.positionInlineRenameView()
+                }
             }
         }
         resourceBag.addObserver(scrollObs)
@@ -958,6 +1000,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                         } else if self.inlineAIState.mode == .pill {
                             self.inlineAIState.dismiss()
                         }
+                    }
+                }
+                if let renameHost = self.inlineRenameHostingView, !renameHost.isHidden {
+                    if !renameHost.frame.contains(ptInContainer) {
+                        self.dismissInlineRename(restoreEditorFocus: false)
                     }
                 }
                 if isInsideContainer {
@@ -1451,6 +1498,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             documentHighlightTask?.cancel()
             dismissCompletion()
             dismissHover()
+            dismissInlineRename(restoreEditorFocus: false)
             if workspace?.openTabs.isEmpty == true {
                 tabUndoManagers.removeAll()
                 undoRevisions.removeAll()
@@ -1493,6 +1541,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             documentHighlightTask?.cancel()
             dismissCompletion()
             dismissHover()
+            dismissInlineRename(restoreEditorFocus: false)
             currentTabID = tab.id
             currentTabURL = tab.url
             currentReloadRevision = tab.externalReloadRevision
@@ -3529,8 +3578,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                       self.currentTabID == expectedTabID, self.displayedTab?.url == fileURL,
                       self.displayedTab?.contentVersion == renameVersion else { return }
                 let initialName: String
+                let anchorOffset: Int
                 switch outcome {
                 case .success(let prepared):
+                    anchorOffset = self.exactNSRange(for: prepared.range)?.location ?? offset
                     if let placeholder = prepared.placeholder, !placeholder.isEmpty {
                         initialName = placeholder
                     } else if let nsRange = self.exactNSRange(for: prepared.range),
@@ -3542,6 +3593,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 case .empty:
                     // Server supports rename without prepareRename
                     initialName = fallbackName
+                    anchorOffset = offset
                 case .failure(let reason):
                     let msg: String
                     switch reason {
@@ -3557,66 +3609,127 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
                 guard !initialName.isEmpty,
                       self.currentTabID == expectedTabID,
-                      self.displayedTab?.contentVersion == renameVersion,
-                      let newName = self.promptRenameNewName(initialName: initialName),
-                      !newName.isEmpty,
-                      newName != initialName else {
-                    return
-                }
-                guard self.currentTabID == expectedTabID,
                       self.displayedTab?.contentVersion == renameVersion else {
                     return
                 }
-
-                Task { [weak workspace] in
-                    let renameOutcome = await LSPManager.shared.requestRenameOutcome(
-                        url: fileURL,
-                        language: language,
-                        content: content,
-                        line: pos.line,
-                        character: pos.character,
-                        newName: newName,
-                        workspaceRoot: root
-                    )
-                    await MainActor.run {
-                        guard let workspace, !workspace.isTornDown, workspace.rootURL == root,
-                              let live = workspace.openTabs.first(where: { $0.id == expectedTabID }),
-                              live.url == fileURL, live.contentVersion == renameVersion else { return }
-                        switch renameOutcome {
-                        case .success(let edit):
-                            workspace.presentRefactorPreview(for: edit, title: L10n("lsp.rename.previewTitleFormat", initialName, newName))
-                        case .empty:
-                            workspace.statusMessage = L10n("lsp.rename.unavailable")
-                        case .failure(let reason):
-                            switch reason {
-                            case .unsupported: workspace.statusMessage = L10n("lsp.rename.noServer")
-                            case .timedOut: workspace.statusMessage = L10n("lsp.error.timeout")
-                            case .cancelled: break
-                            case .serverExited: workspace.statusMessage = L10n("lsp.error.serverExited")
-                            case .serverError(let detail): workspace.statusMessage = detail
-                            }
-                        }
-                    }
-                }
+                let context = PendingRenameContext(
+                    tabID: expectedTabID,
+                    fileURL: fileURL,
+                    language: language,
+                    content: content,
+                    line: pos.line,
+                    character: pos.character,
+                    workspaceRoot: root,
+                    renameVersion: renameVersion,
+                    initialName: initialName,
+                    anchorOffset: anchorOffset
+                )
+                self.presentInlineRename(context: context)
             }
         }
     }
 
-    private func promptRenameNewName(initialName: String) -> String? {
-        let alert = NSAlert()
-        alert.messageText = L10n("lsp.rename.title")
-        alert.informativeText = L10n("lsp.rename.prompt")
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: L10n("lsp.rename.confirm"))
-        alert.addButton(withTitle: L10n("common.cancel"))
+    private func presentInlineRename(context: PendingRenameContext) {
+        dismissHover()
+        dismissCompletion()
+        pendingRenameContext = context
+        inlineRenameState.show(initialName: context.initialName)
+        positionInlineRenameView()
+        inlineRenameHostingView?.isHidden = false
+    }
 
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.stringValue = initialName
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
+    private func positionInlineRenameView() {
+        guard let hosting = inlineRenameHostingView,
+              let context = pendingRenameContext else { return }
 
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        textView.layoutManager.layoutLines()
+        let anchorRect: NSRect
+        if let r = textView.layoutManager.rectForOffset(context.anchorOffset) {
+            anchorRect = r
+        } else if let linePos = textView.layoutManager.textLineForOffset(context.anchorOffset) {
+            anchorRect = NSRect(x: textView.edgeInsets.left, y: linePos.yPos, width: 2, height: max(18, linePos.height))
+        } else {
+            anchorRect = NSRect(x: textView.edgeInsets.left, y: scrollView.documentVisibleRect.origin.y + 12, width: 2, height: 18)
+        }
+
+        let bottomPoint = textView.convert(NSPoint(x: anchorRect.minX, y: anchorRect.maxY), to: self)
+        let topPoint = textView.convert(NSPoint(x: anchorRect.minX, y: anchorRect.minY), to: self)
+
+        let popupWidth: CGFloat = min(300, max(240, bounds.width - 16))
+        let popupHeight: CGFloat = (inlineRenameState.errorMessage?.isEmpty == false) ? 64 : 44
+
+        let x = max(8, min(bottomPoint.x, max(8, bounds.width - popupWidth - 8)))
+        var y = topPoint.y + 6
+        if y + popupHeight > bounds.height - 8 {
+            y = bottomPoint.y - popupHeight - 6
+        }
+        y = max(8, min(y, max(8, bounds.height - popupHeight - 8)))
+
+        hosting.frame = NSRect(x: x, y: y, width: popupWidth, height: popupHeight)
+        hosting.needsLayout = true
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    private func commitInlineRename() -> Bool {
+        guard let ctx = pendingRenameContext else {
+            dismissInlineRename(restoreEditorFocus: true)
+            return true
+        }
+        let newName = inlineRenameState.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, newName != ctx.initialName else {
+            dismissInlineRename(restoreEditorFocus: true)
+            return true
+        }
+        dismissInlineRename(restoreEditorFocus: true)
+
+        guard let workspace,
+              !workspace.isTornDown,
+              workspace.rootURL == ctx.workspaceRoot,
+              currentTabID == ctx.tabID,
+              displayedTab?.contentVersion == ctx.renameVersion else {
+            return true
+        }
+
+        Task { [weak workspace] in
+            let renameOutcome = await LSPManager.shared.requestRenameOutcome(
+                url: ctx.fileURL,
+                language: ctx.language,
+                content: ctx.content,
+                line: ctx.line,
+                character: ctx.character,
+                newName: newName,
+                workspaceRoot: ctx.workspaceRoot
+            )
+            await MainActor.run {
+                guard let workspace, !workspace.isTornDown, workspace.rootURL == ctx.workspaceRoot,
+                      let live = workspace.openTabs.first(where: { $0.id == ctx.tabID }),
+                      live.url == ctx.fileURL, live.contentVersion == ctx.renameVersion else { return }
+                switch renameOutcome {
+                case .success(let edit):
+                    workspace.presentRefactorPreview(for: edit, title: L10n("lsp.rename.previewTitleFormat", ctx.initialName, newName))
+                case .empty:
+                    workspace.statusMessage = L10n("lsp.rename.unavailable")
+                case .failure(let reason):
+                    switch reason {
+                    case .unsupported: workspace.statusMessage = L10n("lsp.rename.noServer")
+                    case .timedOut: workspace.statusMessage = L10n("lsp.error.timeout")
+                    case .cancelled: break
+                    case .serverExited: workspace.statusMessage = L10n("lsp.error.serverExited")
+                    case .serverError(let detail): workspace.statusMessage = detail
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private func dismissInlineRename(restoreEditorFocus: Bool) {
+        pendingRenameContext = nil
+        inlineRenameState.dismiss()
+        inlineRenameHostingView?.isHidden = true
+        if restoreEditorFocus {
+            window?.makeFirstResponder(textView)
+        }
     }
 }
 

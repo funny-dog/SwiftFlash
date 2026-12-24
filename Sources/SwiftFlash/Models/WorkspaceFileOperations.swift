@@ -526,120 +526,156 @@ extension WorkspaceState {
         return candidate
     }
 
-    func createFileInWorkspace(named fileName: String, inside directory: URL? = nil) {
-        let baseDir = (directory ?? rootURL).standardizedFileURL
-        guard let targetURL = validatedRelativeURL(named: fileName, inside: baseDir) else {
-            statusMessage = L10n("status.invalidPath")
-            return
-        }
-        let parentDir = targetURL.deletingLastPathComponent()
+    // MARK: - Explorer Inline & Context Menu File Operations
 
-        do {
-            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: targetURL.path) {
-                try "".write(to: targetURL, atomically: true, encoding: .utf8)
-                reloadWorkspace(ensuringExpanded: [baseDir, parentDir])
-                statusMessage = L10n("status.createdFileFormat", targetURL.lastPathComponent)
-            }
-            openFile(url: targetURL)
-        } catch {
-            statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
-        }
-    }
-
-    // MARK: - Explorer Context Menu File Operations
-
-    func promptNewFile(inside directory: URL) {
+    func beginInlineNewFile(inside directory: URL) {
+        guard hasWorkspaceOpen else { return }
+        explorerPendingPermanentDelete = nil
+        onEnsureSidebarModeAction?(.explorer)
         let targetDir = directory.standardizedFileURL
-        let folderDisplay = targetDir.path == rootURL.standardized.path ? rootURL.lastPathComponent : targetDir.lastPathComponent
-        guard let name = promptForName(
-            title: L10n("explorer.dialog.newFileTitle"),
-            message: L10n("explorer.dialog.newFileMessage", folderDisplay),
-            defaultValue: "",
-            placeholder: L10n("explorer.dialog.newFilePlaceholder"),
-            confirmTitle: L10n("explorer.dialog.create")
-        ) else { return }
-
-        guard let targetURL = validatedRelativeURL(named: name, inside: targetDir) else {
-            statusMessage = L10n("status.invalidPath")
-            return
-        }
-
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir) {
-            if isDir.boolValue {
-                statusMessage = L10n("status.itemExistsFormat", targetURL.lastPathComponent)
-            } else {
-                openFile(url: targetURL)
-            }
-            return
-        }
-
-        createFileInWorkspace(named: name, inside: targetDir)
+        expandDirectory(at: targetDir)
+        explorerInlineEdit = ExplorerInlineEdit(
+            id: UUID(),
+            kind: .newFile(parentDirectory: targetDir),
+            draftName: ""
+        )
     }
 
-    func promptNewFolder(inside directory: URL) {
+    func beginInlineNewFolder(inside directory: URL) {
+        guard hasWorkspaceOpen else { return }
+        explorerPendingPermanentDelete = nil
+        onEnsureSidebarModeAction?(.explorer)
         let targetDir = directory.standardizedFileURL
-        let folderDisplay = targetDir.path == rootURL.standardized.path ? rootURL.lastPathComponent : targetDir.lastPathComponent
-        guard let name = promptForName(
-            title: L10n("explorer.dialog.newFolderTitle"),
-            message: L10n("explorer.dialog.newFolderMessage", folderDisplay),
-            defaultValue: "",
-            placeholder: L10n("explorer.dialog.newFolderPlaceholder"),
-            confirmTitle: L10n("explorer.dialog.create")
-        ) else { return }
-
-        guard let targetURL = validatedRelativeURL(named: name, inside: targetDir) else {
-            statusMessage = L10n("status.invalidPath")
-            return
-        }
-        if FileManager.default.fileExists(atPath: targetURL.path) {
-            statusMessage = L10n("status.itemExistsFormat", targetURL.lastPathComponent)
-            return
-        }
-
-        do {
-            try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
-            reloadWorkspace(ensuringExpanded: [targetDir, targetURL])
-            statusMessage = L10n("status.createdFolderFormat", targetURL.lastPathComponent)
-        } catch {
-            statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
-        }
+        expandDirectory(at: targetDir)
+        explorerInlineEdit = ExplorerInlineEdit(
+            id: UUID(),
+            kind: .newFolder(parentDirectory: targetDir),
+            draftName: ""
+        )
     }
 
-    func promptRenameItem(at url: URL, isDirectory: Bool) {
+    func beginInlineRename(at url: URL, isDirectory: Bool) {
+        guard hasWorkspaceOpen else { return }
+        explorerPendingPermanentDelete = nil
+        onEnsureSidebarModeAction?(.explorer)
         let sourceURL = url.standardized
-        let oldName = sourceURL.lastPathComponent
-        guard let newName = promptForName(
-            title: L10n("explorer.dialog.renameTitle", oldName),
-            message: L10n("explorer.dialog.renameMessage"),
-            defaultValue: oldName,
-            placeholder: oldName,
-            confirmTitle: L10n("explorer.dialog.renameConfirm"),
-            selectStemOnly: !isDirectory
-        ) else { return }
+        expandDirectory(at: sourceURL.deletingLastPathComponent())
+        explorerInlineEdit = ExplorerInlineEdit(
+            id: UUID(),
+            kind: .rename(targetURL: sourceURL, isDirectory: isDirectory),
+            draftName: sourceURL.lastPathComponent
+        )
+    }
 
-        guard newName != oldName else { return }
-        guard !isDirectory || !containsProjectRoot(sourceURL) else { statusMessage = L10n("status.invalidPath"); return }
-        guard !newName.contains("/"), !newName.contains("\0"), newName != ".", newName != ".." else {
-            statusMessage = L10n("status.invalidPath")
-            return
+    func cancelExplorerInlineEdit() {
+        explorerInlineEdit = nil
+    }
+
+    func updateExplorerInlineDraft(_ value: String) {
+        guard explorerInlineEdit != nil else { return }
+        explorerInlineEdit?.draftName = value
+        explorerInlineEdit?.errorMessage = nil
+    }
+
+    @discardableResult
+    func commitExplorerInlineEdit(cancelOnError: Bool = false) -> Bool {
+        guard let edit = explorerInlineEdit else { return true }
+        let trimmed = edit.draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            explorerInlineEdit = nil
+            return true
         }
 
-        let destURL = sourceURL.deletingLastPathComponent().appendingPathComponent(newName).standardized
-        let isCaseOnlyRename = oldName.caseInsensitiveCompare(newName) == .orderedSame
-        if !isCaseOnlyRename && FileManager.default.fileExists(atPath: destURL.path) {
-            statusMessage = L10n("status.itemExistsFormat", newName)
-            return
+        func fail(_ message: String) -> Bool {
+            statusMessage = message
+            if cancelOnError {
+                explorerInlineEdit = nil
+                return true
+            }
+            explorerInlineEdit?.errorMessage = message
+            return false
         }
 
-        do {
-            try FileManager.default.moveItem(at: sourceURL, to: destURL)
-            for ws in liveWorkspaces { ws.updateOpenTabsForRenamedItem(from: sourceURL, to: destURL, isDirectory: isDirectory) }
-            reloadWorkspace(replacingExpandedPrefix: isDirectory ? (sourceURL, destURL) : nil)
-            statusMessage = L10n("status.renamedFormat", newName)
-        } catch {
-            statusMessage = L10n("status.fileOpFailedFormat", error.localizedDescription)
+        switch edit.kind {
+        case .newFile(let targetDir):
+            guard let targetURL = validatedRelativeURL(named: trimmed, inside: targetDir) else {
+                return fail(L10n("status.invalidPath"))
+            }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    return fail(L10n("status.itemExistsFormat", targetURL.lastPathComponent))
+                } else {
+                    explorerInlineEdit = nil
+                    explorerSelection = [targetURL]
+                    openFile(url: targetURL)
+                    return true
+                }
+            }
+            let parentDir = targetURL.deletingLastPathComponent()
+            do {
+                try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                try "".write(to: targetURL, atomically: true, encoding: .utf8)
+                explorerInlineEdit = nil
+                reloadWorkspace(ensuringExpanded: [targetDir, parentDir])
+                explorerSelection = [targetURL]
+                revealRequest = UUID()
+                statusMessage = L10n("status.createdFileFormat", targetURL.lastPathComponent)
+                openFile(url: targetURL)
+                return true
+            } catch {
+                return fail(L10n("status.fileOpFailedFormat", error.localizedDescription))
+            }
+
+        case .newFolder(let targetDir):
+            guard let targetURL = validatedRelativeURL(named: trimmed, inside: targetDir) else {
+                return fail(L10n("status.invalidPath"))
+            }
+            if FileManager.default.fileExists(atPath: targetURL.path) {
+                return fail(L10n("status.itemExistsFormat", targetURL.lastPathComponent))
+            }
+            do {
+                try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                explorerInlineEdit = nil
+                reloadWorkspace(ensuringExpanded: [targetDir, targetURL])
+                explorerSelection = [targetURL]
+                revealRequest = UUID()
+                statusMessage = L10n("status.createdFolderFormat", targetURL.lastPathComponent)
+                return true
+            } catch {
+                return fail(L10n("status.fileOpFailedFormat", error.localizedDescription))
+            }
+
+        case .rename(let sourceURL, let isDirectory):
+            let oldName = sourceURL.lastPathComponent
+            if trimmed == oldName {
+                explorerInlineEdit = nil
+                return true
+            }
+            guard !isDirectory || !containsProjectRoot(sourceURL),
+                  !trimmed.contains("/"), !trimmed.contains("\0"),
+                  trimmed != ".", trimmed != ".." else {
+                return fail(L10n("status.invalidPath"))
+            }
+            let destURL = sourceURL.deletingLastPathComponent().appendingPathComponent(trimmed).standardized
+            let isCaseOnlyRename = oldName.caseInsensitiveCompare(trimmed) == .orderedSame
+            if !isCaseOnlyRename && FileManager.default.fileExists(atPath: destURL.path) {
+                return fail(L10n("status.itemExistsFormat", trimmed))
+            }
+            do {
+                try FileManager.default.moveItem(at: sourceURL, to: destURL)
+                explorerInlineEdit = nil
+                for ws in liveWorkspaces {
+                    ws.updateOpenTabsForRenamedItem(from: sourceURL, to: destURL, isDirectory: isDirectory)
+                }
+                reloadWorkspace(replacingExpandedPrefix: isDirectory ? (sourceURL, destURL) : nil)
+                explorerSelection = [destURL]
+                revealRequest = UUID()
+                statusMessage = L10n("status.renamedFormat", trimmed)
+                return true
+            } catch {
+                return fail(L10n("status.fileOpFailedFormat", error.localizedDescription))
+            }
         }
     }
 
@@ -675,10 +711,6 @@ extension WorkspaceState {
         }
     }
 
-    func promptDeleteItem(at url: URL, isDirectory: Bool) {
-        trashFiles([url])
-    }
-
     func copyPathToPasteboard(_ url: URL, relative: Bool) {
         let value = relative ? relativePath(for: url.standardized) : url.standardized.path
         NSPasteboard.general.clearContents()
@@ -688,46 +720,6 @@ extension WorkspaceState {
 
     func revealInFinder(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url.standardized])
-    }
-
-    private func promptForName(
-        title: String,
-        message: String,
-        defaultValue: String,
-        placeholder: String,
-        confirmTitle: String,
-        selectStemOnly: Bool = false
-    ) -> String? {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: confirmTitle)
-        alert.addButton(withTitle: L10n("common.cancel"))
-
-        let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 24))
-        inputField.stringValue = defaultValue
-        inputField.placeholderString = placeholder
-        inputField.bezelStyle = .roundedBezel
-        inputField.usesSingleLineMode = true
-        inputField.lineBreakMode = .byTruncatingHead
-        alert.accessoryView = inputField
-        alert.window.initialFirstResponder = inputField
-
-        DispatchQueue.main.async {
-            alert.window.makeFirstResponder(inputField)
-            if selectStemOnly && !defaultValue.isEmpty, let editor = inputField.currentEditor() {
-                let stemLength = (defaultValue as NSString).deletingPathExtension.count
-                if stemLength > 0 && !defaultValue.hasPrefix(".") && stemLength < defaultValue.count {
-                    editor.selectedRange = NSRange(location: 0, length: stemLength)
-                } else {
-                    editor.selectAll(nil)
-                }
-            }
-        }
-
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        let trimmed = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 
     func updateOpenTabsForRenamedItem(from oldURL: URL, to newURL: URL, isDirectory: Bool) {

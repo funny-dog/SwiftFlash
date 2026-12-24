@@ -4,13 +4,11 @@ import SwiftUI
 struct SidebarView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
-    @State private var isCreatingFile = false
     @State private var anchor: URL?
     @State private var cursor: URL?
     @State private var revealedCursorPath: String?
     @State private var treeFocused = false
     @State private var rootTargeted = false
-    @State private var newFileName = ""
 
     private var activeFilePath: String? {
         workspace.focusedFileURL?.resolvingSymlinksInPath().standardized.path
@@ -24,10 +22,22 @@ struct SidebarView: View {
         Set(workspace.explorerSelection.map { $0.resolvingSymlinksInPath().standardized.path })
     }
 
+    private var preferredCreationDirectory: URL {
+        let candidateURL = cursor ?? workspace.explorerSelection.first
+        if let candidateURL,
+           let item = visibleItems.first(where: { $0.url.standardized.path == candidateURL.standardized.path }) {
+            return item.isDirectory ? item.url : item.url.deletingLastPathComponent()
+        }
+        return workspace.rootURL
+    }
+
     private var treeActions: FileTreeActions {
         FileTreeActions(
             workspace: workspace,
             onSelect: { item in
+                if workspace.explorerPendingPermanentDelete != nil {
+                    workspace.cancelPendingPermanentDelete()
+                }
                 let modifiers = NSEvent.modifierFlags
                 select(item, extending: modifiers.contains(.shift), toggling: modifiers.contains(.command))
                 if modifiers.isDisjoint(with: [.shift, .command]) {
@@ -39,12 +49,13 @@ struct SidebarView: View {
                 treeFocused = true
             },
             onOpen: { workspace.openFile(url: $0) },
-            onNewFile: { workspace.promptNewFile(inside: $0) },
-            onNewFolder: { workspace.promptNewFolder(inside: $0) },
-            onRename: { workspace.promptRenameItem(at: $0, isDirectory: $1) },
+            onNewFile: { workspace.beginInlineNewFile(inside: $0) },
+            onNewFolder: { workspace.beginInlineNewFolder(inside: $0) },
+            onRename: { workspace.beginInlineRename(at: $0, isDirectory: $1) },
             onDuplicate: { workspace.duplicateItem(at: $0, isDirectory: $1) },
             onCopyPath: { workspace.copyPathToPasteboard($0, relative: $1) },
-            onRevealInFinder: { workspace.revealInFinder($0) }
+            onRevealInFinder: { workspace.revealInFinder($0) },
+            onRestoreTreeFocus: { treeFocused = true }
         )
     }
 
@@ -71,6 +82,18 @@ struct SidebarView: View {
     }
 
     private func treeKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+        if workspace.explorerInlineEdit != nil { return false }
+        if workspace.explorerPendingPermanentDelete != nil {
+            switch code {
+            case 36, 76:
+                _ = workspace.confirmPendingPermanentDelete()
+            case 53:
+                workspace.cancelPendingPermanentDelete()
+            default:
+                break
+            }
+            return true
+        }
         let selection = Array(workspace.explorerSelection)
         let rows = visibleItems
         let index = rows.firstIndex { $0.url == cursor }
@@ -80,7 +103,12 @@ struct SidebarView: View {
             switch code {
             case 8, 7: workspace.copyFiles(selection, cut: code == 7)
             case 9: workspace.pasteFiles(into: directory, move: flags.contains(.option))
-            case 51: workspace.trashFiles(selection)
+            case 51:
+                if flags.contains(.option) {
+                    workspace.requestPermanentDelete(selection, anchor: cursor)
+                } else {
+                    workspace.trashFiles(selection)
+                }
             default: return false
             }
             return true
@@ -89,7 +117,7 @@ struct SidebarView: View {
         case 53: workspace.explorerSelection = []; cursor = nil; anchor = nil
         case 36:
             if let current, selection.count == 1, selection.contains(current.url) {
-                workspace.promptRenameItem(at: current.url, isDirectory: current.isDirectory)
+                workspace.beginInlineRename(at: current.url, isDirectory: current.isDirectory)
             }
         case 125, 126:
             guard !rows.isEmpty else { return true }
@@ -165,8 +193,15 @@ struct SidebarView: View {
                         iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.15, minimum: 13),
                         helpText: L10n("sidebar.explorer.newFileHelp")
                     ) {
-                        newFileName = ""
-                        isCreatingFile.toggle()
+                        workspace.beginInlineNewFile(inside: preferredCreationDirectory)
+                    }
+
+                    ChromeGhostIconButton(
+                        icon: "folder.badge.plus",
+                        iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.15, minimum: 13),
+                        helpText: L10n("sidebar.explorer.newFolderHelp")
+                    ) {
+                        workspace.beginInlineNewFolder(inside: preferredCreationDirectory)
                     }
                 }
 
@@ -196,44 +231,6 @@ struct SidebarView: View {
                     .frame(height: 1)
             } else {
                 ChromeHairline()
-            }
-
-            if isCreatingFile {
-                HStack(spacing: 6) {
-                    TextField(L10n("sidebar.explorer.newFilePlaceholder"), text: $newFileName)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(
-                            Color(nsColor: isFloating ? IslandGlassPalette.softPillFill : ZedTheme.background)
-                        )
-                        .cornerRadius(4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color(nsColor: ZedTheme.cursor), lineWidth: 1)
-                        )
-                        .onSubmit {
-                            let trimmed = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                workspace.createFileInWorkspace(named: trimmed)
-                            }
-                            isCreatingFile = false
-                        }
-
-                    Button {
-                        isCreatingFile = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12))
-                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 6)
-                .padding(.bottom, 4)
             }
 
             if !workspace.hasWorkspaceOpen {
@@ -266,12 +263,27 @@ struct SidebarView: View {
                   GeometryReader { geo in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 1) {
+                            if let edit = workspace.explorerInlineEdit,
+                               edit.renameTargetPath == nil,
+                               edit.parentDirectoryPath == workspace.rootURL.standardized.path {
+                                ExplorerInlineCreateRowView(
+                                    workspace: workspace,
+                                    edit: edit,
+                                    depth: 0,
+                                    uiFontSize: themeManager.uiFontSize,
+                                    onRestoreTreeFocus: { treeFocused = true }
+                                )
+                                .id("inline-edit-\(edit.id.uuidString)")
+                            }
+
                             ForEach(workspace.rootItems) { item in
                                 FileTreeNodeView(
                                     item: item,
                                     activeFilePath: currentPath,
                                     inactiveSplitFilePath: secondaryPath,
                                     selectedPaths: selectedPaths,
+                                    inlineEdit: workspace.explorerInlineEdit,
+                                    pendingPermanentDelete: workspace.explorerPendingPermanentDelete,
                                     treeFocused: treeFocused,
                                     gitIgnoredPaths: workspace.gitIgnoredPaths,
                                     parentIgnored: false,
@@ -282,10 +294,19 @@ struct SidebarView: View {
                                     actions: actions
                                 )
                             }
-                            Spacer(minLength: 0)
+                            Color.clear
+                                .frame(maxWidth: .infinity, minHeight: 24)
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if workspace.explorerPendingPermanentDelete != nil {
+                                        workspace.cancelPendingPermanentDelete()
+                                    }
+                                }
                         }
                         .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
                         .padding(.vertical, 4)
+                        .padding(.bottom, workspace.explorerTrashUndoNotice != nil ? 44 : 0)
                         .contentShape(Rectangle())
                         .background(rootTargeted ? Color.accentColor.opacity(0.10) : .clear)
                         .dropDestination(for: ExplorerDrag.self) { items, _ in
@@ -296,12 +317,12 @@ struct SidebarView: View {
                             Button(L10n("tree.terminal")) { workspace.onOpenTerminalAt?(workspace.rootURL) }
                             Button(L10n("explorer.context.newFile")) {
                                 DispatchQueue.main.async {
-                                    workspace.promptNewFile(inside: workspace.rootURL)
+                                    workspace.beginInlineNewFile(inside: workspace.rootURL)
                                 }
                             }
                             Button(L10n("explorer.context.newFolder")) {
                                 DispatchQueue.main.async {
-                                    workspace.promptNewFolder(inside: workspace.rootURL)
+                                    workspace.beginInlineNewFolder(inside: workspace.rootURL)
                                 }
                             }
                             Divider()
@@ -350,8 +371,41 @@ struct SidebarView: View {
                           workspace.revealFile(workspace.focusedFileURL, explicit: false)
                       }
                   }
+                  .onChange(of: workspace.explorerInlineEdit?.id) { _, editID in
+                      guard let editID, let edit = workspace.explorerInlineEdit else { return }
+                      let targetID: String
+                      if let renamePath = edit.renameTargetPath {
+                          targetID = renamePath
+                      } else {
+                          targetID = "inline-edit-\(editID.uuidString)"
+                      }
+                      DispatchQueue.main.async {
+                          reader.scrollTo(targetID, anchor: .center)
+                      }
+                  }
+                  .onChange(of: workspace.explorerPendingPermanentDelete?.id) { _, pendingID in
+                      guard let pendingID else { return }
+                      DispatchQueue.main.async {
+                          reader.scrollTo("inline-perm-delete-\(pendingID.uuidString)", anchor: .center)
+                      }
+                  }
                   .onChange(of: workspace.rootURL) { _, _ in cursor = nil; anchor = nil }
                 }
+                .overlay(alignment: .bottom) {
+                    if let notice = workspace.explorerTrashUndoNotice {
+                        ExplorerTrashUndoBanner(
+                            notice: notice,
+                            uiFontSize: themeManager.uiCompactFontSize,
+                            onUndo: { _ = workspace.undoLastTrash() },
+                            onDismiss: { workspace.dismissTrashUndoNotice() },
+                            onHoverChanged: { workspace.setTrashUndoBannerHovered($0) }
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.easeInOut(duration: 0.16), value: workspace.explorerTrashUndoNotice?.id)
             }
         }
     }
@@ -401,6 +455,291 @@ private struct FileTreeActions {
     let onDuplicate: (URL, Bool) -> Void
     let onCopyPath: (URL, Bool) -> Void
     let onRevealInFinder: (URL) -> Void
+    let onRestoreTreeFocus: () -> Void
+}
+
+private struct ExplorerInlineErrorLine: View {
+    let message: String
+    let leadingIndent: CGFloat
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Spacer().frame(width: leadingIndent)
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 10))
+                .foregroundColor(Color.red.opacity(0.9))
+            Text(message)
+                .font(.system(size: 10.5))
+                .foregroundColor(Color.red.opacity(0.9))
+                .lineLimit(2)
+            Spacer()
+        }
+        .padding(.trailing, 8)
+        .padding(.vertical, 2)
+    }
+}
+
+private struct ExplorerInlineCreateRowView: View {
+    @ObservedObject var workspace: WorkspaceState
+    let edit: ExplorerInlineEdit
+    let depth: Int
+    let uiFontSize: CGFloat
+    let onRestoreTreeFocus: () -> Void
+
+    private var isFolder: Bool {
+        if case .newFolder = edit.kind { return true }
+        return false
+    }
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { workspace.explorerInlineEdit?.id == edit.id ? (workspace.explorerInlineEdit?.draftName ?? "") : edit.draftName },
+            set: { workspace.updateExplorerInlineDraft($0) }
+        )
+    }
+
+    private var iconSpec: (name: String, color: NSColor) {
+        if isFolder {
+            return ("folder", ZedTheme.function)
+        }
+        let trimmed = (workspace.explorerInlineEdit?.draftName ?? edit.draftName).trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ("doc.text", ZedTheme.mutedText)
+        }
+        let lang = CodeLanguage.detect(from: URL(fileURLWithPath: trimmed))
+        return (lang.iconName, lang.iconColor)
+    }
+
+    private var placeholder: String {
+        isFolder ? L10n("explorer.dialog.newFolderPlaceholder") : L10n("explorer.dialog.newFilePlaceholder")
+    }
+
+    var body: some View {
+        let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
+        let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
+        let indent = CGFloat(depth) * 14 + 8
+        let hasError = (edit.errorMessage?.isEmpty == false)
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let icon = iconSpec
+
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 5) {
+                Spacer().frame(width: indent)
+                Spacer().frame(width: max(12, chevronSize + 2))
+                Image(systemName: icon.name)
+                    .font(.system(size: rowIconSize))
+                    .foregroundColor(Color(nsColor: icon.color))
+
+                InlineEditableTextField(
+                    sessionID: edit.id,
+                    text: draftBinding,
+                    placeholder: placeholder,
+                    font: ThemeManager.shared.uiNSFont(size: uiFontSize),
+                    textColor: ZedTheme.primaryText,
+                    selectStemOnly: false,
+                    selectAllOnFocus: false,
+                    onSubmit: {
+                        let folderMode = isFolder
+                        let finished = workspace.commitExplorerInlineEdit(cancelOnError: false)
+                        if finished && folderMode {
+                            onRestoreTreeFocus()
+                        }
+                        return finished
+                    },
+                    onCancel: {
+                        workspace.cancelExplorerInlineEdit()
+                        onRestoreTreeFocus()
+                    },
+                    onBlur: {
+                        guard workspace.explorerInlineEdit?.id == edit.id else { return }
+                        _ = workspace.commitExplorerInlineEdit(cancelOnError: true)
+                    }
+                )
+                .frame(height: max(18, uiFontSize + 5))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(nsColor: isFloating ? IslandGlassPalette.softPillFill : ZedTheme.background))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(hasError ? Color.red.opacity(0.85) : Color(nsColor: ZedTheme.cursor), lineWidth: 1)
+                )
+            }
+            .padding(.vertical, 2.5)
+            .padding(.trailing, 8)
+
+            if let errorMessage = edit.errorMessage, !errorMessage.isEmpty {
+                ExplorerInlineErrorLine(
+                    message: errorMessage,
+                    leadingIndent: indent + max(12, chevronSize + 2) + 5 + rowIconSize + 5
+                )
+            }
+        }
+    }
+}
+
+private struct ExplorerInlinePermanentDeleteConfirmView: View {
+    let pending: ExplorerPendingPermanentDelete
+    let depth: Int
+    let uiFontSize: CGFloat
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+
+    private var titleText: String {
+        if pending.targets.count == 1, let only = pending.targets.first {
+            return L10n("explorer.dialog.deletePermanentlyTitle", only.lastPathComponent)
+        }
+        return L10n("explorer.dialog.deletePermanentlyMultiTitle", pending.targets.count)
+    }
+
+    private var detailText: String {
+        let base = L10n("explorer.dialog.deletePermanentlyMessage")
+        guard pending.targets.count > 1 else { return base }
+        let preview = pending.targets.prefix(4).map(\.lastPathComponent).joined(separator: ", ")
+        let overflow = pending.targets.count > 4 ? " +\(pending.targets.count - 4)" : ""
+        return "\(preview)\(overflow) — \(base)"
+    }
+
+    var body: some View {
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let indent = min(CGFloat(depth) * 14 + 8, 42)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color.red.opacity(0.92))
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(titleText)
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: max(10.5, uiFontSize - 0.5), weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .lineLimit(2)
+
+                    Text(detailText)
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: max(10, uiFontSize - 1.5)))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+
+                Button {
+                    onCancel()
+                } label: {
+                    Text(L10n("common.cancel"))
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: max(10, uiFontSize - 1), weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color(nsColor: isFloating ? IslandGlassPalette.softPillFill : ZedTheme.hoverBackground))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onConfirm()
+                } label: {
+                    Text(L10n("explorer.dialog.deletePermanentlyConfirm"))
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: max(10, uiFontSize - 1), weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.red.opacity(0.88))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(nsColor: isFloating ? IslandGlassPalette.popoverTint : ZedTheme.background))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.42), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(ZedTheme.isDark ? 0.30 : 0.10), radius: 6, x: 0, y: 2)
+        .padding(.leading, indent)
+        .padding(.trailing, 8)
+        .padding(.vertical, 3)
+    }
+}
+
+private struct ExplorerTrashUndoBanner: View {
+    let notice: ExplorerTrashUndoNotice
+    let uiFontSize: CGFloat
+    let onUndo: () -> Void
+    let onDismiss: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    var body: some View {
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        HStack(spacing: 7) {
+            Image(systemName: "trash")
+                .font(.system(size: 11))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+
+            Text(L10n("status.movedToTrashFormat", notice.summaryName))
+                .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            Button {
+                onUndo()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(L10n("common.undo"))
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize, weight: .semibold))
+                }
+                .foregroundColor(Color(nsColor: ZedTheme.function))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color(nsColor: ZedTheme.function).opacity(0.14))
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(nsColor: isFloating ? IslandGlassPalette.popoverTint : ZedTheme.background))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color(nsColor: ZedTheme.border), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(ZedTheme.isDark ? 0.35 : 0.14), radius: 8, x: 0, y: 3)
+        .onHover(perform: onHoverChanged)
+    }
 }
 
 private struct FileTreeNodeView: View {
@@ -408,6 +747,8 @@ private struct FileTreeNodeView: View {
     let activeFilePath: String?
     let inactiveSplitFilePath: String?
     let selectedPaths: Set<String>
+    let inlineEdit: ExplorerInlineEdit?
+    let pendingPermanentDelete: ExplorerPendingPermanentDelete?
     let treeFocused: Bool
     let gitIgnoredPaths: Set<String>
     let parentIgnored: Bool
@@ -424,12 +765,40 @@ private struct FileTreeNodeView: View {
         return selected.contains(item.url) ? Array(selected) : [item.url]
     }
 
+    private var activeRenameEdit: ExplorerInlineEdit? {
+        guard let edit = inlineEdit, edit.renameTargetPath == item.url.standardized.path else {
+            return nil
+        }
+        return edit
+    }
+
+    private var childInlineCreateEdit: ExplorerInlineEdit? {
+        guard item.isDirectory,
+              let edit = inlineEdit,
+              edit.renameTargetPath == nil,
+              edit.parentDirectoryPath == item.url.standardized.path else {
+            return nil
+        }
+        return edit
+    }
+
     private var isActiveFile: Bool {
         !item.isDirectory && activeFilePath == item.canonicalPath
     }
 
     private var isSecondarySplitFile: Bool {
         !item.isDirectory && !isActiveFile && inactiveSplitFilePath == item.canonicalPath
+    }
+
+    private var isPendingPermanentDeleteTarget: Bool {
+        pendingPermanentDelete?.canonicalTargetPaths.contains(item.canonicalPath) == true
+    }
+
+    private var anchoredPermanentDelete: ExplorerPendingPermanentDelete? {
+        guard let pending = pendingPermanentDelete, pending.anchorPath == item.url.standardized.path else {
+            return nil
+        }
+        return pending
     }
 
     private var isSelected: Bool {
@@ -444,13 +813,16 @@ private struct FileTreeNodeView: View {
         let _ = themeCacheKey
         let _ = uiFontFamily
         let ignored = isIgnored
+        let renameEdit = activeRenameEdit
+        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let indent = CGFloat(depth) * 14 + 8
+        let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
+        let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Spacer()
-                    .frame(width: CGFloat(depth) * 14 + 8)
+                    .frame(width: indent)
 
-                let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
-                let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
                 if item.isDirectory {
                     Image(systemName: item.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: chevronSize, weight: .semibold))
@@ -462,46 +834,108 @@ private struct FileTreeNodeView: View {
                         .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : ZedTheme.function))
                 } else {
                     Spacer().frame(width: max(12, chevronSize + 2))
-                    Image(systemName: item.language.iconName)
+                    let previewLang: CodeLanguage = {
+                        if let renameEdit {
+                            let trimmed = renameEdit.draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                return CodeLanguage.detect(from: URL(fileURLWithPath: trimmed))
+                            }
+                        }
+                        return item.language
+                    }()
+                    Image(systemName: previewLang.iconName)
                         .font(.system(size: rowIconSize))
-                        .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : item.language.iconColor))
+                        .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : previewLang.iconColor))
                 }
 
-                Text(item.name)
-                    .fontWeight(isActiveFile ? .semibold : (isSecondarySplitFile ? .medium : .regular))
-                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
-                    .foregroundColor(
-                        (isActiveFile || isSelected)
-                            ? Color(nsColor: ZedTheme.primaryText)
-                            : Color(nsColor: ignored ? ZedTheme.mutedText : (isSecondarySplitFile ? ZedTheme.primaryText.withAlphaComponent(0.82) : ZedTheme.secondaryText))
+                if let renameEdit {
+                    let hasError = (renameEdit.errorMessage?.isEmpty == false)
+                    let draftBinding = Binding(
+                        get: { actions.workspace.explorerInlineEdit?.id == renameEdit.id ? (actions.workspace.explorerInlineEdit?.draftName ?? item.name) : renameEdit.draftName },
+                        set: { actions.workspace.updateExplorerInlineDraft($0) }
                     )
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    InlineEditableTextField(
+                        sessionID: renameEdit.id,
+                        text: draftBinding,
+                        placeholder: item.name,
+                        font: ThemeManager.shared.uiNSFont(size: uiFontSize),
+                        textColor: ZedTheme.primaryText,
+                        selectStemOnly: !item.isDirectory,
+                        selectAllOnFocus: item.isDirectory,
+                        onSubmit: {
+                            let finished = actions.workspace.commitExplorerInlineEdit(cancelOnError: false)
+                            if finished {
+                                actions.onRestoreTreeFocus()
+                            }
+                            return finished
+                        },
+                        onCancel: {
+                            actions.workspace.cancelExplorerInlineEdit()
+                            actions.onRestoreTreeFocus()
+                        },
+                        onBlur: {
+                            guard actions.workspace.explorerInlineEdit?.id == renameEdit.id else { return }
+                            _ = actions.workspace.commitExplorerInlineEdit(cancelOnError: true)
+                        }
+                    )
+                    .frame(height: max(18, uiFontSize + 5))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color(nsColor: isFloating ? IslandGlassPalette.softPillFill : ZedTheme.background))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(hasError ? Color.red.opacity(0.85) : Color(nsColor: ZedTheme.cursor), lineWidth: 1)
+                    )
+                } else {
+                    Text(item.name)
+                        .fontWeight(isActiveFile ? .semibold : (isSecondarySplitFile ? .medium : .regular))
+                        .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
+                        .foregroundColor(
+                            (isActiveFile || isSelected)
+                                ? Color(nsColor: ZedTheme.primaryText)
+                                : Color(nsColor: ignored ? ZedTheme.mutedText : (isSecondarySplitFile ? ZedTheme.primaryText.withAlphaComponent(0.82) : ZedTheme.secondaryText))
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                Spacer()
+                    Spacer()
+                }
             }
-            .opacity(ignored && !isSelected && !isActiveFile ? 0.65 : 1.0)
-            .padding(.vertical, 3.5)
+            .opacity(ignored && !isSelected && !isActiveFile && renameEdit == nil ? 0.65 : 1.0)
+            .padding(.vertical, renameEdit != nil ? 2.5 : 3.5)
             .padding(.trailing, 8)
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(
-                        isSelected
-                            ? Color(nsColor: ZedTheme.selectionBackground).opacity(treeFocused ? 0.78 : 0.48)
-                            : (isActiveFile
-                                ? Color(nsColor: ZedTheme.activeLineBackground).opacity(0.95)
-                                : (isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear))
+                        renameEdit != nil
+                            ? Color.clear
+                            : (isPendingPermanentDeleteTarget
+                                ? Color.red.opacity(0.12)
+                                : (isSelected
+                                    ? Color(nsColor: ZedTheme.selectionBackground).opacity(treeFocused ? 0.78 : 0.48)
+                                    : (isActiveFile
+                                        ? Color(nsColor: ZedTheme.activeLineBackground).opacity(0.95)
+                                        : (isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear))))
                     )
                     .padding(.horizontal, 4)
             )
             .overlay(alignment: .leading) {
-                if isActiveFile {
+                if isPendingPermanentDeleteTarget && renameEdit == nil {
+                    RoundedRectangle(cornerRadius: 1.25)
+                        .fill(Color.red.opacity(0.85))
+                        .frame(width: 2.5)
+                        .padding(.vertical, 3)
+                        .padding(.leading, 4)
+                } else if isActiveFile && renameEdit == nil {
                     RoundedRectangle(cornerRadius: 1.25)
                         .fill(Color(nsColor: ZedTheme.cursor))
                         .frame(width: 2.5)
                         .padding(.vertical, 3)
                         .padding(.leading, 4)
-                } else if isSecondarySplitFile {
+                } else if isSecondarySplitFile && renameEdit == nil {
                     RoundedRectangle(cornerRadius: 1)
                         .fill(Color(nsColor: ZedTheme.mutedText).opacity(0.55))
                         .frame(width: 2)
@@ -514,7 +948,11 @@ private struct FileTreeNodeView: View {
                 isHovered = hovering
             }
             .id(item.id)
-            .onTapGesture { actions.onSelect(item) }
+            .onTapGesture {
+                if renameEdit == nil {
+                    actions.onSelect(item)
+                }
+            }
             .draggable(ExplorerDrag(urls: selection, owner: actions.workspace.workspaceID))
             .dropDestination(for: ExplorerDrag.self) { items, _ in
                 actions.workspace.dropFiles(items, into: item.isDirectory ? item.url : item.url.deletingLastPathComponent())
@@ -561,9 +999,17 @@ private struct FileTreeNodeView: View {
                 Button(L10n("explorer.context.duplicate")) {
                     actions.onDuplicate(item.url, item.isDirectory)
                 }
-                Button(L10n("explorer.context.delete"), role: .destructive) {
+                Button(L10n("explorer.context.delete")) {
                     let urls = selection
                     DispatchQueue.main.async { actions.workspace.trashFiles(urls) }
+                }
+                Button(L10n("explorer.context.deletePermanently"), role: .destructive) {
+                    let urls = selection
+                    let anchorURL = item.url
+                    DispatchQueue.main.async {
+                        actions.workspace.requestPermanentDelete(urls, anchor: anchorURL)
+                        actions.onRestoreTreeFocus()
+                    }
                 }
 
                 Divider()
@@ -580,22 +1026,60 @@ private struct FileTreeNodeView: View {
                 }
             }
 
-            if item.isDirectory && item.isExpanded, let children = item.children {
-                ForEach(children) { child in
-                    FileTreeNodeView(
-                        item: child,
-                        activeFilePath: activeFilePath,
-                        inactiveSplitFilePath: inactiveSplitFilePath,
-                        selectedPaths: selectedPaths,
-                        treeFocused: treeFocused,
-                        gitIgnoredPaths: gitIgnoredPaths,
-                        parentIgnored: ignored,
-                        uiFontSize: uiFontSize,
-                        uiFontFamily: uiFontFamily,
-                        themeCacheKey: themeCacheKey,
+            if let renameEdit, let errorMessage = renameEdit.errorMessage, !errorMessage.isEmpty {
+                ExplorerInlineErrorLine(
+                    message: errorMessage,
+                    leadingIndent: indent + max(12, chevronSize + 2) + 5 + rowIconSize + 5
+                )
+            }
+
+            if let pending = anchoredPermanentDelete {
+                ExplorerInlinePermanentDeleteConfirmView(
+                    pending: pending,
+                    depth: depth,
+                    uiFontSize: uiFontSize,
+                    onConfirm: {
+                        _ = actions.workspace.confirmPendingPermanentDelete()
+                        actions.onRestoreTreeFocus()
+                    },
+                    onCancel: {
+                        actions.workspace.cancelPendingPermanentDelete()
+                        actions.onRestoreTreeFocus()
+                    }
+                )
+                .id("inline-perm-delete-\(pending.id.uuidString)")
+            }
+
+            if item.isDirectory && item.isExpanded {
+                if let createEdit = childInlineCreateEdit {
+                    ExplorerInlineCreateRowView(
+                        workspace: actions.workspace,
+                        edit: createEdit,
                         depth: depth + 1,
-                        actions: actions
+                        uiFontSize: uiFontSize,
+                        onRestoreTreeFocus: actions.onRestoreTreeFocus
                     )
+                    .id("inline-edit-\(createEdit.id.uuidString)")
+                }
+                if let children = item.children {
+                    ForEach(children) { child in
+                        FileTreeNodeView(
+                            item: child,
+                            activeFilePath: activeFilePath,
+                            inactiveSplitFilePath: inactiveSplitFilePath,
+                            selectedPaths: selectedPaths,
+                            inlineEdit: inlineEdit,
+                            pendingPermanentDelete: pendingPermanentDelete,
+                            treeFocused: treeFocused,
+                            gitIgnoredPaths: gitIgnoredPaths,
+                            parentIgnored: ignored,
+                            uiFontSize: uiFontSize,
+                            uiFontFamily: uiFontFamily,
+                            themeCacheKey: themeCacheKey,
+                            depth: depth + 1,
+                            actions: actions
+                        )
+                    }
                 }
             }
         }
