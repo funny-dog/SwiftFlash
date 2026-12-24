@@ -121,7 +121,7 @@ struct AIChatView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "creditcard")
                             .font(.system(size: 10))
-                        Text(balance.label)
+                        Text(balance.isCredits ? L10n("ai.chat.creditsFormat", balance.label) : balance.label)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     }
                     .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
@@ -133,7 +133,7 @@ struct AIChatView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(L10n("ai.chat.balanceHelp"))
+                .help(balance.detail.map { "\($0)\n\(L10n("ai.chat.balanceHelp"))" } ?? L10n("ai.chat.balanceHelp"))
             } else if store.isRefreshingMeta {
                 ProgressView()
                     .controlSize(.mini)

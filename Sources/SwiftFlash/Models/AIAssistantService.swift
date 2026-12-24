@@ -4,7 +4,7 @@ import Foundation
 // MARK: - AI assistant settings (inline completion etc.)
 
 /// Settings for editor AI features. The provider (gateway URL + API key) is shared with the
-/// commit-message AI (`CommitMessageSettingsStore`), so e.g. a Zed-configured workbuddy gateway
+/// commit-message AI (`CommitMessageSettingsStore`), so a local or remote OpenAI-compatible gateway
 /// powers commits and inline completion alike.
 @MainActor
 final class AIAssistantSettings: ObservableObject {
@@ -85,6 +85,14 @@ struct AIModelInfo: Identifiable, Equatable, Sendable {
 
 struct AIBalanceInfo: Equatable, Sendable {
     let label: String
+    let isCredits: Bool
+    let detail: String?
+
+    init(label: String, isCredits: Bool = false, detail: String? = nil) {
+        self.label = label
+        self.isCredits = isCredits
+        self.detail = detail
+    }
 }
 
 // MARK: - Chat client
@@ -245,8 +253,8 @@ enum AIChatClient {
         }
     }
 
-    /// Queries documented public balance/credits endpoints only (DeepSeek, OpenRouter).
-    /// Returns nil when the provider has no documented balance endpoint or the request fails.
+    /// Queries balance/credits for known providers (DeepSeek, OpenRouter) and local loopback gateways.
+    /// For local loopback gateways, tries `<apiURL>/credits` first for detailed groups, then falls back to `/status`.
     static func fetchBalance(
         config: CommitMessageAIConfig,
         timeout: TimeInterval = 8
@@ -256,6 +264,17 @@ enum AIChatClient {
               let apiKey = CommitMessageGenerator.resolveAPIKey(config: config),
               !apiKey.isEmpty else {
             return nil
+        }
+
+        // Local loopback OpenAI-compatible proxy
+        if CommitMessageGenerator.isLoopbackHost(host) {
+            let providerKey = baseURL.pathComponents.first(where: { $0 != "/" })
+            return await fetchLocalProxyBalance(
+                baseURL: baseURL,
+                providerKey: providerKey,
+                apiKey: apiKey,
+                timeout: timeout
+            )
         }
 
         let endpointURL: URL?
@@ -310,6 +329,151 @@ enum AIChatClient {
             return nil
         }
         return parser(data)
+    }
+
+    private static func fetchLocalProxyBalance(
+        baseURL: URL,
+        providerKey: String?,
+        apiKey: String,
+        timeout: TimeInterval
+    ) async -> AIBalanceInfo? {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = timeout
+        sessionConfig.timeoutIntervalForResource = timeout
+        sessionConfig.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        // 1. Prefer detailed `<apiURL>/credits` endpoint if exposed by the proxy.
+        var normalizedBase = baseURL.absoluteString
+        while normalizedBase.hasSuffix("/") { normalizedBase.removeLast() }
+        if let creditsURL = URL(string: "\(normalizedBase)/credits") {
+            var req = URLRequest(url: creditsURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = timeout
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            if let (data, response) = try? await session.data(for: req),
+               !Task.isCancelled,
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               data.count <= maxResponseBytes,
+               let parsed = parseLocalProxyCreditsDetail(data) {
+                return parsed
+            }
+        }
+
+        // 2. Fallback to `<origin>/status` -> `providers.<providerKey>.credits`.
+        guard let providerKey, !providerKey.isEmpty,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.path = "/status"
+        components.query = nil
+        components.fragment = nil
+        guard let statusURL = components.url else { return nil }
+
+        var statusReq = URLRequest(url: statusURL)
+        statusReq.httpMethod = "GET"
+        statusReq.timeoutInterval = timeout
+        statusReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await session.data(for: statusReq),
+              !Task.isCancelled,
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              data.count <= maxResponseBytes,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let providers = json["providers"] as? [String: Any] else {
+            return nil
+        }
+
+        let providerObj = (providers[providerKey] as? [String: Any])
+            ?? providers.first(where: { $0.key.lowercased() == providerKey.lowercased() })?.value as? [String: Any]
+        guard let creditsValue = providerObj?["credits"],
+              let formatted = formatCreditsNumber(creditsValue) else {
+            return nil
+        }
+        return AIBalanceInfo(label: formatted, isCredits: true, detail: nil)
+    }
+
+    private static func parseLocalProxyCreditsDetail(_ data: Data) -> AIBalanceInfo? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+
+        // Compact format: { total, plan, groups: [{ name, remain }] }
+        if let info = buildCreditsInfo(
+            total: json["total"],
+            plan: json["plan"] as? String,
+            groups: json["groups"] as? [[String: Any]],
+            nameKey: "name",
+            remainKey: "remain"
+        ) {
+            return info
+        }
+
+        // Upstream format: { data: { TotalCredits, SubscriptionPackageName, CreditGroups: [{ Name, CycleRemainCapacity }] } }
+        if let payload = json["data"] as? [String: Any] {
+            return buildCreditsInfo(
+                total: payload["TotalCredits"],
+                plan: payload["SubscriptionPackageName"] as? String,
+                groups: payload["CreditGroups"] as? [[String: Any]],
+                nameKey: "Name",
+                remainKey: "CycleRemainCapacity"
+            )
+        }
+        return nil
+    }
+
+    private static func buildCreditsInfo(
+        total: Any?,
+        plan: String?,
+        groups: [[String: Any]]?,
+        nameKey: String,
+        remainKey: String
+    ) -> AIBalanceInfo? {
+        guard let total, let formattedTotal = formatCreditsNumber(total) else {
+            return nil
+        }
+        var lines: [String] = []
+        if let plan, !plan.isEmpty {
+            lines.append(plan)
+        }
+        if let groups {
+            for g in groups {
+                guard let name = g[nameKey] as? String,
+                      let remain = g[remainKey],
+                      let remainNum = parseDouble(remain), remainNum > 0,
+                      let remainStr = formatCreditsNumber(remain) else { continue }
+                lines.append("\(name): \(remainStr)")
+            }
+        }
+        return AIBalanceInfo(
+            label: formattedTotal,
+            isCredits: true,
+            detail: lines.isEmpty ? nil : lines.joined(separator: "\n")
+        )
+    }
+
+    private static func parseDouble(_ value: Any) -> Double? {
+        if let num = value as? NSNumber {
+            return num.doubleValue
+        }
+        if let str = value as? String {
+            return Double(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func formatCreditsNumber(_ value: Any) -> String? {
+        guard let doubleValue = parseDouble(value), doubleValue.isFinite else { return nil }
+        let rounded = (doubleValue * 100).rounded() / 100
+        if abs(rounded - rounded.rounded()) < 0.005 {
+            return String(format: "%.0f", rounded)
+        }
+        var formatted = String(format: "%.2f", rounded)
+        while formatted.hasSuffix("0") { formatted.removeLast() }
+        if formatted.hasSuffix(".") { formatted.removeLast() }
+        return formatted
     }
 }
 
