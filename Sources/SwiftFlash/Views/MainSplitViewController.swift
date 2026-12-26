@@ -8,7 +8,7 @@ final class WorkspaceOverlayContainerView<Content: View>: NSHostingView<Content>
     weak var workspace: WorkspaceState?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let workspace, workspace.activeOverlay != .none else {
+        guard let workspace, workspace.activeOverlay != .none || workspace.tabSwitcher != nil else {
             return nil
         }
         return super.hitTest(point)
@@ -25,10 +25,14 @@ final class EditorTerminalSplitController: NSViewController {
     private(set) var editorWrapper: IslandWrapperViewController!
     private(set) var terminalWrapper: IslandWrapperViewController!
     private var terminalVisibleCancellable: AnyCancellable?
+    private var savedBottomThickness: CGFloat = 210
+    private var savedRightThickness: CGFloat = 340
+    private(set) var currentDockPosition: ToolPanelDockPosition = .bottom
 
     init(workspace: WorkspaceState) {
         self.workspace = workspace
         self.terminalManager = TerminalTabManager(workingDirectory: workspace.rootURL)
+        self.workspace.terminalManagerRef = self.terminalManager
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -55,13 +59,14 @@ final class EditorTerminalSplitController: NSViewController {
 
         splitContainer = IslandSplitContainerView(
             axis: .vertical,
+            pinnedSide: .second,
             firstView: editorWrapper.view,
             secondView: terminalWrapper.view
         )
         splitContainer.firstMinThickness = 220
         splitContainer.secondMinThickness = 140
         splitContainer.secondMaxThickness = 460
-        splitContainer.secondPreferredThickness = 210
+        splitContainer.secondPreferredThickness = savedBottomThickness
         splitContainer.isSecondCollapsed = !workspace.isTerminalVisible
         splitContainer.onCollapseStateChanged = { [weak self] in
             guard let self else { return }
@@ -86,16 +91,94 @@ final class EditorTerminalSplitController: NSViewController {
             }
     }
 
-    func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
+    func applyLayoutStyle(isFloating: Bool, isCompact: Bool, metrics: FloatingLayoutMetrics) {
         splitContainer?.isFloatingMode = isFloating
+        splitContainer?.isCompactMode = isCompact
         splitContainer?.floatingSpacing = metrics.islandSpacing
         splitContainer?.refreshDividerAppearance()
         editorWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
         terminalWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
     }
 
+    func applyDockPosition(_ dock: ToolPanelDockPosition) {
+        guard let split = splitContainer else { return }
+        if currentDockPosition != dock {
+            // Save thickness of the outgoing dock orientation before switching axes.
+            if currentDockPosition == .bottom {
+                savedBottomThickness = split.secondPreferredThickness
+            } else {
+                savedRightThickness = split.secondPreferredThickness
+            }
+            currentDockPosition = dock
+        }
+
+        switch dock {
+        case .bottom:
+            split.firstMinThickness = 180
+            split.secondMinThickness = 140
+            split.secondMaxThickness = 480
+            split.secondPreferredThickness = savedBottomThickness
+            split.setAxis(.vertical)
+        case .right:
+            split.firstMinThickness = 280
+            split.secondMinThickness = 220
+            split.secondMaxThickness = 680
+            split.secondPreferredThickness = savedRightThickness
+            split.setAxis(.horizontal)
+        }
+    }
+
+    func applyMaximized(_ maximized: Bool) {
+        guard let split = splitContainer else { return }
+        if maximized && split.isSecondCollapsed {
+            split.isSecondCollapsed = false
+        }
+        split.isSecondMaximized = maximized
+    }
+
+    var currentBottomHeight: Double? {
+        guard let split = splitContainer else { return nil }
+        if currentDockPosition == .bottom {
+            return split.isSecondCollapsed ? nil : Double(split.secondPreferredThickness)
+        }
+        return Double(savedBottomThickness)
+    }
+
+    var currentRightWidth: Double? {
+        guard let split = splitContainer else { return nil }
+        if currentDockPosition == .right {
+            return split.isSecondCollapsed ? nil : Double(split.secondPreferredThickness)
+        }
+        return Double(savedRightThickness)
+    }
+
+    func applySavedBottomHeight(_ height: Double) {
+        let clamped = max(140, min(480, CGFloat(height)))
+        savedBottomThickness = clamped
+        if currentDockPosition == .bottom {
+            splitContainer?.secondPreferredThickness = clamped
+            splitContainer?.needsLayout = true
+        }
+    }
+
+    func applySavedRightWidth(_ width: Double) {
+        let clamped = max(220, min(680, CGFloat(width)))
+        savedRightThickness = clamped
+        if currentDockPosition == .right {
+            splitContainer?.secondPreferredThickness = clamped
+            splitContainer?.needsLayout = true
+        }
+    }
+
     func toggleTerminal() {
+        if workspace.isTerminalHostedInEditor {
+            workspace.focusTerminalEditorTab()
+            return
+        }
         let shouldCollapse = !splitContainer.isSecondCollapsed
+        if shouldCollapse && workspace.isToolPanelMaximized {
+            workspace.setToolPanelMaximized(false)
+        }
         splitContainer.isSecondCollapsed = shouldCollapse
         if shouldCollapse {
             workspace.onFocusEditorRequested?()
@@ -103,6 +186,10 @@ final class EditorTerminalSplitController: NSViewController {
     }
 
     func showBottomPanel(tab: BottomPanelTab) {
+        if tab == .terminal && workspace.isTerminalHostedInEditor {
+            workspace.focusTerminalEditorTab()
+            return
+        }
         workspace.bottomPanelTab = tab
         if splitContainer.isSecondCollapsed {
             splitContainer.isSecondCollapsed = false
@@ -110,7 +197,11 @@ final class EditorTerminalSplitController: NSViewController {
     }
 
     func createNewTerminalTab() {
-        showBottomPanel(tab: .terminal)
+        if workspace.isTerminalHostedInEditor {
+            workspace.focusTerminalEditorTab()
+        } else {
+            showBottomPanel(tab: .terminal)
+        }
         terminalManager.createTab(in: workspace.rootURL)
     }
 
@@ -220,12 +311,21 @@ final class MainSplitViewController: NSViewController {
             self?.rightSplitController.showBottomPanel(tab: tab)
         }
         workspace.onOpenTerminalAt = { [weak self] directory in
-            self?.rightSplitController.showBottomPanel(tab: .terminal)
-            self?.rightSplitController.terminalManager.createTab(in: directory)
+            guard let self else { return }
+            if self.workspace.isTerminalHostedInEditor {
+                self.workspace.focusTerminalEditorTab()
+            } else {
+                self.rightSplitController.showBottomPanel(tab: .terminal)
+            }
+            self.rightSplitController.terminalManager.createTab(in: directory)
         }
         workspace.onRunCommandInTerminal = { [weak self] command, directory in
             guard let self else { return }
-            self.rightSplitController.showBottomPanel(tab: .terminal)
+            if self.workspace.isTerminalHostedInEditor {
+                self.workspace.focusTerminalEditorTab()
+            } else {
+                self.rightSplitController.showBottomPanel(tab: .terminal)
+            }
             let tab = self.rightSplitController.terminalManager.createTab(in: directory)
             tab.sendCommand(command)
         }
@@ -242,13 +342,22 @@ final class MainSplitViewController: NSViewController {
             split.needsLayout = true
         }
         workspace.onQueryBottomPanelHeight = { [weak self] in
-            guard let self, let split = self.rightSplitController.splitContainer, !split.isSecondCollapsed else { return nil }
-            return Double(split.secondPreferredThickness)
+            self?.rightSplitController.currentBottomHeight
         }
         workspace.onApplyBottomPanelHeight = { [weak self] height in
-            guard let split = self?.rightSplitController.splitContainer else { return }
-            split.secondPreferredThickness = max(split.secondMinThickness, min(split.secondMaxThickness, CGFloat(height)))
-            split.needsLayout = true
+            self?.rightSplitController.applySavedBottomHeight(height)
+        }
+        workspace.onQueryToolPanelSideWidth = { [weak self] in
+            self?.rightSplitController.currentRightWidth
+        }
+        workspace.onApplyToolPanelSideWidth = { [weak self] width in
+            self?.rightSplitController.applySavedRightWidth(width)
+        }
+        workspace.onApplyToolPanelDock = { [weak self] dock in
+            self?.rightSplitController.applyDockPosition(dock)
+        }
+        workspace.onApplyToolPanelMaximized = { [weak self] maximized in
+            self?.rightSplitController.applyMaximized(maximized)
         }
         workspace.onExportTerminalLayout = { [weak self] in
             self?.rightSplitController.terminalManager.exportPersistedLayout()
@@ -340,16 +449,18 @@ final class MainSplitViewController: NSViewController {
         rightSplitController.toggleTerminal()
     }
 
-    func applyLayoutStyle(isFloating: Bool, metrics: FloatingLayoutMetrics) {
+    func applyLayoutStyle(isFloating: Bool, isCompact: Bool, metrics: FloatingLayoutMetrics) {
         splitContainer?.isFloatingMode = isFloating
+        splitContainer?.isCompactMode = isCompact
         splitContainer?.floatingSpacing = metrics.islandSpacing
         splitContainer?.refreshDividerAppearance()
         sidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
         editorAISplitContainer?.isFloatingMode = isFloating
+        editorAISplitContainer?.isCompactMode = isCompact
         editorAISplitContainer?.floatingSpacing = metrics.islandSpacing
         editorAISplitContainer?.refreshDividerAppearance()
         aiSidebarWrapper?.applyStyle(isFloating: isFloating, cornerRadius: metrics.cornerRadius)
-        rightSplitController?.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
+        rightSplitController?.applyLayoutStyle(isFloating: isFloating, isCompact: isCompact, metrics: metrics)
     }
 
     func shutdownTerminal() {
@@ -380,7 +491,7 @@ final class RootIDEViewController: NSViewController {
     private var splitBottomConstraint: NSLayoutConstraint!
 
     private var lastAppliedMetrics: FloatingLayoutMetrics?
-    private var lastAppliedIsFloating: Bool?
+    private var lastAppliedStyle: WindowLayoutStyle?
     private var themeCancellable: AnyCancellable?
     private var overlayCancellable: AnyCancellable?
     private var windowObservers: [NSObjectProtocol] = []
@@ -556,7 +667,8 @@ final class RootIDEViewController: NSViewController {
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        guard ThemeManager.shared.windowLayoutStyle == .floatingIslands else { return }
+        let style = ThemeManager.shared.windowLayoutStyle
+        guard style == .floatingIslands || style == .compact else { return }
         applyLayoutAndAppearance(force: false)
     }
 
@@ -578,18 +690,35 @@ final class RootIDEViewController: NSViewController {
     }
 
     private func applyLayoutAndAppearance(force: Bool) {
-        let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
+        let style = ThemeManager.shared.windowLayoutStyle
+        let isFloating = style == .floatingIslands
+        let isCompact = style == .compact
         let isFullScreen = view.window?.styleMask.contains(.fullScreen) ?? false
         let metrics = FloatingLayoutMetrics.resolve(for: view.bounds.size, isFullScreen: isFullScreen)
 
-        if !force, lastAppliedIsFloating == isFloating, lastAppliedMetrics == metrics {
+        if !force, lastAppliedStyle == style, lastAppliedMetrics == metrics {
             return
         }
-        lastAppliedIsFloating = isFloating
+        let previousStyle = lastAppliedStyle
+        lastAppliedStyle = style
         lastAppliedMetrics = metrics
 
-        floatingChromeState.headerHeight = metrics.headerHeight
+        // Safely settle compact-only terminal/panel states before switching back to classic or floating.
+        if previousStyle == .compact && style != .compact {
+            workspace.settleTerminalForLayoutChange(to: style)
+        } else if style == .compact && previousStyle != .compact {
+            workspace.onApplyToolPanelDock?(workspace.toolPanelDockPosition)
+            workspace.onApplyToolPanelMaximized?(workspace.isToolPanelMaximized)
+        } else if style != .compact {
+            workspace.onApplyToolPanelDock?(.bottom)
+            workspace.onApplyToolPanelMaximized?(false)
+        }
+
+        floatingChromeState.headerHeight = isCompact ? 32 : metrics.headerHeight
         floatingChromeState.isFullScreen = metrics.isFullScreen
+        if workspace.isWindowFullScreen != isFullScreen {
+            workspace.isWindowFullScreen = isFullScreen
+        }
 
         visualEffectView.isHidden = !isFloating
         backdropTintView.isHidden = !isFloating
@@ -601,8 +730,8 @@ final class RootIDEViewController: NSViewController {
             backdropTintView.layer?.backgroundColor = NSColor.clear.cgColor
         }
 
-        topHeaderView.isHidden = isFloating
-        classicHeaderHeightConstraint.constant = isFloating ? 0 : 38
+        topHeaderView.isHidden = isFloating || isCompact
+        classicHeaderHeightConstraint.constant = (isFloating || isCompact) ? 0 : 38
 
         floatingHeaderView.isHidden = !isFloating
         floatingHeaderHeightConstraint.constant = isFloating ? metrics.headerHeight : 0
@@ -626,6 +755,11 @@ final class RootIDEViewController: NSViewController {
             splitTrailingConstraint.constant = -metrics.outerPadding
             splitTopConstraint.constant = metrics.headerHeight
             splitBottomConstraint.constant = -metrics.outerPadding
+        } else if isCompact {
+            splitLeadingConstraint.constant = 0
+            splitTrailingConstraint.constant = 0
+            splitTopConstraint.constant = 0
+            splitBottomConstraint.constant = 0
         } else {
             splitLeadingConstraint.constant = 0
             splitTrailingConstraint.constant = 0
@@ -633,6 +767,6 @@ final class RootIDEViewController: NSViewController {
             splitBottomConstraint.constant = 0
         }
 
-        mainSplitController.applyLayoutStyle(isFloating: isFloating, metrics: metrics)
+        mainSplitController.applyLayoutStyle(isFloating: isFloating, isCompact: isCompact, metrics: metrics)
     }
 }

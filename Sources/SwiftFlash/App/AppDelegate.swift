@@ -233,19 +233,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         tabMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let ws = self?.activeWorkspace else { return event }
             let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if !flags.contains(.control), !ws.cyclingTabs.isEmpty {
-                ws.cyclingTabs.removeAll()
-                ws.trackFocusedFile()
+            if ws.tabSwitcher != nil || !ws.cyclingTabs.isEmpty {
+                if !flags.contains(.control) {
+                    ws.commitTabSwitcher()
+                    return event
+                }
+                if event.type == .keyDown && event.window === ws.hostWindow && NSApp.modalWindow == nil {
+                    if event.keyCode == 53 { // Escape cancels MRU switcher
+                        ws.cancelTabSwitcher()
+                        return nil
+                    }
+                    if event.keyCode == 48 && (flags == [.control] || flags == [.control, .shift]) {
+                        ws.beginOrStepTabSwitcher(reverse: flags.contains(.shift))
+                        return nil
+                    }
+                }
             }
-            guard event.type == .keyDown, NSApp.modalWindow == nil, event.window === ws.hostWindow, ws.activeOverlay == .none,
-                  let editor = event.window?.firstResponder as? FlashTextView, !editor.hasMarkedText() else { return event }
-            if flags == [.command, .shift], event.characters == "+",
+            guard event.type == .keyDown, NSApp.modalWindow == nil, event.window === ws.hostWindow, ws.activeOverlay == .none else {
+                return event
+            }
+            let responder = event.window?.firstResponder
+            if let editor = responder as? FlashTextView, editor.hasMarkedText() {
+                return event
+            }
+            if responder is FlashTextView, flags == [.command, .shift], event.characters == "+",
                !ShortcutStore.shared.isCustomized("zoomInAction:") {
                 self?.zoomInAction(nil)
                 return nil
             }
-            guard event.keyCode == 48, flags == [.control] || flags == [.control, .shift] else { return event }
-            ws.cycleTabs(reverse: flags.contains(.shift))
+            guard event.keyCode == 48, flags == [.control] || flags == [.control, .shift],
+                  !(responder is PTYTerminalNSView) else {
+                return event
+            }
+            ws.beginOrStepTabSwitcher(reverse: flags.contains(.shift))
             return nil
         }
         applyAppThemeAppearance()

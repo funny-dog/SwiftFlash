@@ -37,6 +37,10 @@ struct PersistedProjectSession: Codable, Equatable, Sendable {
     var lastRunTaskID: String? = nil
     var lastTestTaskID: String? = nil
     var terminalLayout: PersistedTerminalLayout? = nil
+    // Batch 4 backward-compatible optional fields (compact dock & terminal relocation)
+    var toolPanelDockRaw: String? = nil
+    var toolPanelSideWidth: Double? = nil
+    var isTerminalHostedInEditor: Bool? = nil
 }
 
 struct PersistedWindowFrame: Codable, Equatable, Sendable {

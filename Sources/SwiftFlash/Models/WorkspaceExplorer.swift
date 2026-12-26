@@ -105,6 +105,7 @@ extension WorkspaceState {
                 || targetResolved.path.hasPrefix(resolvedItemPath + "/")
         }
         var level = rootItems
+        var didChange = false
         while let item = level.first(where: {
             guard $0.isDirectory else { return false }
             let itemStd = $0.url.standardized.path
@@ -114,11 +115,98 @@ extension WorkspaceState {
             let itemStd = item.url.standardized.path
             let itemRes = item.url.resolvingSymlinksInPath().standardized.path
             item.loadChildrenIfNeeded()
-            item.isExpanded = true
+            if !item.isExpanded {
+                item.isExpanded = true
+                didChange = true
+            }
             if matches(itemStd, itemRes) {
+                if didChange { explorerTreeRevision &+= 1 }
                 return
             }
             level = item.children ?? []
+        }
+        if didChange { explorerTreeRevision &+= 1 }
+    }
+
+    /// Expands a directory on demand. When `compactFolders` is enabled, continues expanding through
+    /// consecutive single-visible-directory children without scanning unrelated or collapsed subtrees.
+    func expandDirectoryOnDemand(_ item: FileItem, compactFolders: Bool) {
+        guard item.isDirectory else { return }
+        let visibleColorPaths: Set<String>? = {
+            guard case .color(let color) = fileTagFilter else { return nil }
+            return fileTags.visiblePaths(matching: color)
+        }()
+        let filterColor: FileTagColor? = {
+            if case .color(let color) = fileTagFilter { return color }
+            return nil
+        }()
+
+        func isVisible(_ candidate: FileItem, parentMatchedColor: Bool) -> Bool {
+            switch fileTagFilter {
+            case .all:
+                return true
+            case .color:
+                guard let rel = normalizedWorkspaceRelativePath(for: candidate.url) else { return false }
+                return parentMatchedColor || (visibleColorPaths?.contains(rel) == true)
+            case .untagged:
+                guard let rel = normalizedWorkspaceRelativePath(for: candidate.url) else { return true }
+                return fileTags.tags[rel] == nil
+            }
+        }
+
+        func hasAncestorMatchedColor(_ url: URL) -> Bool {
+            guard let filterColor, let rel = normalizedWorkspaceRelativePath(for: url) else { return false }
+            var parts = rel.split(separator: "/").map(String.init)
+            var prefix = ""
+            while !parts.isEmpty {
+                let seg = parts.removeFirst()
+                prefix = prefix.isEmpty ? seg : "\(prefix)/\(seg)"
+                if fileTags.tags[prefix] == filterColor { return true }
+            }
+            return false
+        }
+
+        var current = item
+        var steps = 0
+        var parentMatchedColor = hasAncestorMatchedColor(item.url)
+        while current.isDirectory && steps < FileTreeLayoutBuilder.maxCompactChainDepth {
+            current.loadChildrenIfNeeded()
+            current.isExpanded = true
+            steps += 1
+            guard compactFolders, let children = current.children else { break }
+            let visibleChildren = children.filter { isVisible($0, parentMatchedColor: parentMatchedColor) }
+            guard visibleChildren.count == 1,
+                  let onlyChild = visibleChildren.first,
+                  onlyChild.isDirectory else {
+                break
+            }
+            if let filterColor,
+               let rel = normalizedWorkspaceRelativePath(for: onlyChild.url),
+               fileTags.tags[rel] == filterColor {
+                parentMatchedColor = true
+            }
+            current = onlyChild
+        }
+        explorerTreeRevision &+= 1
+    }
+
+    func collapseDirectoryChain(_ segments: [FileItem]) {
+        var didChange = false
+        for segment in segments where segment.isDirectory && segment.isExpanded {
+            segment.isExpanded = false
+            didChange = true
+        }
+        if didChange {
+            explorerTreeRevision &+= 1
+        }
+    }
+
+    func toggleDirectoryRowExpansion(_ segments: [FileItem], compactFolders: Bool) {
+        guard let tail = segments.last, tail.isDirectory else { return }
+        if tail.isExpanded {
+            collapseDirectoryChain(segments)
+        } else {
+            expandDirectoryOnDemand(tail, compactFolders: compactFolders)
         }
     }
 
@@ -148,6 +236,7 @@ extension WorkspaceState {
                 || targetResolved.path.hasPrefix(resolvedItemPath + "/")
         }
         var level = rootItems
+        var didExpand = false
         while let item = level.first(where: {
             let itemStd = $0.url.standardized.path
             let itemRes = $0.url.resolvingSymlinksInPath().standardized.path
@@ -156,14 +245,19 @@ extension WorkspaceState {
             let itemStd = item.url.standardized.path
             let itemRes = item.url.resolvingSymlinksInPath().standardized.path
             if matches(itemStd, targetStd.path, itemRes) {
+                if didExpand { explorerTreeRevision &+= 1 }
                 explorerSelection = [item.url.standardized]
                 revealRequest = UUID()
                 return
             }
             item.loadChildrenIfNeeded()
-            item.isExpanded = true
+            if !item.isExpanded {
+                item.isExpanded = true
+                didExpand = true
+            }
             level = item.children ?? []
         }
+        if didExpand { explorerTreeRevision &+= 1 }
         if explicit { statusMessage = L10n("tree.hidden") }
     }
 

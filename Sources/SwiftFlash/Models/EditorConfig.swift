@@ -15,8 +15,10 @@ struct EditingPreferences: Codable, Equatable {
     var editorConfig = true
     var followFile = true
     var showHidden = true
+    var compactFolders = true
     var excluded = ""
     var markdownPreviewSyncScroll = true
+    var enablePreviewTabs = true
 
     init(
         wrap: Bool = false,
@@ -32,8 +34,10 @@ struct EditingPreferences: Codable, Equatable {
         editorConfig: Bool = true,
         followFile: Bool = true,
         showHidden: Bool = true,
+        compactFolders: Bool = true,
         excluded: String = "",
-        markdownPreviewSyncScroll: Bool = true
+        markdownPreviewSyncScroll: Bool = true,
+        enablePreviewTabs: Bool = true
     ) {
         self.wrap = wrap
         self.guides = guides
@@ -48,8 +52,10 @@ struct EditingPreferences: Codable, Equatable {
         self.editorConfig = editorConfig
         self.followFile = followFile
         self.showHidden = showHidden
+        self.compactFolders = compactFolders
         self.excluded = excluded
         self.markdownPreviewSyncScroll = markdownPreviewSyncScroll
+        self.enablePreviewTabs = enablePreviewTabs
     }
 
     init(from decoder: Decoder) throws {
@@ -67,8 +73,10 @@ struct EditingPreferences: Codable, Equatable {
         editorConfig = try c.decodeIfPresent(Bool.self, forKey: .editorConfig) ?? true
         followFile = try c.decodeIfPresent(Bool.self, forKey: .followFile) ?? true
         showHidden = try c.decodeIfPresent(Bool.self, forKey: .showHidden) ?? true
+        compactFolders = try c.decodeIfPresent(Bool.self, forKey: .compactFolders) ?? true
         excluded = try c.decodeIfPresent(String.self, forKey: .excluded) ?? ""
         markdownPreviewSyncScroll = try c.decodeIfPresent(Bool.self, forKey: .markdownPreviewSyncScroll) ?? true
+        enablePreviewTabs = try c.decodeIfPresent(Bool.self, forKey: .enablePreviewTabs) ?? true
     }
 
     var filter: ExplorerFilter { .init(showHidden: showHidden, excluded: excluded) }

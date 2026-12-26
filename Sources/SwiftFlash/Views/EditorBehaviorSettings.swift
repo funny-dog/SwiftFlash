@@ -60,6 +60,10 @@ struct EditorBehaviorSettings: View {
                 SettingsDivider()
                 option("tree.showHidden", $theme.editing.showHidden)
                 SettingsDivider()
+                option("tree.compactFolders", $theme.editing.compactFolders, note: L10n("tree.compactFoldersNote"))
+                SettingsDivider()
+                option("tree.previewTabs", $theme.editing.enablePreviewTabs, note: L10n("tree.previewTabsNote"))
+                SettingsDivider()
                 SettingsRow(L10n("tree.exclude"), subtitle: L10n("tree.excludeNote")) {
                     TextField("*.tmp, dist, logs/**", text: $excluded)
                         .frame(maxWidth: 180)

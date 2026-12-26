@@ -16,6 +16,17 @@ struct NavigationLocation: Equatable, Hashable, Sendable {
     }
 }
 
+struct NavigationHistoryEntry: Identifiable, Equatable, Sendable {
+    enum Direction: String, Equatable, Sendable {
+        case back
+        case forward
+    }
+
+    let id: String
+    let location: NavigationLocation
+    let direction: Direction
+}
+
 @MainActor
 final class NavigationHistory: ObservableObject {
     @Published private(set) var canGoBack: Bool = false
@@ -88,6 +99,27 @@ final class NavigationHistory: ObservableObject {
         }
         backStack = backStack.map(update)
         forwardStack = forwardStack.map(update)
+    }
+
+    /// Returns a read-only snapshot of back and forward history without mutating either stack.
+    func snapshot() -> [NavigationHistoryEntry] {
+        var entries: [NavigationHistoryEntry] = []
+        entries.reserveCapacity(backStack.count + forwardStack.count)
+        for (offset, loc) in backStack.reversed().enumerated() {
+            entries.append(NavigationHistoryEntry(
+                id: "back-\(offset)-\(loc.normalizedPath):\(loc.line):\(loc.column)",
+                location: loc,
+                direction: .back
+            ))
+        }
+        for (offset, loc) in forwardStack.reversed().enumerated() {
+            entries.append(NavigationHistoryEntry(
+                id: "forward-\(offset)-\(loc.normalizedPath):\(loc.line):\(loc.column)",
+                location: loc,
+                direction: .forward
+            ))
+        }
+        return entries
     }
 
     func clear() {

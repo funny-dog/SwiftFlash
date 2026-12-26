@@ -77,9 +77,43 @@ enum SymbolOutlineService {
         var symbols: [LSPDocumentSymbol] = []
         symbols.reserveCapacity(64)
 
+        var activeFenceChar: Character? = nil
+        var activeFenceLength: Int = 0
+
         for (idx, rawLine) in lines.enumerated() {
             let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
-            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+
+            // Skip Markdown fenced code blocks (``` or ~~~) so comments like `# not a heading` are never parsed as headings.
+            if language == .markdown {
+                let leadingSpaces = line.prefix(while: { $0 == " " }).count
+                if leadingSpaces <= 3, let firstChar = trimmed.first, firstChar == "`" || firstChar == "~" {
+                    let runLen = trimmed.prefix(while: { $0 == firstChar }).count
+                    if runLen >= 3 {
+                        if let fenceChar = activeFenceChar {
+                            let rest = trimmed.dropFirst(runLen).trimmingCharacters(in: .whitespaces)
+                            if firstChar == fenceChar && runLen >= activeFenceLength && rest.isEmpty {
+                                activeFenceChar = nil
+                                activeFenceLength = 0
+                            }
+                            continue
+                        } else {
+                            // CommonMark: backtick info strings cannot contain backticks.
+                            let rest = trimmed.dropFirst(runLen)
+                            if firstChar == "~" || !rest.contains("`") {
+                                activeFenceChar = firstChar
+                                activeFenceLength = runLen
+                                continue
+                            }
+                        }
+                    }
+                }
+                if activeFenceChar != nil {
+                    continue
+                }
+            }
+
             let nsLine = line as NSString
             let fullRange = NSRange(location: 0, length: nsLine.length)
 

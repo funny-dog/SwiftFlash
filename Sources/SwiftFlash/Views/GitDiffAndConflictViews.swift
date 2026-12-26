@@ -63,13 +63,64 @@ struct GitDiffViewerView: View {
 
     @ViewBuilder
     private func diffReadyBody(for ctx: GitDiffSessionContext) -> some View {
-        if ctx.parsed.rawUnifiedDiff.isEmpty {
-            Text(L10n("compare.equal")).foregroundStyle(.secondary)
+        let externalConflict: ExternalConflictDiffContext? = {
+            if case .externalConflict(let conflict) = ctx.origin { return conflict }
+            return nil
+        }()
+        let liveLocalStaleReason: String? = {
+            guard let conflict = externalConflict, !conflict.isResolved else { return nil }
+            guard let orig = workspace.openTabs.first(where: { $0.id == conflict.tabID }) else {
+                return L10n("editor.externalConflict.staleTabClosed")
+            }
+            if orig.contentVersion != conflict.localContentVersion {
+                return L10n("editor.externalConflict.staleLocalChanged")
+            }
+            return nil
+        }()
+        let effectiveStaleReason = externalConflict?.isResolved == true ? nil : (externalConflict?.staleReason ?? liveLocalStaleReason)
+
+        VStack(spacing: 0) {
+            if let conflict = externalConflict {
+                if conflict.isResolved, let message = conflict.resolvedMessage {
+                    noticeBanner(
+                        icon: "checkmark.circle.fill",
+                        text: message,
+                        color: ZedTheme.string
+                    )
+                } else if let staleReason = effectiveStaleReason {
+                    externalConflictStaleBanner(reason: staleReason, ctx: ctx)
+                }
+                if conflict.metadataDiffers, conflict.diskIssueMessage == nil {
+                    let diskMeta = [conflict.diskEncodingName, conflict.diskHadUTF8BOM == true ? "BOM" : nil, conflict.diskLineEndingLabel]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    let localMeta = [conflict.localEncodingName, conflict.localHadUTF8BOM ? "BOM" : nil, conflict.localLineEndingLabel]
+                        .compactMap { $0 }.joined(separator: " · ")
+                    noticeBanner(
+                        icon: "info.circle",
+                        text: L10n("editor.externalConflict.metadataDiffFormat", diskMeta, localMeta),
+                        color: ZedTheme.function
+                    )
+                }
+            }
+
+            if let conflict = externalConflict, let issue = conflict.diskIssueMessage {
+                externalConflictIssuePlaceholder(issue: issue, conflict: conflict, ctx: ctx)
+            } else if ctx.parsed.rawUnifiedDiff.isEmpty {
+                VStack(spacing: 8) {
+                    Text(externalConflict?.metadataDiffers == true
+                         ? L10n("editor.externalConflict.equalTextDifferentMeta")
+                         : L10n("compare.equal"))
+                        .foregroundStyle(.secondary)
+                    if let conflict = externalConflict {
+                        Text(L10n("editor.externalConflict.localPreservedHint", conflict.fileURL.lastPathComponent))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if ctx.parsed.isBinary {
-            binaryPlaceholder(for: ctx)
-        } else {
-            VStack(spacing: 0) {
+            } else if ctx.parsed.isBinary {
+                binaryPlaceholder(for: ctx)
+            } else {
                 if ctx.parsed.isTruncatedForPerformance {
                     noticeBanner(
                         icon: "scissors",
@@ -96,6 +147,90 @@ struct GitDiffViewerView: View {
                 }
             }
         }
+    }
+
+    private func externalConflictStaleBanner(reason: String, ctx: GitDiffSessionContext) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 12))
+                .foregroundColor(Color(nsColor: ZedTheme.typeName))
+            Text(reason)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                workspace.reloadDiffSession(key: ctx.key, ignoreWhitespace: ctx.ignoreWhitespace)
+            } label: {
+                Text(L10n("editor.externalConflict.refreshDiff"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.pillBackground)))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: ZedTheme.typeName).opacity(0.14))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color(nsColor: ZedTheme.typeName).opacity(0.45)).frame(height: 1)
+        }
+    }
+
+    private func externalConflictIssuePlaceholder(
+        issue: String,
+        conflict: ExternalConflictDiffContext,
+        ctx: GitDiffSessionContext
+    ) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 26))
+                .foregroundColor(Color(nsColor: ZedTheme.typeName))
+            Text(L10n("editor.externalConflict.diskUnavailableTitle"))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+            Text(issue)
+                .font(.system(size: 12))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 480)
+            Text(L10n("editor.externalConflict.localPreservedHint", conflict.fileURL.lastPathComponent))
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                .multilineTextAlignment(.center)
+            HStack(spacing: 8) {
+                Button {
+                    workspace.returnToTabFromExternalConflict(key: ctx.key)
+                } label: {
+                    Text(L10n("editor.externalConflict.returnToEditor"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.pillBackground)))
+                        .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    workspace.reloadDiffSession(key: ctx.key, ignoreWhitespace: ctx.ignoreWhitespace)
+                } label: {
+                    Text(L10n("editor.externalConflict.refreshDiff"))
+                        .font(.system(size: 11.5))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color(nsColor: ZedTheme.background)))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func noticeBanner(icon: String, text: String, color: NSColor) -> some View {
@@ -172,6 +307,16 @@ struct GitDiffViewerView: View {
     }
 
     private func toolbar(for ctx: GitDiffSessionContext) -> some View {
+        ViewThatFits(in: .horizontal) {
+            toolbarContent(for: ctx)
+            ScrollView(.horizontal, showsIndicators: false) {
+                toolbarContent(for: ctx)
+            }
+        }
+        .background(Color(nsColor: ZedTheme.tabBarBackground))
+    }
+
+    private func toolbarContent(for ctx: GitDiffSessionContext) -> some View {
         HStack(spacing: 8) {
             // Mode Switcher
             HStack(spacing: 2) {
@@ -254,7 +399,69 @@ struct GitDiffViewerView: View {
                 .help(L10n("git.diff.nextHunk"))
             }
 
-            if let targetURL = workspace.resolvedDiffOpenSourceURL(in: ctx, activeHunkIndex: currentHunkIdx) {
+            if case .externalConflict(let conflict) = ctx.origin {
+                let localChanged: Bool = {
+                    guard !conflict.isResolved else { return false }
+                    guard let orig = workspace.openTabs.first(where: { $0.id == conflict.tabID }) else { return true }
+                    return orig.contentVersion != conflict.localContentVersion
+                }()
+                let disableMutatingActions = conflict.isResolved || conflict.isStale || localChanged
+
+                Button {
+                    workspace.reloadDiffSession(key: ctx.key, ignoreWhitespace: ctx.ignoreWhitespace)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 10.5))
+                        Text(L10n("editor.externalConflict.refreshDiff")).font(.system(size: 11))
+                    }
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+
+                Button {
+                    workspace.returnToTabFromExternalConflict(key: ctx.key)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.uturn.backward").font(.system(size: 10.5))
+                        Text(L10n("editor.externalConflict.returnToEditor")).font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(Color(nsColor: ZedTheme.function))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+
+                Button {
+                    workspace.applyExternalConflictReload(fromDiffKey: ctx.key)
+                } label: {
+                    Text(L10n("editor.externalConflict.reload"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(Color(nsColor: ZedTheme.pillText))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.pillBackground)))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(disableMutatingActions || conflict.diskIssueMessage != nil)
+                .opacity((disableMutatingActions || conflict.diskIssueMessage != nil) ? 0.45 : 1)
+
+                Button {
+                    workspace.applyExternalConflictKeepLocal(fromDiffKey: ctx.key)
+                } label: {
+                    Text(L10n("editor.externalConflict.keepLocal"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.background)))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(nsColor: ZedTheme.border), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(disableMutatingActions)
+                .opacity(disableMutatingActions ? 0.45 : 1)
+            } else if let targetURL = workspace.resolvedDiffOpenSourceURL(in: ctx, activeHunkIndex: currentHunkIdx) {
                 Button {
                     workspace.openFile(url: targetURL)
                 } label: {
@@ -271,7 +478,6 @@ struct GitDiffViewerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(Color(nsColor: ZedTheme.tabBarBackground))
     }
 
     private func scrollToHunkIfNeeded(_ ctx: GitDiffSessionContext) {
@@ -457,7 +663,11 @@ struct GitDiffViewerView: View {
         return HStack(spacing: 0) {
             ForEach([true, false], id: \.self) { left in
                 VStack(spacing: 0) {
-                    if case .files(let before, let after) = ctx.origin { fileHeading(left ? before : after) }
+                    if case .files(let before, let after) = ctx.origin {
+                        fileHeading(left ? before : after)
+                    } else if case .externalConflict(let conflict) = ctx.origin {
+                        externalConflictHeading(conflict: conflict, isDiskLeft: left)
+                    }
                     DiffColumn(
                         items: displayItems,
                         left: left,
@@ -492,6 +702,39 @@ struct GitDiffViewerView: View {
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading).help(url.path)
             .background(Color(nsColor: ZedTheme.tabBarBackground))
+    }
+
+    private func externalConflictHeading(conflict: ExternalConflictDiffContext, isDiskLeft: Bool) -> some View {
+        let meta = isDiskLeft
+            ? [conflict.diskEncodingName, conflict.diskHadUTF8BOM == true ? "BOM" : nil, conflict.diskLineEndingLabel]
+                .compactMap { $0 }.joined(separator: " · ")
+            : [conflict.localEncodingName, conflict.localHadUTF8BOM ? "BOM" : nil, conflict.localLineEndingLabel]
+                .compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 6) {
+            Image(systemName: isDiskLeft ? "externaldrive" : "pencil.line")
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(nsColor: isDiskLeft ? ZedTheme.function : ZedTheme.typeName))
+            Text(isDiskLeft ? conflict.diskLabel : conflict.localLabel)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if !meta.isEmpty {
+                Text(meta)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(conflict.fileURL.path)
+        .background(Color(nsColor: ZedTheme.tabBarBackground))
+        .overlay(alignment: .bottom) {
+            ChromeHairline(opacity: 0.6)
+        }
     }
 
     private func modeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {

@@ -1271,6 +1271,12 @@ final class PTYProcessController: @unchecked Sendable {
         return !isClosed && masterFD >= 0 && childPID > 0
     }
 
+    var activePID: pid_t {
+        lock.lock()
+        defer { lock.unlock() }
+        return (!isClosed && masterFD >= 0) ? childPID : -1
+    }
+
     /// Returns true if a foreground child process group other than the login shell is attached to the PTY.
     var hasActiveForegroundProcess: Bool {
         lock.lock()
@@ -1625,11 +1631,14 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     @Published var searchFocusNonce: Int = 0
     @Published var scrollToBottomNonce: Int = 0
     @Published var restoreTerminalFocusNonce: Int = 0
+    /// Preserves viewport scrollback offset when a session moves between panel and editor tab.
+    var scrollOffsetRows: Int = 0
 
     let emulator: VT100TerminalEmulator
     private let pty = PTYProcessController()
     private var hasStarted = false
     var hasStartedProcess: Bool { hasStarted }
+    var childPID: pid_t { pty.activePID }
     var hasActiveForegroundTask: Bool { pty.hasActiveForegroundProcess }
     private var generation: UInt64 = 0
     private var pendingOutputBuffer = Data()
@@ -1856,6 +1865,9 @@ final class TerminalTabManager: ObservableObject {
     @Published var splitRatio: CGFloat = 0.5
     @Published var secondarySession: PTYTerminalTabSession? = nil
     @Published var focusedPane: TerminalSplitPane = .primary
+    /// Guard flag raised while relocating the live terminal view between panel and editor tab.
+    /// Prevents accidental creation of a replacement shell during view re-parenting.
+    @Published var isRelocating: Bool = false
 
     var activeTab: PTYTerminalTabSession? {
         if let activeTabID, let found = tabs.first(where: { $0.id == activeTabID }) {
@@ -1879,6 +1891,9 @@ final class TerminalTabManager: ObservableObject {
 
     @discardableResult
     func createTab(in directory: URL, title: String? = nil) -> PTYTerminalTabSession {
+        if isRelocating, let existing = activeTab {
+            return existing
+        }
         let tab = PTYTerminalTabSession(workingDirectory: directory, title: title)
         tabs.append(tab)
         activeTabID = tab.id
@@ -2016,6 +2031,7 @@ final class TerminalTabManager: ObservableObject {
 
     /// Restores layout & valid directories ONLY — never persists or replays commands.
     func restoreLayout(_ layout: PersistedTerminalLayout, fallbackDirectory: URL) {
+        guard !isRelocating else { return }
         let fm = FileManager.default
         var validTabs: [PTYTerminalTabSession] = []
         for (idx, path) in layout.tabDirectories.enumerated() {
@@ -2088,7 +2104,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     weak var session: PTYTerminalTabSession? {
         didSet {
             if oldValue !== session {
-                scrollOffsetRows = 0
+                scrollOffsetRows = session?.scrollOffsetRows ?? 0
                 selectionStart = nil
                 selectionEnd = nil
                 rebindSession()
@@ -2107,7 +2123,13 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
     private let paddingX: CGFloat = 10
     private let paddingY: CGFloat = 6
 
-    private var scrollOffsetRows: Int = 0
+    private var scrollOffsetRows: Int = 0 {
+        didSet {
+            if let session, session.scrollOffsetRows != scrollOffsetRows {
+                session.scrollOffsetRows = scrollOffsetRows
+            }
+        }
+    }
     private var selectionStart: (row: Int, col: Int)?
     private var selectionEnd: (row: Int, col: Int)?
     private var markedTextStorage = NSMutableAttributedString()
@@ -2203,6 +2225,7 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             .store(in: &sessionCancellables)
         DispatchQueue.main.async { [weak self, weak session] in
             guard let self, let session, self.session === session else { return }
+            self.scrollOffsetRows = max(0, min(session.emulator.scrollback.count, session.scrollOffsetRows))
             self.syncGridSizeToBounds()
             let (cols, rows) = self.computedGridDimensions()
             session.startIfNeeded(cols: cols, rows: rows)

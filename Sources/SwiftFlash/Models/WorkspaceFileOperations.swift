@@ -246,11 +246,24 @@ extension WorkspaceState {
         matchLength: Int? = nil,
         recordHistory: Bool = true,
         targetPane: EditorPane? = nil,
-        closed: ClosedFile? = nil
+        closed: ClosedFile? = nil,
+        asPreview: Bool = false
     ) {
         let targetURL = url.standardized
+        let shouldPreview = asPreview && closed == nil && line == nil && preferences.enablePreviewTabs
+        if shouldPreview {
+            for pendingURL in Array(previewOpenURLs) where pendingURL != targetURL {
+                openTasks.removeValue(forKey: pendingURL)?.cancel()
+                previewOpenURLs.remove(pendingURL)
+            }
+        }
         lastOpenRequest = targetURL
         openTasks.removeValue(forKey: targetURL)?.cancel()
+        if shouldPreview {
+            previewOpenURLs.insert(targetURL)
+        } else {
+            previewOpenURLs.remove(targetURL)
+        }
         let resolvedPane = targetPane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
         let leavingTabID = focusedTabID
 
@@ -260,6 +273,16 @@ extension WorkspaceState {
 
         if let existingIdx = openTabs.firstIndex(where: { $0.url?.standardized.path == targetURL.path }) {
             let targetID = openTabs[existingIdx].id
+            if !asPreview && openTabs[existingIdx].isPreview {
+                promotePreviewTab(id: targetID)
+            }
+            if !shouldPreview {
+                // Cancel any lingering async preview request so it cannot steal focus back.
+                for pendingURL in Array(previewOpenURLs) {
+                    openTasks.removeValue(forKey: pendingURL)?.cancel()
+                    previewOpenURLs.remove(pendingURL)
+                }
+            }
             autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: targetID)
             let alreadyShowingInPane: Bool
             if resolvedPane == .secondary && isSplitEditorActive {
@@ -274,6 +297,8 @@ extension WorkspaceState {
 
             if let line {
                 let effectiveLength = (matchLength ?? 0) > 0 ? matchLength : nil
+                editorStatus.cursorLine = max(1, line)
+                editorStatus.cursorColumn = max(1, column ?? 1)
                 if alreadyShowingInPane {
                     if let jumpToMatch = handlers(for: resolvedPane)?.jumpToMatch {
                         jumpToMatch(line, column, effectiveLength)
@@ -285,6 +310,12 @@ extension WorkspaceState {
                     openTabs[existingIdx].pendingJumpColumn = column
                     openTabs[existingIdx].pendingJumpLength = effectiveLength
                 }
+            } else if let state = tabViewStates[targetID] {
+                editorStatus.cursorLine = state.cursorLine
+                editorStatus.cursorColumn = state.cursorColumn
+            } else {
+                editorStatus.cursorLine = 1
+                editorStatus.cursorColumn = 1
             }
             syncFindStateAfterTabOrFocusChange()
             refreshTasksForCurrentContext()
@@ -307,6 +338,7 @@ extension WorkspaceState {
                 }.value
                 guard !Task.isCancelled else { return }
                 openTasks[targetURL] = nil
+                previewOpenURLs.remove(targetURL)
                 guard rootURL == root,
                       let verifiedSnapshot,
                       let verifiedSize = verifiedSnapshot.fileSize,
@@ -353,6 +385,7 @@ extension WorkspaceState {
         }
 
         if !Self.isWithinEditableFileSizeLimit(targetURL) {
+            previewOpenURLs.remove(targetURL)
             guard let fileSize = FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath())?.fileSize,
                   fileSize > Self.maxEditableFileSizeBytes else {
                 statusMessage = L10n("status.failedOpenFileFormat", targetURL.lastPathComponent,
@@ -389,9 +422,29 @@ extension WorkspaceState {
             }
             let focus = lastOpenRequest == targetURL && focusedTabID == leavingTabID
             if focus { autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id) }
-            let position = closed?.index ?? openTabs.count
-            let index = tab.isPinned ? min(position, pinnedCount) : max(position, pinnedCount)
-            openTabs.insert(tab, at: min(index, openTabs.count))
+            if shouldPreview {
+                tab.isPreview = true
+            }
+            let replacedPreview: EditorTab?
+            if shouldPreview, focus,
+               let replaceID = replaceablePreviewTabID(in: resolvedPane),
+               let replaceIdx = openTabs.firstIndex(where: { $0.id == replaceID }),
+               canReplacePreviewTab(openTabs[replaceIdx], for: resolvedPane) {
+                let oldTab = openTabs[replaceIdx]
+                openTabs[replaceIdx] = tab
+                replacedPreview = oldTab
+            } else {
+                replacedPreview = nil
+                let position = closed?.index ?? openTabs.count
+                let index = tab.isPinned ? min(position, pinnedCount) : max(position, pinnedCount)
+                openTabs.insert(tab, at: min(index, openTabs.count))
+            }
+            if let replacedPreview {
+                cleanupReplacedPreviewTab(replacedPreview)
+            }
+            if shouldPreview {
+                previewTabIDByPane[resolvedPane] = tab.id
+            }
             guard focus else {
                 persistCurrentProjectSession()
                 return
@@ -405,6 +458,16 @@ extension WorkspaceState {
                 activeTabID = tab.id
                 focusedEditorPane = .primary
             }
+            if let line {
+                editorStatus.cursorLine = max(1, line)
+                editorStatus.cursorColumn = max(1, column ?? 1)
+            } else if let state = tabViewStates[tab.id] {
+                editorStatus.cursorLine = state.cursorLine
+                editorStatus.cursorColumn = state.cursorColumn
+            } else {
+                editorStatus.cursorLine = 1
+                editorStatus.cursorColumn = 1
+            }
             syncFindStateAfterTabOrFocusChange()
             updateRenderLatency(elapsedMs)
             PerformanceBenchmark.markFileOpened(fileName: targetURL.lastPathComponent, byteCount: payload.text.utf8.count, durationMs: elapsedMs)
@@ -417,6 +480,7 @@ extension WorkspaceState {
         }
 
         if !Self.shouldLoadInBackground(targetURL) {
+            previewOpenURLs.remove(targetURL)
             finish(Result { try Self.readDocument(targetURL) })
             return
         }
@@ -427,6 +491,7 @@ extension WorkspaceState {
             }.value
             guard !Task.isCancelled else { return }
             openTasks[targetURL] = nil
+            previewOpenURLs.remove(targetURL)
             guard rootURL == root, !isTornDown else { return }
             finish(result)
         }
@@ -454,7 +519,10 @@ extension WorkspaceState {
             focusedEditorPane = .primary
             handlers(for: .primary)?.focusEditor?()
         }
+        editorStatus.cursorLine = 1
+        editorStatus.cursorColumn = 1
         syncFindStateAfterTabOrFocusChange()
+        refreshActiveDocumentSymbols()
         trackFocusedFile()
         statusMessage = L10n("status.createdBuffer")
     }
@@ -757,6 +825,7 @@ extension WorkspaceState {
         }
         explorerSelection = Set(explorerSelection.map { $0.relocated(from: oldURL, to: newURL) })
         relocateFileTags(from: oldURL, to: newURL, isDirectory: isDirectory)
+        relocateBookmarks(from: oldURL, to: newURL, isDirectory: isDirectory)
         persistCurrentProjectSession()
     }
 
@@ -961,8 +1030,11 @@ extension WorkspaceState {
             return
         }
         if effectiveFormatOnSave && isProductionDefaults {
+            savingTabIDs.insert(targetID)
             formatActiveDocument { [weak self] in
-                _ = self?.saveTab(id: targetID)
+                guard let self else { return }
+                defer { self.savingTabIDs.remove(targetID) }
+                _ = self.saveTab(id: targetID)
             }
         } else {
             _ = saveTab(id: targetID)
@@ -1008,6 +1080,8 @@ extension WorkspaceState {
         var count = 0
         for id in openTabs.filter({ $0.isDirty && $0.virtualKey == nil }).map(\.id) {
             guard rootURL == root, let tab = openTabs.first(where: { $0.id == id }) else { return }
+            savingTabIDs.insert(id)
+            defer { savingTabIDs.remove(id) }
             if effectiveFormatOnSave && isProductionDefaults {
                 await withCheckedContinuation { continuation in
                     formatActiveDocument(target: tab) { continuation.resume() }
@@ -1082,6 +1156,7 @@ extension WorkspaceState {
     }
 
     func handleWindowFocusLost() {
+        cancelTabSwitcher()
         guard !isChoosingSaveLocation, ThemeManager.shared.autoSaveMode == .onFocusChange else { return }
         autoSaveAllDirtyTabs()
     }
@@ -1204,7 +1279,11 @@ extension WorkspaceState {
         cancelAutoSave(for: tab.id)
         if tab.virtualKey != nil {
             if !silent {
-                statusMessage = L10n(tab.isMarkdownPreview ? "editor.markdown.previewReadOnly" : "status.diffReadOnly")
+                if tab.isTerminalToolTab {
+                    statusMessage = L10n("terminal.tab.readOnlyHint")
+                } else {
+                    statusMessage = L10n(tab.isMarkdownPreview ? "editor.markdown.previewReadOnly" : "status.diffReadOnly")
+                }
             }
             return false
         }
@@ -1215,6 +1294,12 @@ extension WorkspaceState {
         }
 
         let expectedVersion = tab.contentVersion
+        let insertedSavingFlag = savingTabIDs.insert(tab.id).inserted
+        defer {
+            if insertedSavingFlag {
+                savingTabIDs.remove(tab.id)
+            }
+        }
         let oldLanguage = tab.language
         let oldURL = tab.url
         var chosen = destination ?? oldURL
@@ -1456,6 +1541,9 @@ extension WorkspaceState {
     }
 
     func closeFindAndGoToLine() {
+        if findState.isMatchingLinesOnlyVisible {
+            closeFindMatchingLinesOnly(restoreCursor: true)
+        }
         findState.scope = nil
         findState.isFindBarVisible = false
         findState.isGoToLineVisible = false
@@ -1463,8 +1551,87 @@ extension WorkspaceState {
         onFocusEditorRequested?()
     }
 
+    func toggleFindMatchingLinesOnly() {
+        if findState.isMatchingLinesOnlyVisible {
+            closeFindMatchingLinesOnly(restoreCursor: true)
+            return
+        }
+        guard let tab = focusedTab else { return }
+        findState.matchingLinesReturnTabID = tab.id
+        findState.matchingLinesReturnSelection = onGetSelectedRangeInActiveEditor?() ?? selectedRange(for: tab.id)
+        findState.isMatchingLinesOnlyVisible = true
+        if !findState.isMatchesValid(for: tab) {
+            recomputeFindMatches()
+        } else {
+            findState.rebuildMatchingLines(in: tab.content)
+        }
+    }
+
+    func closeFindMatchingLinesOnly(restoreCursor: Bool) {
+        let savedTabID = findState.matchingLinesReturnTabID
+        let savedRange = findState.matchingLinesReturnSelection
+        findState.isMatchingLinesOnlyVisible = false
+        findState.matchingLines = []
+        findState.selectedMatchingLineNumber = nil
+        findState.matchingLinesReturnTabID = nil
+        findState.matchingLinesReturnSelection = nil
+        if restoreCursor,
+           let savedTabID,
+           let savedRange,
+           let tab = focusedTab,
+           tab.id == savedTabID {
+            let maxLen = tab.content.utf16.count
+            let safeLoc = max(0, min(savedRange.location, maxLen))
+            let safeLen = max(0, min(savedRange.length, maxLen - safeLoc))
+            onHighlightRangeRequested?(NSRange(location: safeLoc, length: safeLen))
+        }
+        onFocusEditorRequested?()
+    }
+
+    func jumpToFindMatchingLine(_ line: EditorFindMatchingLine, closePanel: Bool = false) {
+        guard let tab = focusedTab else { return }
+        findState.selectedMatchingLineNumber = line.lineNumber
+        let maxLen = tab.content.utf16.count
+        let safeLoc = max(0, min(line.firstMatchRange.location, maxLen))
+        let safeLen = max(0, min(line.firstMatchRange.length, maxLen - safeLoc))
+        let clamped = NSRange(location: safeLoc, length: safeLen)
+        if let idx = findState.matches.firstIndex(of: line.firstMatchRange) {
+            findState.currentMatchIndex = idx
+        }
+        onHighlightRangeRequested?(clamped)
+        onFindMatchesChanged?()
+        if closePanel {
+            closeFindMatchingLinesOnly(restoreCursor: false)
+        }
+    }
+
+    @discardableResult
+    func copyAllFindMatchingLines() -> Int {
+        guard !findState.matchingLines.isEmpty else {
+            statusMessage = L10n("search.copyAllLines.empty")
+            return 0
+        }
+        let payload = findState.matchingLines.map(\.rawLineText).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(payload, forType: .string)
+        statusMessage = L10n("search.copyAllLines.copiedFormat", findState.matchingLines.count)
+        return findState.matchingLines.count
+    }
+
+    func copyFindMatchingLine(_ line: EditorFindMatchingLine) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(line.rawLineText, forType: .string)
+        statusMessage = L10n("search.copyAllLines.copiedFormat", 1)
+    }
+
     func syncFindStateAfterTabOrFocusChange() {
-        if findState.matchesTabID != focusedTabID { findState.scope = nil }
+        if findState.matchesTabID != focusedTabID {
+            findState.scope = nil
+            if let returnTabID = findState.matchingLinesReturnTabID, returnTabID != focusedTabID {
+                findState.matchingLinesReturnTabID = nil
+                findState.matchingLinesReturnSelection = nil
+            }
+        }
         if findState.isFindBarVisible {
             recomputeFindMatches()
         } else {

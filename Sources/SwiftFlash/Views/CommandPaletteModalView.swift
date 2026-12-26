@@ -222,6 +222,60 @@ struct CommandPaletteModalView: View {
                 action: { workspace.navigateForward() }
             ),
             PaletteCommand(
+                id: "nav.history",
+                title: L10n("command.showNavigationHistory"),
+                category: "Go",
+                shortcut: "",
+                icon: "clock.arrow.circlepath",
+                keywords: "navigation history jump list back forward locations",
+                action: { workspace.toggleOverlay(.navigationHistory) }
+            ),
+            PaletteCommand(
+                id: "bookmarks.toggle",
+                title: L10n("command.toggleBookmark"),
+                category: "Bookmarks",
+                shortcut: "",
+                icon: "bookmark",
+                keywords: "bookmark toggle line add remove",
+                action: { _ = workspace.toggleBookmark() }
+            ),
+            PaletteCommand(
+                id: "bookmarks.list",
+                title: L10n("command.showBookmarks"),
+                category: "Bookmarks",
+                shortcut: "",
+                icon: "bookmark.fill",
+                keywords: "bookmarks list show view jump",
+                action: { workspace.toggleOverlay(.bookmarks) }
+            ),
+            PaletteCommand(
+                id: "bookmarks.next",
+                title: L10n("command.nextBookmark"),
+                category: "Bookmarks",
+                shortcut: "",
+                icon: "chevron.down.circle",
+                keywords: "bookmark next jump",
+                action: { _ = workspace.jumpToAdjacentBookmark(next: true) }
+            ),
+            PaletteCommand(
+                id: "bookmarks.previous",
+                title: L10n("command.previousBookmark"),
+                category: "Bookmarks",
+                shortcut: "",
+                icon: "chevron.up.circle",
+                keywords: "bookmark previous prev jump",
+                action: { _ = workspace.jumpToAdjacentBookmark(next: false) }
+            ),
+            PaletteCommand(
+                id: "bookmarks.clearInvalid",
+                title: L10n("command.clearInvalidBookmarks"),
+                category: "Bookmarks",
+                shortcut: "",
+                icon: "bookmark.slash",
+                keywords: "bookmarks clear remove invalid stale missing",
+                action: { _ = workspace.removeInvalidBookmarks() }
+            ),
+            PaletteCommand(
                 id: "editor.split",
                 title: L10n("menu.view.toggleSplitEditor"),
                 category: "View",
@@ -604,6 +658,65 @@ struct CommandPaletteModalView: View {
                 }
             ),
             PaletteCommand(
+                id: "layout.compact",
+                title: L10n("settings.layout.compact"),
+                category: "View",
+                shortcut: "",
+                icon: "rectangle.compress.vertical",
+                keywords: "compact layout small screen winc",
+                action: {
+                    themeManager.windowLayoutStyle = .compact
+                }
+            ),
+            PaletteCommand(
+                id: "panel.dock.bottom",
+                title: L10n("panel.dock.bottom"),
+                category: "View",
+                shortcut: "",
+                icon: "rectangle.bottomthird.inset.filled",
+                keywords: "panel dock bottom tool",
+                action: {
+                    workspace.setToolPanelDockPosition(.bottom)
+                }
+            ),
+            PaletteCommand(
+                id: "panel.dock.right",
+                title: L10n("panel.dock.right"),
+                category: "View",
+                shortcut: "",
+                icon: "rectangle.rightthird.inset.filled",
+                keywords: "panel dock right side tool",
+                action: {
+                    workspace.setToolPanelDockPosition(.right)
+                }
+            ),
+            PaletteCommand(
+                id: "panel.maximize",
+                title: L10n(workspace.isToolPanelMaximized ? "panel.restore" : "panel.maximize"),
+                category: "View",
+                shortcut: "",
+                icon: workspace.isToolPanelMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                keywords: "panel maximize restore size tool",
+                action: {
+                    workspace.toggleToolPanelMaximized()
+                }
+            ),
+            PaletteCommand(
+                id: "terminal.moveHost",
+                title: L10n(workspace.isTerminalHostedInEditor ? "terminal.tab.moveBackToPanelKeepSession" : "terminal.tab.moveToEditor"),
+                category: "Terminal",
+                shortcut: "",
+                icon: workspace.isTerminalHostedInEditor ? "rectangle.bottomthird.inset.filled" : "arrow.up.right.square",
+                keywords: "terminal move editor tab dock panel keep session",
+                action: {
+                    if workspace.isTerminalHostedInEditor {
+                        workspace.moveTerminalBackToPanel(showPanel: true)
+                    } else {
+                        workspace.moveTerminalToEditorTab()
+                    }
+                }
+            ),
+            PaletteCommand(
                 id: "panel.problems",
                 title: L10n("menu.view.showProblems"),
                 category: "View",
@@ -703,6 +816,20 @@ struct CommandPaletteModalView: View {
                     workspace.statusMessage = ThemeManager.shared.showBreadcrumbs
                         ? L10n("status.breadcrumbsEnabled")
                         : L10n("status.breadcrumbsDisabled")
+                }
+            ),
+            PaletteCommand(
+                id: "settings.toggleCompactFolders",
+                title: L10n("command.toggleCompactFolders"),
+                category: "View",
+                shortcut: "",
+                icon: "folder.badge.minus",
+                keywords: "compact folders tree explorer single child",
+                action: {
+                    ThemeManager.shared.editing.compactFolders.toggle()
+                    workspace.statusMessage = ThemeManager.shared.editing.compactFolders
+                        ? L10n("status.compactFoldersEnabled")
+                        : L10n("status.compactFoldersDisabled")
                 }
             ),
             PaletteCommand(

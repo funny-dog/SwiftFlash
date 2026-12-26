@@ -277,8 +277,7 @@ struct GlobalSearchView: View {
                                             workspace.openSearchMatch(match, inSideSplit: true)
                                         },
                                         onCopyMatchText: {
-                                            NSPasteboard.general.clearContents()
-                                            NSPasteboard.general.setString(match.linePreview, forType: .string)
+                                            workspace.copyFullSearchMatchLine(match)
                                         },
                                         onCopyPath: {
                                             workspace.copyPathToPasteboard(match.url, relative: false)
@@ -433,6 +432,16 @@ struct GlobalSearchView: View {
             Spacer()
 
             if !searchState.groupedResults.isEmpty {
+                miniIconButton("pin", help: L10n("search.pinResults.help")) {
+                    workspace.pinCurrentSearchResults()
+                }
+                .disabled(searchState.isSearching)
+                .opacity(searchState.isSearching ? 0.45 : 1)
+
+                miniIconButton("doc.on.doc", help: L10n("search.copyAllLines")) {
+                    workspace.copyAllMatchingLinesFromCurrentSearch()
+                }
+
                 miniIconButton("chevron.up", help: L10n("search.prevResult")) {
                     workspace.selectPreviousSearchResult()
                 }

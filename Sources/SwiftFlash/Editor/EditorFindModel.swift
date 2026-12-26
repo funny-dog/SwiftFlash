@@ -2,8 +2,72 @@ import Foundation
 
 // MARK: - Find & Replace Pure Logic & State
 
+struct EditorFindMatchingLine: Identifiable, Equatable, Sendable {
+    var id: Int { lineNumber }
+    let lineNumber: Int
+    let firstMatchRange: NSRange
+    let lineMatchRanges: [NSRange]
+    let rawLineText: String
+    let matchCount: Int
+}
+
 enum EditorFindEngine {
     static let defaultDisplayMatchLimit = 5000
+
+    /// Groups ordered UTF-16 match ranges by their original 1-based line number.
+    /// Never modifies `text` and never emits duplicate lines when a line has multiple hits.
+    static func matchingLines(in text: String, matches: [NSRange]) -> [EditorFindMatchingLine] {
+        guard !text.isEmpty, !matches.isEmpty else { return [] }
+        let ns = text as NSString
+        let totalLength = ns.length
+        var lines: [EditorFindMatchingLine] = []
+        var matchIdx = 0
+
+        WorkspaceSearchEngine.enumerateLineRangesUTF16(in: ns) { span, stop in
+            if matchIdx >= matches.count {
+                stop = true
+                return
+            }
+            while matchIdx < matches.count && matches[matchIdx].location < span.lineStart {
+                matchIdx += 1
+            }
+            guard matchIdx < matches.count else {
+                stop = true
+                return
+            }
+            let firstOnLine = matches[matchIdx]
+            guard firstOnLine.location < span.lineEnd || (span.lineStart == span.lineEnd && firstOnLine.location == span.lineStart) else {
+                return
+            }
+
+            let lineLength = max(0, span.contentsEnd - span.lineStart)
+            var relativeRanges: [NSRange] = []
+            while matchIdx < matches.count {
+                let candidate = matches[matchIdx]
+                if candidate.location >= span.lineEnd && !(span.lineStart == span.lineEnd && candidate.location == span.lineStart) {
+                    break
+                }
+                if candidate.location >= span.lineStart && NSMaxRange(candidate) <= totalLength {
+                    let relLoc = candidate.location - span.lineStart
+                    let clampedLen = max(0, min(candidate.length, lineLength - relLoc))
+                    if clampedLen > 0 {
+                        relativeRanges.append(NSRange(location: relLoc, length: clampedLen))
+                    }
+                }
+                matchIdx += 1
+            }
+            guard !relativeRanges.isEmpty else { return }
+            let rawLine = ns.substring(with: NSRange(location: span.lineStart, length: lineLength))
+            lines.append(EditorFindMatchingLine(
+                lineNumber: span.lineNumber,
+                firstMatchRange: firstOnLine,
+                lineMatchRanges: relativeRanges,
+                rawLineText: rawLine,
+                matchCount: relativeRanges.count
+            ))
+        }
+        return lines
+    }
 
     static func findMatches(
         in text: String, query: String, isCaseSensitive: Bool, isRegex: Bool,
@@ -136,6 +200,11 @@ final class EditorFindState: ObservableObject {
     @Published var scope: NSRange?
     @Published var invalidRegex = false
     @Published var truncated = false
+    @Published var isMatchingLinesOnlyVisible: Bool = false
+    @Published var matchingLines: [EditorFindMatchingLine] = []
+    @Published var selectedMatchingLineNumber: Int? = nil
+    var matchingLinesReturnSelection: NSRange? = nil
+    var matchingLinesReturnTabID: UUID? = nil
     private var matchedWholeWord = false
     private var matchedScope: NSRange?
     private var history: [[String]] = [[], []]
@@ -186,6 +255,25 @@ final class EditorFindState: ObservableObject {
         }
     }
 
+    func rebuildMatchingLines(in text: String) {
+        guard isMatchingLinesOnlyVisible else {
+            matchingLines = []
+            selectedMatchingLineNumber = nil
+            return
+        }
+        if invalidRegex || findQuery.isEmpty || matches.isEmpty {
+            matchingLines = []
+            selectedMatchingLineNumber = nil
+            return
+        }
+        let grouped = EditorFindEngine.matchingLines(in: text, matches: matches)
+        matchingLines = grouped
+        if let current = selectedMatchingLineNumber, grouped.contains(where: { $0.lineNumber == current }) {
+            return
+        }
+        selectedMatchingLineNumber = grouped.first?.lineNumber
+    }
+
     func invalidateMatches() {
         matches = []
         currentMatchIndex = -1
@@ -193,6 +281,8 @@ final class EditorFindState: ObservableObject {
         matchesContentVersion = 0
         matchesQuery = ""
         hasNavigatedCurrentMatches = false
+        matchingLines = []
+        selectedMatchingLineNumber = nil
     }
 
     @MainActor
@@ -245,6 +335,12 @@ final class EditorFindState: ObservableObject {
             ) ?? 0
         } else if currentMatchIndex < 0 || currentMatchIndex >= computed.count {
             currentMatchIndex = 0
+        }
+        if isMatchingLinesOnlyVisible {
+            rebuildMatchingLines(in: text)
+        } else if !matchingLines.isEmpty {
+            matchingLines = []
+            selectedMatchingLineNumber = nil
         }
     }
 

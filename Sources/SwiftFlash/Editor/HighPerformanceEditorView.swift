@@ -558,6 +558,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var gitDiffHunks: [GitDiffHunk] = []
     private var gitDiffTask: Task<Void, Never>?
     private var pendingIncrementalChange: LSPContentChangeEvent?
+    private var pendingBookmarkEdit: (fileURL: URL, oldText: String, range: NSRange?, isFallbackDiff: Bool)?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
     private var highlightedRanges = IndexSet()
     private var approximateHighlightedRanges = IndexSet()
@@ -642,6 +643,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
         self.gutterView.onClickGitDiffLine = { [weak self] lineIndex, pointInGutter in
             self?.presentGitHunkMenu(forLine: lineIndex, atPointInGutter: pointInGutter)
+        }
+        self.gutterView.onContextMenuForLine = { [weak self] lineIndex in
+            self?.makeGutterContextMenu(forLine: lineIndex)
         }
         setupUI()
         setupObservers()
@@ -1671,6 +1675,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 workspace?.findState.recomputeMatches(in: tab.content, tabID: tab.id, contentVersion: tab.contentVersion, cursorLocation: cursor)
             }
             refreshDiagnosticsOverlay()
+            syncBookmarksToGutter()
             applyOverlayAttributes()
             updateGutterWidthIfNeeded()
             gutterView.needsDisplay = true
@@ -1706,6 +1711,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if currentTabURL != tab.url {
                 currentTabURL = tab.url
                 textView.customLineCommentPrefix = CustomLanguageRegistry.shared.config(forURL: tab.url)?.lineComment
+                syncBookmarksToGutter()
                 scheduleGitDiffHunksRefresh()
             }
             if isLargeFileMode != tab.isLargeFileMode {
@@ -2071,6 +2077,71 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         menu.popUp(positioning: nil, at: ptInSelf, in: self)
     }
 
+    func syncBookmarksToGutter() {
+        guard let workspace, let tab = displayedTab, tab.virtualKey == nil else {
+            gutterView.bookmarkedLines = []
+            return
+        }
+        gutterView.bookmarkedLines = workspace.bookmarkedLines(for: tab.url)
+    }
+
+    private func makeGutterContextMenu(forLine lineIndex: Int) -> NSMenu? {
+        guard let workspace,
+              let tab = displayedTab,
+              tab.virtualKey == nil,
+              let fileURL = tab.url,
+              workspace.hasWorkspaceOpen,
+              workspace.normalizedWorkspaceRelativePath(for: fileURL) != nil else {
+            return nil
+        }
+        let lineNumber = max(1, lineIndex + 1)
+        let isBookmarked = workspace.isLineBookmarked(url: fileURL, line: lineNumber)
+        let menu = NSMenu(title: L10n("bookmarks.title"))
+        activeCodeActionMenuTargets.removeAll()
+
+        let toggleTitle = isBookmarked
+            ? L10n("bookmarks.gutter.removeFormat", lineNumber)
+            : L10n("bookmarks.gutter.addFormat", lineNumber)
+        let toggleTarget = CodeActionMenuTarget { [weak workspace] in
+            workspace?.toggleBookmark(at: fileURL, line: lineNumber)
+        }
+        activeCodeActionMenuTargets.append(toggleTarget)
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        toggleItem.target = toggleTarget
+        menu.addItem(toggleItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let hasBookmarks = !workspace.projectBookmarks.isEmpty
+        let nextTarget = CodeActionMenuTarget { [weak workspace] in
+            workspace?.jumpToAdjacentBookmark(next: true)
+        }
+        activeCodeActionMenuTargets.append(nextTarget)
+        let nextItem = NSMenuItem(title: L10n("bookmarks.next"), action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        nextItem.target = nextTarget
+        nextItem.isEnabled = hasBookmarks
+        menu.addItem(nextItem)
+
+        let prevTarget = CodeActionMenuTarget { [weak workspace] in
+            workspace?.jumpToAdjacentBookmark(next: false)
+        }
+        activeCodeActionMenuTargets.append(prevTarget)
+        let prevItem = NSMenuItem(title: L10n("bookmarks.previous"), action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        prevItem.target = prevTarget
+        prevItem.isEnabled = hasBookmarks
+        menu.addItem(prevItem)
+
+        let listTarget = CodeActionMenuTarget { [weak workspace] in
+            workspace?.toggleOverlay(.bookmarks)
+        }
+        activeCodeActionMenuTargets.append(listTarget)
+        let listItem = NSMenuItem(title: L10n("bookmarks.list"), action: #selector(CodeActionMenuTarget.invoke(_:)), keyEquivalent: "")
+        listItem.target = listTarget
+        menu.addItem(listItem)
+
+        return menu
+    }
+
     private func jumpFromVirtualDiff(atOffset offset: Int) {
         guard let workspace,
               let storage = textView.textStorage else { return }
@@ -2171,6 +2242,16 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             let isMultiCursor = textView.selectionManager.textSelections.count > 1
             // During multi-cursor edits or undo/redo, NSTextStorage batches changes inside beginEditing()
             // and lineStorage is stale until endEditing(); fall back to full sync to prevent range drift.
+            if !isProgrammaticUpdate, let fileURL = currentTabURL, !gutterView.bookmarkedLines.isEmpty {
+                pendingBookmarkEdit = (
+                    fileURL: fileURL,
+                    oldText: textView.string,
+                    range: (isUndoOrRedo || isMultiCursor) ? nil : range,
+                    isFallbackDiff: isUndoOrRedo || isMultiCursor
+                )
+            } else {
+                pendingBookmarkEdit = nil
+            }
             guard !isProgrammaticUpdate, !isUndoOrRedo, !isMultiCursor else {
                 pendingIncrementalChange = nil
                 return
@@ -2191,8 +2272,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         MainActor.assumeIsolated {
             guard !isProgrammaticUpdate, !isApplyingSnippetMirrors else {
                 pendingIncrementalChange = nil
+                pendingBookmarkEdit = nil
                 return
             }
+            let bookmarkEdit = pendingBookmarkEdit
+            pendingBookmarkEdit = nil
             var incremental = pendingIncrementalChange
             pendingIncrementalChange = nil
             let isUndoOrRedo = (textView.undoManager?.isUndoing == true) || (textView.undoManager?.isRedoing == true)
@@ -2236,6 +2320,22 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 }
             }
             clampAllEmphasesToStorageLength()
+            if let bookmarkEdit, let workspace {
+                if bookmarkEdit.isFallbackDiff || bookmarkEdit.range == nil {
+                    workspace.adjustBookmarksForContentDiff(
+                        in: bookmarkEdit.fileURL,
+                        from: bookmarkEdit.oldText,
+                        to: textView.string
+                    )
+                } else if let editRange = bookmarkEdit.range {
+                    workspace.adjustBookmarksForEdit(
+                        in: bookmarkEdit.fileURL,
+                        oldText: bookmarkEdit.oldText,
+                        editedRange: editRange,
+                        replacement: string
+                    )
+                }
+            }
             if let tabID = currentTabID {
                 if let workspace, workspace.findState.matchesTabID == tabID, workspace.findState.scope != nil {
                     workspace.findState.adjustScope(after: range, insertedLength: string.utf16.count)
@@ -4209,6 +4309,9 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             },
             gitDiffUpdated: { [weak view] in
                 view?.scheduleGitDiffHunksRefresh(debounceMs: 120)
+            },
+            bookmarksUpdated: { [weak view] in
+                view?.syncBookmarksToGutter()
             },
             selectedRange: { [weak view] in
                 view?.textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)

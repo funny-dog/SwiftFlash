@@ -9,8 +9,11 @@ enum WindowLayoutStyle: String, CaseIterable, Identifiable, Sendable {
 
     case floatingIslands = "floatingIslands"
     case classic = "classic"
+    case compact = "compact"
 
     var id: String { rawValue }
+
+    var isCompact: Bool { self == .compact }
 
     static func resolve(rawValue: String?) -> WindowLayoutStyle {
         guard let rawValue, let parsed = WindowLayoutStyle(rawValue: rawValue) else {

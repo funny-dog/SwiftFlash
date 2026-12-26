@@ -591,6 +591,8 @@ extension WorkspaceState {
             )
         case .files(let left, let right):
             return compareFiles(left, right, ignoreWhitespace: ignoreWhitespace, reloading: true)
+        case .externalConflict(let conflict):
+            return compareExternalConflict(tabID: conflict.tabID, ignoreWhitespace: ignoreWhitespace, reloading: true)
         }
     }
 
@@ -629,6 +631,12 @@ extension WorkspaceState {
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
                   !isDirectory.boolValue else { return nil }
             return (url, max(1, line))
+
+        case .externalConflict(let conflict):
+            guard let line = left ? (row.oldLineNumber ?? row.newLineNumber) : (row.newLineNumber ?? row.oldLineNumber) else {
+                return nil
+            }
+            return (conflict.fileURL, max(1, line))
 
         case .git(let source):
             guard let repoDir = verifiedGitRepoTopLevel() else { return nil }
@@ -698,6 +706,13 @@ extension WorkspaceState {
     }
 
     func jumpToSourceFromDiffRow(_ row: GitSideBySideRow, in context: GitDiffSessionContext, left: Bool) {
+        if case .externalConflict = context.origin {
+            guard row.oldKind != .header || row.newKind != .header else { return }
+            let targetLine = left ? (row.oldLineNumber ?? row.newLineNumber) : (row.newLineNumber ?? row.oldLineNumber)
+            guard let targetLine else { return }
+            returnToTabFromExternalConflict(key: context.key, line: targetLine, column: 1)
+            return
+        }
         guard let target = resolvedDiffJumpTarget(for: row, in: context, left: left) else { return }
         openFile(url: target.url, atLine: target.line, recordHistory: true)
     }

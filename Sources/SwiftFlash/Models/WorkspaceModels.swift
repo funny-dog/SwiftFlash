@@ -435,6 +435,8 @@ struct TabViewState {
 
 struct EditorTab: Identifiable, Equatable {
     static let markdownPreviewKeyPrefix = "md-preview:"
+    static let pinnedSearchKeyPrefix = "pinned-search:"
+    static let terminalToolKey = "tool:terminal"
 
     let id: UUID
     var url: URL?
@@ -448,6 +450,7 @@ struct EditorTab: Identifiable, Equatable {
     var hadUTF8BOM = false
     var pendingSavedHistory = false
     var isPinned = false
+    var isPreview = false
     var isDirty: Bool
     var language: CodeLanguage
     var encoding: String.Encoding = .utf8
@@ -474,6 +477,14 @@ struct EditorTab: Identifiable, Equatable {
 
     var isMarkdownPreview: Bool {
         virtualKey?.hasPrefix(Self.markdownPreviewKeyPrefix) == true
+    }
+
+    var isPinnedSearchResult: Bool {
+        virtualKey?.hasPrefix(Self.pinnedSearchKeyPrefix) == true
+    }
+
+    var isTerminalToolTab: Bool {
+        virtualKey == Self.terminalToolKey
     }
 
     @MainActor
@@ -517,7 +528,8 @@ struct EditorTab: Identifiable, Equatable {
         savedDiskContentHash: Data? = nil,
         isLargeFileMode: Bool? = nil,
         isStreamingReadOnly: Bool = false,
-        streamingFileSizeBytes: Int64? = nil
+        streamingFileSizeBytes: Int64? = nil,
+        isPreview: Bool = false
     ) {
         self.id = id
         self.url = url
@@ -541,6 +553,7 @@ struct EditorTab: Identifiable, Equatable {
         self.isLargeFileMode = isLargeFileMode ?? DocumentPolicy.requiresReducedMode(content)
         self.isStreamingReadOnly = isStreamingReadOnly
         self.streamingFileSizeBytes = streamingFileSizeBytes
+        self.isPreview = isPreview && virtualKey == nil
         refreshWriteAccess()
     }
 
@@ -589,6 +602,7 @@ struct EditorTab: Identifiable, Equatable {
             && lhs.virtualKey == rhs.virtualKey
             && lhs.title == rhs.title
             && lhs.isPinned == rhs.isPinned
+            && lhs.isPreview == rhs.isPreview
             && lhs.indentStyle == rhs.indentStyle
             && lhs.lineEnding == rhs.lineEnding
             && lhs.isReadOnlyOnDisk == rhs.isReadOnlyOnDisk
@@ -616,6 +630,11 @@ enum TabCloseResult: Equatable, Sendable {
 enum EditorPane: String, Equatable, Hashable, Sendable {
     case primary
     case secondary
+}
+
+enum ToolPanelDockPosition: String, Codable, CaseIterable, Sendable {
+    case bottom
+    case right
 }
 
 struct SearchLineVerification: Equatable, Hashable, Sendable {
@@ -784,6 +803,8 @@ enum OverlayPanelMode: Equatable, Sendable {
     case commandPalette
     case symbolOutline
     case workspaceSymbols
+    case navigationHistory
+    case bookmarks
     case settings
 }
 
@@ -820,6 +841,8 @@ struct ProjectSessionSnapshot {
     /// In-memory only: preserves virtual Git Diff / File Comparison session contexts across project switches.
     /// Never written to disk or UserDefaults (`SessionPersistence`).
     var diffSessionsByKey: [String: GitDiffSessionContext] = [:]
+    /// In-memory only: preserves pinned read-only global search result tabs across project switches.
+    var pinnedSearchSessionsByKey: [String: PinnedSearchResultSession] = [:]
 }
 
 struct GitWorktreeItem: Identifiable, Equatable, Sendable {

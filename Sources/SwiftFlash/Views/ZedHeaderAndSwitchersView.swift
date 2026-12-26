@@ -348,6 +348,9 @@ struct WorkspaceOverlayHostView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         Group {
+            if let switcherState = workspace.tabSwitcher, workspace.activeOverlay == .none {
+                TabSwitcherOverlayView(workspace: workspace, state: switcherState)
+            } else {
             switch workspace.activeOverlay {
             case .none:
                 Color.clear
@@ -365,20 +368,42 @@ struct WorkspaceOverlayHostView: View {
             case .workspaceSymbols:
                 SymbolOutlineModalView(workspace: workspace, isWorkspaceMode: true)
 
+            case .navigationHistory:
+                NavigationHistoryModalView(workspace: workspace)
+
+            case .bookmarks:
+                BookmarksModalView(workspace: workspace)
+
             case .projectSwitcher:
-                dropdownHost(leadingPadding: 74, width: 340) {
+                dropdownHost(
+                    leadingPadding: themeManager.windowLayoutStyle == .compact
+                        ? (workspace.isSidebarVisible ? 8 : 74)
+                        : 74,
+                    width: 340,
+                    compactTopOffset: workspace.isSidebarVisible ? 62 : 34
+                ) {
                     ZedProjectSwitcherView(workspace: workspace)
                 }
 
             case .worktreeSwitcher:
-                dropdownHost(leadingPadding: 170, width: 380) {
+                dropdownHost(
+                    leadingPadding: themeManager.windowLayoutStyle == .compact
+                        ? (workspace.isSidebarVisible ? 12 : 120)
+                        : 170,
+                    width: 380,
+                    compactTopOffset: workspace.isSidebarVisible ? 62 : 34
+                ) {
                     ZedWorktreeSwitcherView(workspace: workspace)
                 }
 
             case .branchSwitcher:
                 dropdownHost(
-                    leadingPadding: workspace.gitWorktrees.count > 1 ? 245 : 175,
-                    width: 360
+                    leadingPadding: themeManager.windowLayoutStyle == .compact
+                        ? 16
+                        : (workspace.gitWorktrees.count > 1 ? 245 : 175),
+                    width: 360,
+                    compactTopOffset: 34,
+                    compactAnchorBottomRight: themeManager.windowLayoutStyle == .compact && workspace.isSidebarVisible
                 ) {
                     ZedBranchSwitcherView(workspace: workspace)
                 }
@@ -401,22 +426,35 @@ struct WorkspaceOverlayHostView: View {
                     .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
+            }
         }
     }
 
     private func dropdownHost<Content: View>(
         leadingPadding: CGFloat,
         width: CGFloat,
+        compactTopOffset: CGFloat = 34,
+        compactAnchorBottomRight: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        let style = themeManager.windowLayoutStyle
+        let isFloating = style == .floatingIslands
+        let isCompact = style == .compact
         let innerContent = content()
         return GeometryReader { geo in
-            let safeTop = isFloating ? floatingChromeState.headerHeight + 2 : 39
+            let safeTop = isFloating ? floatingChromeState.headerHeight + 2 : (isCompact ? compactTopOffset : 39)
             let resolvedWidth = min(width, max(240, geo.size.width - 16))
             let targetCenterX = floatingChromeState.capsuleMidX ?? (geo.size.width / 2)
-            let clampedLeading = min(max(8, targetCenterX - resolvedWidth / 2), max(8, geo.size.width - resolvedWidth - 8))
-            ZStack(alignment: .topLeading) {
+            let clampedLeading: CGFloat = {
+                if isFloating {
+                    return min(max(8, targetCenterX - resolvedWidth / 2), max(8, geo.size.width - resolvedWidth - 8))
+                }
+                if isCompact && compactAnchorBottomRight {
+                    return max(8, geo.size.width - resolvedWidth - 12)
+                }
+                return min(leadingPadding, max(8, geo.size.width - resolvedWidth - 8))
+            }()
+            ZStack(alignment: compactAnchorBottomRight && isCompact ? .bottomLeading : .topLeading) {
                 Color.black.opacity(0.001)
                     .ignoresSafeArea()
                     .cursor(.arrow)
@@ -439,19 +477,20 @@ struct WorkspaceOverlayHostView: View {
                         }
                         .cursor(.arrow)
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: isFloating ? 12 : (isCompact ? 8 : 10), style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: isFloating ? 12 : 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: isFloating ? 12 : (isCompact ? 8 : 10), style: .continuous)
                             .stroke(
-                                Color(nsColor: isFloating ? IslandGlassPalette.rimStroke : ZedTheme.border.withAlphaComponent(0.8)),
+                                Color(nsColor: isFloating ? IslandGlassPalette.rimStroke : ZedTheme.border.withAlphaComponent(isCompact ? 0.65 : 0.8)),
                                 lineWidth: 1
                             )
                     )
-                    .shadow(color: .black.opacity(ZedTheme.isDark ? 0.45 : 0.18), radius: 18, y: 8)
-                    .padding(.top, safeTop)
-                    .padding(.leading, isFloating ? clampedLeading : leadingPadding)
+                    .shadow(color: .black.opacity(ZedTheme.isDark ? (isCompact ? 0.28 : 0.45) : (isCompact ? 0.12 : 0.18)), radius: isCompact ? 10 : 18, y: isCompact ? 4 : 8)
+                    .padding(.top, (compactAnchorBottomRight && isCompact) ? 0 : safeTop)
+                    .padding(.bottom, (compactAnchorBottomRight && isCompact) ? 30 : 0)
+                    .padding(.leading, clampedLeading)
             }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: compactAnchorBottomRight && isCompact ? .bottomLeading : .topLeading)
         }
     }
 }

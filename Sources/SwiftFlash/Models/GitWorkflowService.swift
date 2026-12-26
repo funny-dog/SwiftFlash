@@ -268,6 +268,39 @@ struct GitParsedDiffDocument: Equatable, Sendable {
     }
 }
 
+struct ExternalConflictDiffContext: Equatable, Sendable {
+    let tabID: UUID
+    let fileURL: URL
+    let diskLabel: String
+    let localLabel: String
+    let diskSnapshot: FileDiskSnapshot?
+    let diskContentHash: Data?
+    let diskEncodingRaw: UInt?
+    let diskEncodingName: String?
+    let diskHadUTF8BOM: Bool?
+    let diskLineEndingLabel: String?
+    let localContentVersion: UInt64
+    let localContentHash: Data
+    let localEncodingRaw: UInt
+    let localEncodingName: String
+    let localHadUTF8BOM: Bool
+    let localLineEndingLabel: String
+    let diskIssueMessage: String?
+    let returnLine: Int
+    let returnColumn: Int
+    var isStale: Bool = false
+    var staleReason: String? = nil
+    var isResolved: Bool = false
+    var resolvedMessage: String? = nil
+
+    var metadataDiffers: Bool {
+        guard diskIssueMessage == nil else { return false }
+        return diskEncodingRaw != localEncodingRaw
+            || diskHadUTF8BOM != localHadUTF8BOM
+            || diskLineEndingLabel != localLineEndingLabel
+    }
+}
+
 struct GitDiffSessionContext: Equatable, Sendable {
     enum Source: Equatable, Sendable {
         case uncommittedAll
@@ -281,6 +314,7 @@ struct GitDiffSessionContext: Equatable, Sendable {
     enum Origin: Equatable, Sendable {
         case git(Source)
         case files(URL, URL)
+        case externalConflict(ExternalConflictDiffContext)
     }
 
     let origin: Origin

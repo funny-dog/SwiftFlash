@@ -304,6 +304,10 @@ extension WorkspaceState {
             return InlineCompletionEngine.isSensitive(url: tab.url, path: tab.url?.path, fileName: tab.title)
         }
 
+        if tab.isTerminalToolTab {
+            return true
+        }
+
         if tab.isMarkdownPreview {
             let sourceURL = markdownPreviewSourceURL(for: tab.id) ?? tab.url
             if let sourceURL {
@@ -331,6 +335,13 @@ extension WorkspaceState {
                 return true
             }
             return false
+
+        case .externalConflict(let conflict):
+            return InlineCompletionEngine.isSensitive(
+                url: conflict.fileURL,
+                path: conflict.fileURL.path,
+                fileName: conflict.fileURL.lastPathComponent
+            )
 
         case .git(let source):
             let repoRoot = verifiedGitRepoTopLevel() ?? rootURL

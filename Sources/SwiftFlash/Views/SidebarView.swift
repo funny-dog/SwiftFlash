@@ -9,6 +9,9 @@ struct SidebarView: View {
     @State private var revealedCursorPath: String?
     @State private var treeFocused = false
     @State private var rootTargeted = false
+    @State private var treeScrollOffsetY: CGFloat = 0
+    @State private var outlineHeight: CGFloat = 190
+    @State private var outlineDragStartHeight: CGFloat? = nil
 
     private var activeFilePath: String? {
         workspace.focusedFileURL?.resolvingSymlinksInPath().standardized.path
@@ -22,11 +25,56 @@ struct SidebarView: View {
         Set(workspace.explorerSelection.map { $0.resolvingSymlinksInPath().standardized.path })
     }
 
+    private var compactFoldersEnabled: Bool {
+        themeManager.editing.compactFolders
+    }
+
+    private var standardTreeRowHeight: CGFloat {
+        max(22, ceil(themeManager.uiFontSize * 1.42) + 6)
+    }
+
+    private var activeTagFilterVisiblePaths: Set<String>? {
+        guard case .color(let color) = workspace.fileTagFilter else { return nil }
+        return workspace.fileTags.visiblePaths(matching: color)
+    }
+
+    private var displayRows: [FileTreeDisplayRow] {
+        let _ = workspace.explorerTreeRevision
+        return FileTreeLayoutBuilder.buildRows(
+            rootItems: workspace.rootItems,
+            rootURL: workspace.rootURL,
+            compactFolders: compactFoldersEnabled,
+            inlineEdit: workspace.explorerInlineEdit,
+            pendingPermanentDelete: workspace.explorerPendingPermanentDelete,
+            gitIgnoredPaths: workspace.gitIgnoredPaths,
+            fileTags: workspace.fileTags,
+            fileTagFilter: workspace.fileTagFilter,
+            visibleColorTagPaths: activeTagFilterVisiblePaths,
+            relativePathResolver: { workspace.normalizedWorkspaceRelativePath(for: $0) }
+        )
+    }
+
+    private var itemRows: [FileTreeDisplayRow] {
+        displayRows.filter { $0.primaryItem != nil }
+    }
+
+    private func scrollRowID(for url: URL, in rows: [FileTreeDisplayRow]) -> String {
+        let stdPath = url.standardized.path
+        if let row = rows.first(where: { $0.segment(matchingPath: stdPath) != nil }) {
+            return row.id
+        }
+        return stdPath
+    }
+
     private var preferredCreationDirectory: URL {
         let candidateURL = cursor ?? workspace.explorerSelection.first
-        if let candidateURL,
-           let item = visibleItems.first(where: { $0.url.standardized.path == candidateURL.standardized.path }) {
-            return item.isDirectory ? item.url : item.url.deletingLastPathComponent()
+        if let candidateURL {
+            let stdPath = candidateURL.standardized.path
+            for row in itemRows {
+                if let matched = row.segment(matchingPath: stdPath) {
+                    return matched.isDirectory ? matched.url : matched.url.deletingLastPathComponent()
+                }
+            }
         }
         return workspace.rootURL
     }
@@ -34,21 +82,43 @@ struct SidebarView: View {
     private var treeActions: FileTreeActions {
         FileTreeActions(
             workspace: workspace,
-            onSelect: { item in
+            onSelectSegment: { row, segment, toggleExpansion in
                 if workspace.explorerPendingPermanentDelete != nil {
                     workspace.cancelPendingPermanentDelete()
                 }
                 let modifiers = NSEvent.modifierFlags
-                select(item, extending: modifiers.contains(.shift), toggling: modifiers.contains(.command))
+                select(
+                    segment,
+                    in: itemRows,
+                    extending: modifiers.contains(.shift),
+                    toggling: modifiers.contains(.command)
+                )
                 if modifiers.isDisjoint(with: [.shift, .command]) {
-                    if item.isDirectory {
-                        item.loadChildrenIfNeeded()
-                        item.isExpanded.toggle()
-                    } else { workspace.openFile(url: item.url) }
+                    if segment.isDirectory {
+                        if toggleExpansion {
+                            workspace.toggleDirectoryRowExpansion(row.segments, compactFolders: compactFoldersEnabled)
+                        }
+                    } else {
+                        let isDoubleClick = (NSApp.currentEvent?.clickCount ?? 1) >= 2
+                        workspace.openFile(
+                            url: segment.url,
+                            asPreview: !isDoubleClick && workspace.preferences.enablePreviewTabs
+                        )
+                    }
                 }
                 treeFocused = true
             },
-            onOpen: { workspace.openFile(url: $0) },
+            onToggleChevron: { row in
+                if workspace.explorerPendingPermanentDelete != nil {
+                    workspace.cancelPendingPermanentDelete()
+                }
+                if let primary = row.primaryItem {
+                    select(primary, in: itemRows, extending: false, toggling: false)
+                }
+                workspace.toggleDirectoryRowExpansion(row.segments, compactFolders: compactFoldersEnabled)
+                treeFocused = true
+            },
+            onOpen: { workspace.openFile(url: $0, asPreview: false) },
             onNewFile: { workspace.beginInlineNewFile(inside: $0) },
             onNewFolder: { workspace.beginInlineNewFolder(inside: $0) },
             onRename: { workspace.beginInlineRename(at: $0, isDirectory: $1) },
@@ -59,60 +129,27 @@ struct SidebarView: View {
         )
     }
 
-    private var activeTagFilterVisiblePaths: Set<String>? {
-        guard case .color(let color) = workspace.fileTagFilter else { return nil }
-        return workspace.fileTags.visiblePaths(matching: color)
-    }
-
-    private func isItemVisible(_ item: FileItem, visibleColorPaths: Set<String>?, parentMatchedColor: Bool) -> Bool {
-        switch workspace.fileTagFilter {
-        case .all:
-            return true
-        case .color:
-            guard let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else { return false }
-            return parentMatchedColor || (visibleColorPaths?.contains(rel) == true)
-        case .untagged:
-            guard let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else { return true }
-            return workspace.fileTags.tags[rel] == nil
-        }
-    }
-
-    private var visibleItems: [FileItem] {
-        let visibleColorPaths = activeTagFilterVisiblePaths
-        let filterColor: FileTagColor? = {
-            if case .color(let c) = workspace.fileTagFilter { return c }
-            return nil
-        }()
-        func flatten(_ items: [FileItem], parentMatchedColor: Bool) -> [FileItem] {
-            items.flatMap { item -> [FileItem] in
-                guard isItemVisible(item, visibleColorPaths: visibleColorPaths, parentMatchedColor: parentMatchedColor) else {
-                    return []
-                }
-                let selfMatchedColor: Bool = {
-                    guard let filterColor, let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else {
-                        return false
-                    }
-                    return parentMatchedColor || workspace.fileTags.tags[rel] == filterColor
-                }()
-                return [item] + (item.isExpanded ? flatten(item.children ?? [], parentMatchedColor: selfMatchedColor) : [])
-            }
-        }
-        return flatten(workspace.rootItems, parentMatchedColor: false)
-    }
-
-    private func select(_ item: FileItem, extending: Bool, toggling: Bool = false) {
+    private func select(_ item: FileItem, in rows: [FileTreeDisplayRow], extending: Bool, toggling: Bool = false) {
         cursor = item.url
         if extending {
-            let rows = visibleItems
-            if let a = rows.firstIndex(where: { $0.url == anchor }),
-               let b = rows.firstIndex(where: { $0.url == item.url }) {
-                workspace.explorerSelection = Set(rows[min(a,b)...max(a,b)].map(\.url))
+            let anchorPath = anchor?.standardized.path
+            let targetPath = item.url.standardized.path
+            if let anchorPath,
+               let a = rows.firstIndex(where: { $0.segment(matchingPath: anchorPath) != nil }),
+               let b = rows.firstIndex(where: { $0.segment(matchingPath: targetPath) != nil }) {
+                var urls = Set(rows[min(a, b)...max(a, b)].compactMap { $0.primaryItem?.url })
+                if let anchorURL = anchor { urls.insert(anchorURL) }
+                urls.insert(item.url)
+                workspace.explorerSelection = urls
                 return
             }
         }
         anchor = item.url
-        if toggling { workspace.explorerSelection.formSymmetricDifference([item.url]) }
-        else { workspace.explorerSelection = [item.url] }
+        if toggling {
+            workspace.explorerSelection.formSymmetricDifference([item.url])
+        } else {
+            workspace.explorerSelection = [item.url]
+        }
     }
 
     private func treeKey(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
@@ -129,10 +166,20 @@ struct SidebarView: View {
             return true
         }
         let selection = Array(workspace.explorerSelection)
-        let rows = visibleItems
-        let index = rows.firstIndex { $0.url == cursor }
-        let current = index.map { rows[$0] }
-        let directory = current.map { $0.isDirectory ? $0.url : $0.url.deletingLastPathComponent() } ?? workspace.rootURL
+        let rows = itemRows
+        let cursorPath = cursor?.standardized.path
+        let index = cursorPath.flatMap { path in
+            rows.firstIndex { $0.segment(matchingPath: path) != nil }
+        }
+        let currentRow = index.map { rows[$0] }
+        let currentItem: FileItem? = {
+            guard let currentRow else { return nil }
+            if let cursorPath, let matched = currentRow.segment(matchingPath: cursorPath) {
+                return matched
+            }
+            return currentRow.primaryItem
+        }()
+        let directory = currentItem.map { $0.isDirectory ? $0.url : $0.url.deletingLastPathComponent() } ?? workspace.rootURL
         if flags.contains(.command) {
             switch code {
             case 8, 7: workspace.copyFiles(selection, cut: code == 7)
@@ -148,24 +195,35 @@ struct SidebarView: View {
             return true
         }
         switch code {
-        case 53: workspace.explorerSelection = []; cursor = nil; anchor = nil
+        case 53:
+            workspace.explorerSelection = []
+            cursor = nil
+            anchor = nil
         case 36:
-            if let current, selection.count == 1, selection.contains(current.url) {
-                workspace.beginInlineRename(at: current.url, isDirectory: current.isDirectory)
+            if let currentItem, selection.count == 1, selection.contains(currentItem.url) {
+                workspace.beginInlineRename(at: currentItem.url, isDirectory: currentItem.isDirectory)
             }
         case 125, 126:
             guard !rows.isEmpty else { return true }
             let next = min(rows.count - 1, max(0, (index ?? -1) + (code == 125 ? 1 : -1)))
-            select(rows[next], extending: flags.contains(.shift))
+            if let nextItem = rows[next].primaryItem {
+                select(nextItem, in: rows, extending: flags.contains(.shift))
+            }
         case 123, 124:
-            guard let current else { return true }
-            if code == 123 && !current.isExpanded {
-                if let parent = rows.first(where: { $0.url.path == current.url.deletingLastPathComponent().path }) {
-                    select(parent, extending: false)
+            guard let currentRow, let tail = currentRow.primaryItem else { return true }
+            if code == 123 {
+                if tail.isDirectory && tail.isExpanded {
+                    workspace.collapseDirectoryChain(currentRow.segments)
+                } else if let parentItem = currentRow.ancestors.last?.primaryItem {
+                    select(parentItem, in: rows, extending: false)
                 }
-            } else if current.isDirectory {
-                current.loadChildrenIfNeeded()
-                current.isExpanded = code == 124
+            } else if tail.isDirectory {
+                if !tail.isExpanded {
+                    workspace.expandDirectoryOnDemand(tail, compactFolders: compactFoldersEnabled)
+                } else if let index, index + 1 < rows.count, rows[index + 1].depth > currentRow.depth,
+                          let firstChild = rows[index + 1].primaryItem {
+                    select(firstChild, in: rows, extending: false)
+                }
             }
         default: return false
         }
@@ -175,9 +233,12 @@ struct SidebarView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        let isCompact = themeManager.windowLayoutStyle == .compact
         VStack(spacing: 0) {
             if isFloating {
                 FloatingSidebarHeaderView(workspace: workspace)
+            } else if isCompact {
+                CompactSidebarHeaderView(workspace: workspace)
             }
 
             Group {
@@ -208,16 +269,27 @@ struct SidebarView: View {
         let gitStatusMap = FileTreeGitStatusKind.buildStatusMap(from: workspace.gitChanges)
         let actions = treeActions
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        let isCompact = themeManager.windowLayoutStyle == .compact
+        let rows = displayRows
+        let rowHeight = standardTreeRowHeight
+        let stickyAncestors = FileTreeStickyHeaderCalculator.stickyAncestors(
+            rows: rows,
+            scrollOffsetY: treeScrollOffsetY,
+            estimatedRowHeight: rowHeight,
+            topPadding: 4,
+            maxLayers: 2
+        )
+
         return VStack(spacing: 0) {
             // Project Toolbar (minimal header, no duplicate project switcher)
             HStack(spacing: 4) {
                 Text(
-                    isFloating
+                    (isFloating || isCompact)
                         ? L10n("sidebar.explorer.title").uppercased()
                         : (workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("sidebar.explorer.title"))
                 )
-                .font(themeManager.uiSwiftUIFont(size: isFloating ? 10 : 11, weight: .semibold))
-                .foregroundColor(Color(nsColor: isFloating ? ZedTheme.mutedText : ZedTheme.secondaryText))
+                .font(themeManager.uiSwiftUIFont(size: (isFloating || isCompact) ? 10 : 11, weight: .semibold))
+                .foregroundColor(Color(nsColor: (isFloating || isCompact) ? ZedTheme.mutedText : ZedTheme.secondaryText))
                 .lineLimit(1)
 
                 Spacer()
@@ -260,19 +332,19 @@ struct SidebarView: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, 8)
-            .frame(height: themeManager.windowLayoutStyle == .floatingIslands ? 28 : 32)
+            .frame(height: (isFloating || isCompact) ? 28 : 32)
 
-            if themeManager.windowLayoutStyle == .floatingIslands {
+            if isFloating {
                 Rectangle()
                     .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
                     .frame(height: 1)
             } else {
-                ChromeHairline()
+                ChromeHairline(opacity: isCompact ? 0.5 : 1.0)
             }
 
             if workspace.hasWorkspaceOpen, workspace.fileTagFilter.isActive {
                 FileTagActiveFilterBanner(workspace: workspace, uiFontSize: themeManager.uiCompactFontSize)
-                if themeManager.windowLayoutStyle == .floatingIslands {
+                if isFloating {
                     Rectangle()
                         .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
                         .frame(height: 1)
@@ -281,55 +353,107 @@ struct SidebarView: View {
                 }
             }
 
-            if !workspace.hasWorkspaceOpen {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Image(systemName: "folder")
-                        .font(.system(size: 24))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                    Button {
-                        workspace.openFolderPanel()
-                    } label: {
-                        Text(L10n("menu.file.openFolder"))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color(nsColor: ZedTheme.pillBackground))
-                            .cornerRadius(6)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollViewReader { reader in
-                  GeometryReader { geo in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 1) {
-                            if let edit = workspace.explorerInlineEdit,
-                               edit.renameTargetPath == nil,
-                               edit.parentDirectoryPath == workspace.rootURL.standardized.path {
-                                ExplorerInlineCreateRowView(
-                                    workspace: workspace,
-                                    edit: edit,
-                                    depth: 0,
-                                    uiFontSize: themeManager.uiFontSize,
-                                    onRestoreTreeFocus: { treeFocused = true }
-                                )
-                                .id("inline-edit-\(edit.id.uuidString)")
-                            }
+            GeometryReader { sectionGeo in
+                let totalH = max(120, sectionGeo.size.height)
+                let minTreeH: CGFloat = min(110, totalH * 0.45)
+                let minOutlineH: CGFloat = min(96, totalH * 0.35)
+                let maxOutlineH = max(minOutlineH, totalH - minTreeH)
+                let clampedOutlineH = min(max(outlineHeight, minOutlineH), maxOutlineH)
 
-                            let visibleColorPaths = activeTagFilterVisiblePaths
+                VStack(spacing: 0) {
+                    explorerTreeArea(
+                        rows: rows,
+                        rowHeight: rowHeight,
+                        stickyAncestors: stickyAncestors,
+                        currentPath: currentPath,
+                        secondaryPath: secondaryPath,
+                        selectedPaths: selectedPaths,
+                        gitStatusMap: gitStatusMap,
+                        actions: actions,
+                        isFloating: isFloating
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if workspace.isSidebarOutlineExpanded {
+                        SidebarOutlineResizeDivider(
+                            isFloating: isFloating,
+                            onDragBegan: {
+                                outlineDragStartHeight = clampedOutlineH
+                            },
+                            onDragDeltaY: { deltaY in
+                                let start = outlineDragStartHeight ?? clampedOutlineH
+                                outlineHeight = min(max(start - deltaY, minOutlineH), maxOutlineH)
+                            },
+                            onDragEnded: {
+                                outlineDragStartHeight = nil
+                            }
+                        )
+                    } else {
+                        if isFloating {
+                            Rectangle()
+                                .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                                .frame(height: 1)
+                        } else {
+                            ChromeHairline()
+                        }
+                    }
+
+                    SidebarOutlineSectionView(workspace: workspace, isFloating: isFloating)
+                        .frame(height: workspace.isSidebarOutlineExpanded ? clampedOutlineH : SidebarOutlineSectionView.collapsedHeight)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .sheet(isPresented: $workspace.isFileTagLabelsEditorPresented) {
+            FileTagLabelsEditorSheet(workspace: workspace)
+        }
+    }
+
+    @ViewBuilder
+    private func explorerTreeArea(
+        rows: [FileTreeDisplayRow],
+        rowHeight: CGFloat,
+        stickyAncestors: [FileTreeStickyAncestor],
+        currentPath: String?,
+        secondaryPath: String?,
+        selectedPaths: Set<String>,
+        gitStatusMap: [String: GitChangedFileItem],
+        actions: FileTreeActions,
+        isFloating: Bool
+    ) -> some View {
+        if !workspace.hasWorkspaceOpen {
+            VStack(spacing: 10) {
+                Spacer()
+                Image(systemName: "folder")
+                    .font(.system(size: 24))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                Button {
+                    workspace.openFolderPanel()
+                } label: {
+                    Text(L10n("menu.file.openFolder"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(nsColor: ZedTheme.pillBackground))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color(nsColor: ZedTheme.border), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollViewReader { reader in
+                GeometryReader { geo in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
                             let rootHasNoTagMatches: Bool = {
                                 guard case .color = workspace.fileTagFilter else { return false }
-                                return workspace.rootItems.allSatisfy {
-                                    !isItemVisible($0, visibleColorPaths: visibleColorPaths, parentMatchedColor: false)
-                                }
+                                return rows.allSatisfy { $0.primaryItem == nil }
                             }()
                             if rootHasNoTagMatches {
                                 VStack(spacing: 6) {
@@ -346,31 +470,39 @@ struct SidebarView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 20)
                             }
-                            ForEach(workspace.rootItems) { item in
-                                if isItemVisible(item, visibleColorPaths: visibleColorPaths, parentMatchedColor: false) {
-                                    FileTreeNodeView(
-                                        item: item,
+
+                            ForEach(rows) { row in
+                                switch row.kind {
+                                case .inlineCreate(let edit):
+                                    ExplorerInlineCreateRowView(
+                                        workspace: workspace,
+                                        edit: edit,
+                                        depth: row.depth,
+                                        uiFontSize: themeManager.uiFontSize,
+                                        onRestoreTreeFocus: { treeFocused = true }
+                                    )
+                                    .id(row.id)
+                                case .item:
+                                    FileTreeFlatRowView(
+                                        row: row,
+                                        rowHeight: rowHeight,
                                         activeFilePath: currentPath,
                                         inactiveSplitFilePath: secondaryPath,
                                         selectedPaths: selectedPaths,
                                         inlineEdit: workspace.explorerInlineEdit,
                                         pendingPermanentDelete: workspace.explorerPendingPermanentDelete,
                                         treeFocused: treeFocused,
-                                        gitIgnoredPaths: workspace.gitIgnoredPaths,
                                         gitStatusByCanonicalPath: gitStatusMap,
-                                        parentIgnored: false,
                                         fileTags: workspace.fileTags,
-                                        fileTagFilter: workspace.fileTagFilter,
-                                        visibleColorTagPaths: visibleColorPaths,
-                                        parentMatchedColorTag: false,
                                         uiFontSize: themeManager.uiFontSize,
                                         uiFontFamily: themeManager.uiFontFamily,
                                         themeCacheKey: themeManager.activeThemeCacheKey,
-                                        depth: 0,
                                         actions: actions
                                     )
+                                    .id(row.id)
                                 }
                             }
+
                             Color.clear
                                 .frame(maxWidth: .infinity, minHeight: 24)
                                 .frame(maxHeight: .infinity)
@@ -384,6 +516,15 @@ struct SidebarView: View {
                         .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
                         .padding(.vertical, 4)
                         .padding(.bottom, workspace.explorerTrashUndoNotice != nil ? 44 : 0)
+                        .background(
+                            NSScrollViewObserverView(
+                                onScrollOffsetChanged: { newY in
+                                    if abs(treeScrollOffsetY - newY) >= 0.5 {
+                                        treeScrollOffsetY = newY
+                                    }
+                                }
+                            )
+                        )
                         .contentShape(Rectangle())
                         .background(rootTargeted ? Color.accentColor.opacity(0.10) : .clear)
                         .dropDestination(for: ExplorerDrag.self) { items, _ in
@@ -403,6 +544,16 @@ struct SidebarView: View {
                                 }
                             }
                             Divider()
+                            Button {
+                                themeManager.editing.compactFolders.toggle()
+                            } label: {
+                                Text(
+                                    themeManager.editing.compactFolders
+                                        ? "\(L10n("tree.compactFolders")) ✓"
+                                        : L10n("tree.compactFolders")
+                                )
+                            }
+                            Divider()
                             Button(L10n("explorer.context.refresh")) {
                                 workspace.reloadWorkspace()
                             }
@@ -412,82 +563,631 @@ struct SidebarView: View {
                         }
                     }
                     .background(TreeResponder(requestFocus: $treeFocused, handle: treeKey))
-                  }
-                  .onChange(of: cursor) { _, value in
-                      if let suppressed = revealedCursorPath {
-                          revealedCursorPath = nil
-                          if suppressed == value?.standardized.path { return }
-                      }
-                      if let value { reader.scrollTo(value.standardized.path) }
-                  }
-                  .onChange(of: workspace.revealRequest, initial: true) { _, requestID in
-                      if let url = workspace.explorerSelection.first {
-                          let std = url.standardized
-                          anchor = std
-                          if cursor?.standardized != std {
-                              revealedCursorPath = std.path
-                              cursor = std
-                          }
-                          DispatchQueue.main.async {
-                              guard workspace.revealRequest == requestID else { return }
-                              reader.scrollTo(std.path, anchor: .center)
-                          }
-                          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                              guard workspace.revealRequest == requestID else { return }
-                              reader.scrollTo(std.path, anchor: .center)
-                          }
-                      }
-                  }
-                  .onChange(of: currentPath, initial: true) { _, _ in
-                      if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
-                          workspace.revealFile(workspace.focusedFileURL, explicit: false)
-                      }
-                  }
-                  .onChange(of: workspace.sidebarMode) { _, mode in
-                      if mode == .explorer && themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
-                          workspace.revealFile(workspace.focusedFileURL, explicit: false)
-                      }
-                  }
-                  .onChange(of: workspace.explorerInlineEdit?.id) { _, editID in
-                      guard let editID, let edit = workspace.explorerInlineEdit else { return }
-                      let targetID: String
-                      if let renamePath = edit.renameTargetPath {
-                          targetID = renamePath
-                      } else {
-                          targetID = "inline-edit-\(editID.uuidString)"
-                      }
-                      DispatchQueue.main.async {
-                          reader.scrollTo(targetID, anchor: .center)
-                      }
-                  }
-                  .onChange(of: workspace.explorerPendingPermanentDelete?.id) { _, pendingID in
-                      guard let pendingID else { return }
-                      DispatchQueue.main.async {
-                          reader.scrollTo("inline-perm-delete-\(pendingID.uuidString)", anchor: .center)
-                      }
-                  }
-                  .onChange(of: workspace.rootURL) { _, _ in cursor = nil; anchor = nil }
-                }
-                .overlay(alignment: .bottom) {
-                    if let notice = workspace.explorerTrashUndoNotice {
-                        ExplorerTrashUndoBanner(
-                            notice: notice,
-                            uiFontSize: themeManager.uiCompactFontSize,
-                            onUndo: { _ = workspace.undoLastTrash() },
-                            onDismiss: { workspace.dismissTrashUndoNotice() },
-                            onHoverChanged: { workspace.setTrashUndoBannerHovered($0) }
-                        )
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .overlay(alignment: .top) {
+                        if !stickyAncestors.isEmpty {
+                            FileTreeStickyHeadersOverlayView(
+                                ancestors: stickyAncestors,
+                                rowHeight: rowHeight,
+                                uiFontSize: themeManager.uiFontSize,
+                                isFloating: isFloating,
+                                onSelectAncestor: { ancestor, segment in
+                                    select(segment, in: itemRows, extending: false, toggling: false)
+                                    treeFocused = true
+                                    reader.scrollTo(ancestor.rowID, anchor: .top)
+                                },
+                                onCollapseAncestor: { ancestor in
+                                    workspace.collapseDirectoryChain(ancestor.segments)
+                                    reader.scrollTo(ancestor.rowID, anchor: .top)
+                                }
+                            )
+                        }
                     }
                 }
-                .animation(.easeInOut(duration: 0.16), value: workspace.explorerTrashUndoNotice?.id)
+                .onChange(of: cursor) { _, value in
+                    if let suppressed = revealedCursorPath {
+                        revealedCursorPath = nil
+                        if suppressed == value?.standardized.path { return }
+                    }
+                    if let value {
+                        reader.scrollTo(scrollRowID(for: value, in: rows))
+                    }
+                }
+                .onChange(of: workspace.revealRequest, initial: true) { _, requestID in
+                    if let url = workspace.explorerSelection.first {
+                        let std = url.standardized
+                        anchor = std
+                        if cursor?.standardized != std {
+                            revealedCursorPath = std.path
+                            cursor = std
+                        }
+                        DispatchQueue.main.async {
+                            guard workspace.revealRequest == requestID else { return }
+                            reader.scrollTo(scrollRowID(for: std, in: displayRows), anchor: .center)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            guard workspace.revealRequest == requestID else { return }
+                            reader.scrollTo(scrollRowID(for: std, in: displayRows), anchor: .center)
+                        }
+                    }
+                }
+                .onChange(of: currentPath, initial: true) { _, _ in
+                    if themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
+                        workspace.revealFile(workspace.focusedFileURL, explicit: false)
+                    }
+                }
+                .onChange(of: workspace.sidebarMode) { _, mode in
+                    if mode == .explorer && themeManager.editing.followFile && workspace.explorerSelection.count <= 1 {
+                        workspace.revealFile(workspace.focusedFileURL, explicit: false)
+                    }
+                }
+                .onChange(of: workspace.explorerInlineEdit?.id) { _, editID in
+                    guard let editID, let edit = workspace.explorerInlineEdit else { return }
+                    let targetID: String
+                    if let renamePath = edit.renameTargetPath {
+                        targetID = renamePath
+                    } else {
+                        targetID = "inline-edit-\(editID.uuidString)"
+                    }
+                    DispatchQueue.main.async {
+                        reader.scrollTo(targetID, anchor: .center)
+                    }
+                }
+                .onChange(of: workspace.explorerPendingPermanentDelete?.id) { _, pendingID in
+                    guard let pendingID else { return }
+                    DispatchQueue.main.async {
+                        reader.scrollTo("inline-perm-delete-\(pendingID.uuidString)", anchor: .center)
+                    }
+                }
+                .onChange(of: workspace.rootURL) { _, _ in
+                    cursor = nil
+                    anchor = nil
+                    treeScrollOffsetY = 0
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let notice = workspace.explorerTrashUndoNotice {
+                    ExplorerTrashUndoBanner(
+                        notice: notice,
+                        uiFontSize: themeManager.uiCompactFontSize,
+                        onUndo: { _ = workspace.undoLastTrash() },
+                        onDismiss: { workspace.dismissTrashUndoNotice() },
+                        onHoverChanged: { workspace.setTrashUndoBannerHovered($0) }
+                    )
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.16), value: workspace.explorerTrashUndoNotice?.id)
+        }
+    }
+}
+
+// MARK: - Native NSScrollView Observer (Sticky Scroll & Outline User-Scroll Guard)
+
+private struct NSScrollViewObserverView: NSViewRepresentable {
+    var onScrollOffsetChanged: ((CGFloat) -> Void)? = nil
+    var onUserScrollDetected: (() -> Void)? = nil
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onScrollOffsetChanged: ((CGFloat) -> Void)?
+        var onUserScrollDetected: (() -> Void)?
+        private weak var observedScrollView: NSScrollView?
+        private weak var observedClipView: NSClipView?
+        private var lastReportedY: CGFloat = -1
+
+        func attach(to view: NSView) {
+            guard let scrollView = view.enclosingScrollView else { return }
+            if observedScrollView === scrollView { return }
+            detach()
+            observedScrollView = scrollView
+            let clipView = scrollView.contentView
+            observedClipView = clipView
+            clipView.postsBoundsChangedNotifications = true
+
+            let nc = NotificationCenter.default
+            nc.addObserver(
+                self,
+                selector: #selector(handleBoundsChanged(_:)),
+                name: NSView.boundsDidChangeNotification,
+                object: clipView
+            )
+            nc.addObserver(
+                self,
+                selector: #selector(handleLiveScroll(_:)),
+                name: NSScrollView.willStartLiveScrollNotification,
+                object: scrollView
+            )
+            nc.addObserver(
+                self,
+                selector: #selector(handleLiveScroll(_:)),
+                name: NSScrollView.didLiveScrollNotification,
+                object: scrollView
+            )
+            reportOffset(from: scrollView)
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            observedScrollView = nil
+            observedClipView = nil
+            lastReportedY = -1
+        }
+
+        @objc private func handleBoundsChanged(_ note: Notification) {
+            guard let scrollView = observedScrollView else { return }
+            reportOffset(from: scrollView)
+            if let event = NSApp?.currentEvent,
+               event.type == .scrollWheel || event.type == .leftMouseDragged {
+                onUserScrollDetected?()
             }
         }
-        .sheet(isPresented: $workspace.isFileTagLabelsEditorPresented) {
-            FileTagLabelsEditorSheet(workspace: workspace)
+
+        @objc private func handleLiveScroll(_ note: Notification) {
+            onUserScrollDetected?()
+            if let scrollView = observedScrollView {
+                reportOffset(from: scrollView)
+            }
         }
+
+        private func reportOffset(from scrollView: NSScrollView) {
+            guard onScrollOffsetChanged != nil else { return }
+            let clipView = scrollView.contentView
+            let rawY: CGFloat
+            if let doc = scrollView.documentView, !doc.isFlipped {
+                rawY = max(0, doc.bounds.height - clipView.bounds.height - clipView.bounds.origin.y)
+            } else {
+                rawY = max(0, clipView.bounds.origin.y)
+            }
+            guard abs(rawY - lastReportedY) >= 0.5 else { return }
+            lastReportedY = rawY
+            Task { @MainActor [weak self] in
+                self?.onScrollOffsetChanged?(rawY)
+            }
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.attach(to: self)
+        }
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            coordinator?.attach(to: self)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        context.coordinator.onScrollOffsetChanged = onScrollOffsetChanged
+        context.coordinator.onUserScrollDetected = onUserScrollDetected
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        context.coordinator.onScrollOffsetChanged = onScrollOffsetChanged
+        context.coordinator.onUserScrollDetected = onUserScrollDetected
+        nsView.coordinator = context.coordinator
+        context.coordinator.attach(to: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+}
+
+// MARK: - Subtle File Tree Indent Guides & Sticky Parent Overlay
+
+private struct FileTreeIndentGuidesView: View {
+    let depth: Int
+    let chevronWidth: CGFloat
+
+    var body: some View {
+        if depth > 0 {
+            let guideColor = Color(nsColor: ZedTheme.mutedText).opacity(ZedTheme.isDark ? 0.17 : 0.22)
+            Canvas { context, size in
+                for level in 0..<depth {
+                    let x = floor(CGFloat(level) * 14 + 8 + chevronWidth * 0.5) + 0.5
+                    var path = Path()
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: size.height))
+                    context.stroke(path, with: .color(guideColor), lineWidth: 1)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct FileTreeStickyHeadersOverlayView: View {
+    let ancestors: [FileTreeStickyAncestor]
+    let rowHeight: CGFloat
+    let uiFontSize: CGFloat
+    let isFloating: Bool
+    let onSelectAncestor: (FileTreeStickyAncestor, FileItem) -> Void
+    let onCollapseAncestor: (FileTreeStickyAncestor) -> Void
+
+    var body: some View {
+        let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.05, minimum: 12)
+        let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
+        let chevronWidth = max(12, chevronSize + 2)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(ancestors) { ancestor in
+                let indent = CGFloat(ancestor.depth) * 14 + 8
+                HStack(spacing: 5) {
+                    Spacer().frame(width: indent)
+
+                    Button {
+                        onCollapseAncestor(ancestor)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: chevronSize, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .frame(width: chevronWidth, height: rowHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: rowIconSize))
+                        .foregroundColor(Color(nsColor: ancestor.isIgnored ? ZedTheme.mutedText : ZedTheme.function))
+
+                    if ancestor.segments.count == 1, let only = ancestor.segments.first {
+                        Text(only.name)
+                            .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize, weight: .medium))
+                            .foregroundColor(Color(nsColor: ancestor.isIgnored ? ZedTheme.mutedText : ZedTheme.primaryText))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        HStack(spacing: 2) {
+                            ForEach(Array(ancestor.segments.enumerated()), id: \.element.id) { idx, seg in
+                                if idx > 0 {
+                                    Text("/")
+                                        .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
+                                        .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.65))
+                                }
+                                Text(seg.name)
+                                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize, weight: .medium))
+                                    .foregroundColor(Color(nsColor: ancestor.isIgnored ? ZedTheme.mutedText : ZedTheme.primaryText))
+                                    .lineLimit(1)
+                                    .onTapGesture {
+                                        onSelectAncestor(ancestor, seg)
+                                    }
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.trailing, 8)
+                .frame(height: rowHeight)
+                .background(FileTreeIndentGuidesView(depth: ancestor.depth, chevronWidth: chevronWidth))
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onSelectAncestor(ancestor, ancestor.primaryItem)
+                }
+            }
+        }
+        .background(
+            isFloating
+                ? Color(nsColor: IslandGlassPalette.surfaceColor(for: .sidebar).withAlphaComponent(0.96))
+                : Color(nsColor: ZedTheme.sidebarBackground)
+        )
+        .overlay(alignment: .bottom) {
+            if isFloating {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline(opacity: 0.75)
+            }
+        }
+        .shadow(color: Color.black.opacity(ZedTheme.isDark ? 0.28 : 0.08), radius: 3, x: 0, y: 1.5)
+    }
+}
+
+// MARK: - Collapsible Sidebar Outline Section
+
+private struct SidebarOutlineResizeDivider: View {
+    let isFloating: Bool
+    let onDragBegan: () -> Void
+    let onDragDeltaY: (CGFloat) -> Void
+    let onDragEnded: () -> Void
+
+    @State private var isDragging = false
+    @State private var isHovered = false
+    @State private var cursorPushed = false
+
+    private func syncCursor() {
+        let shouldPush = isHovered || isDragging
+        if shouldPush && !cursorPushed {
+            NSCursor.resizeUpDown.push()
+            cursorPushed = true
+        } else if !shouldPush && cursorPushed {
+            NSCursor.pop()
+            cursorPushed = false
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if isFloating {
+                Rectangle()
+                    .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                    .frame(height: 1)
+            } else {
+                ChromeHairline()
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 6)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+            syncCursor()
+        }
+        .onDisappear {
+            isHovered = false
+            isDragging = false
+            syncCursor()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if !isDragging {
+                        isDragging = true
+                        syncCursor()
+                        onDragBegan()
+                    }
+                    onDragDeltaY(value.translation.height)
+                }
+                .onEnded { _ in
+                    isDragging = false
+                    onDragEnded()
+                    syncCursor()
+                }
+        )
+    }
+}
+
+private struct SidebarOutlineSectionView: View {
+    static let collapsedHeight: CGFloat = 26
+
+    @ObservedObject var workspace: WorkspaceState
+    @ObservedObject private var themeManager = ThemeManager.shared
+    let isFloating: Bool
+
+    @State private var autoScrollPolicy = OutlineAutoScrollPolicy()
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        let symbols = workspace.activeDocumentSymbols
+        let activeSymbolID = workspace.currentBreadcrumbSymbol?.id
+        let isExpanded = workspace.isSidebarOutlineExpanded
+        let headerFont = isFloating ? 10.0 : 11.0
+        let uiFont = themeManager.uiCompactFontSize
+
+        VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        workspace.isSidebarOutlineExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .frame(width: 10)
+
+                        Text(isFloating ? L10n("sidebar.outline.title").uppercased() : L10n("sidebar.outline.title"))
+                            .font(themeManager.uiSwiftUIFont(size: headerFont, weight: .semibold))
+                            .foregroundColor(Color(nsColor: isFloating ? ZedTheme.mutedText : ZedTheme.secondaryText))
+                            .lineLimit(1)
+
+                        if !symbols.isEmpty {
+                            Text("\(symbols.count)")
+                                .font(.system(size: max(9.5, headerFont - 0.5), design: .monospaced))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        }
+
+                        if !isExpanded, let activeSym = workspace.currentBreadcrumbSymbol {
+                            Text("·")
+                                .font(.system(size: headerFont))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
+                            Text(activeSym.name)
+                                .font(themeManager.uiSwiftUIFont(size: max(10, headerFont)))
+                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n("sidebar.outline.toggleHelp"))
+
+                if workspace.focusedTab != nil && workspace.focusedTab?.virtualKey == nil {
+                    ChromeGhostIconButton(
+                        icon: "list.bullet.indent",
+                        iconSize: ThemeManager.iconSize(forFontSize: uiFont, ratio: 0.98, minimum: 11),
+                        helpText: L10n("sidebar.outline.openModalHelp")
+                    ) {
+                        workspace.openSymbolOutline(forPane: workspace.focusedEditorPane)
+                    }
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(height: Self.collapsedHeight)
+
+            if isExpanded {
+                if isFloating {
+                    Rectangle()
+                        .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                        .frame(height: 1)
+                } else {
+                    ChromeHairline(opacity: 0.55)
+                }
+
+                if workspace.focusedTab == nil {
+                    Text(L10n("sidebar.outline.noFile"))
+                        .font(themeManager.uiSwiftUIFont(size: uiFont))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, 12)
+                } else if symbols.isEmpty {
+                    Text(L10n("sidebar.outline.empty"))
+                        .font(themeManager.uiSwiftUIFont(size: uiFont))
+                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, 12)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(symbols) { symbol in
+                                    SidebarOutlineRowView(
+                                        symbol: symbol,
+                                        isActive: symbol.id == activeSymbolID,
+                                        uiFontSize: themeManager.uiFontSize
+                                    ) {
+                                        workspace.jumpToOutlineSymbol(symbol)
+                                    }
+                                    .id(symbol.id)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                            .background(
+                                NSScrollViewObserverView(
+                                    onUserScrollDetected: {
+                                        autoScrollPolicy.recordManualScroll(at: ProcessInfo.processInfo.systemUptime)
+                                    }
+                                )
+                            )
+                        }
+                        .onHover { hovering in
+                            autoScrollPolicy.isPointerHovering = hovering
+                        }
+                        .onAppear {
+                            if let activeSymbolID {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(activeSymbolID)
+                                }
+                            }
+                        }
+                        .onChange(of: activeSymbolID) { _, newID in
+                            guard let newID,
+                                  autoScrollPolicy.shouldAutoScroll(at: ProcessInfo.processInfo.systemUptime) else {
+                                return
+                            }
+                            proxy.scrollTo(newID)
+                        }
+                        .onChange(of: workspace.focusedTabID) { _, _ in
+                            autoScrollPolicy.resetForDocumentChange()
+                            if let target = workspace.currentBreadcrumbSymbol?.id {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(target)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct SidebarOutlineRowView: View {
+    let symbol: LSPDocumentSymbol
+    let isActive: Bool
+    let uiFontSize: CGFloat
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var markdownHeadingBadge: String? {
+        guard symbol.kind == .string,
+              let detail = symbol.detail,
+              detail.hasPrefix("H"),
+              detail.count == 2 else {
+            return nil
+        }
+        return detail
+    }
+
+    var body: some View {
+        let indent = CGFloat(min(symbol.depth, 5)) * 11 + 8
+        let fontSize = max(11, uiFontSize - 0.5)
+        let iconSize = ThemeManager.iconSize(forFontSize: fontSize, ratio: 0.96, minimum: 10.5)
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Spacer().frame(width: indent)
+
+                if let headingBadge = markdownHeadingBadge {
+                    Text(headingBadge)
+                        .font(.system(size: max(9, fontSize - 2), weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color(nsColor: isActive ? ZedTheme.function : ZedTheme.mutedText))
+                        .frame(width: 18, alignment: .leading)
+                } else {
+                    Image(systemName: symbol.kind.iconName)
+                        .font(.system(size: iconSize, weight: .semibold))
+                        .foregroundColor(Color(nsColor: NSColor(hex: symbol.kind.badgeColorHex)).opacity(isActive ? 1.0 : 0.85))
+                        .frame(width: 14)
+                }
+
+                Text(symbol.name)
+                    .font(ThemeManager.shared.uiSwiftUIFont(size: fontSize, weight: isActive ? .semibold : .regular))
+                    .foregroundColor(Color(nsColor: (isActive || isHovered) ? ZedTheme.primaryText : ZedTheme.secondaryText))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Text(":\(symbol.selectionRange.start.line + 1)")
+                    .font(.system(size: max(9.5, fontSize - 1.5), design: .monospaced))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(isHovered || isActive ? 0.85 : 0.5))
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 3)
+            .padding(.trailing, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(
+                        isActive
+                            ? Color(nsColor: ZedTheme.activeLineBackground).opacity(0.95)
+                            : (isHovered ? Color(nsColor: ZedTheme.hoverBackground) : Color.clear)
+                    )
+                    .padding(.horizontal, 4)
+            )
+            .overlay(alignment: .leading) {
+                if isActive {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color(nsColor: ZedTheme.cursor))
+                        .frame(width: 2)
+                        .padding(.vertical, 3)
+                        .padding(.leading, 4)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -523,11 +1223,12 @@ private struct TreeResponder: NSViewRepresentable {
     }
 }
 
-// MARK: - Explorer File Tree Row (Decoupled from WorkspaceState ObservableObject)
+// MARK: - Explorer File Tree Row (Flattened, Compact-Aware & Decoupled)
 
 private struct FileTreeActions {
     let workspace: WorkspaceState
-    let onSelect: (FileItem) -> Void
+    let onSelectSegment: (FileTreeDisplayRow, FileItem, Bool) -> Void
+    let onToggleChevron: (FileTreeDisplayRow) -> Void
     let onOpen: (URL) -> Void
     let onNewFile: (URL) -> Void
     let onNewFolder: (URL) -> Void
@@ -597,6 +1298,7 @@ private struct ExplorerInlineCreateRowView: View {
     var body: some View {
         let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
         let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
+        let chevronWidth = max(12, chevronSize + 2)
         let indent = CGFloat(depth) * 14 + 8
         let hasError = (edit.errorMessage?.isEmpty == false)
         let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
@@ -605,7 +1307,7 @@ private struct ExplorerInlineCreateRowView: View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 5) {
                 Spacer().frame(width: indent)
-                Spacer().frame(width: max(12, chevronSize + 2))
+                Spacer().frame(width: chevronWidth)
                 Image(systemName: icon.name)
                     .font(.system(size: rowIconSize))
                     .foregroundColor(Color(nsColor: icon.color))
@@ -649,11 +1351,12 @@ private struct ExplorerInlineCreateRowView: View {
             }
             .padding(.vertical, 2.5)
             .padding(.trailing, 8)
+            .background(FileTreeIndentGuidesView(depth: depth, chevronWidth: chevronWidth))
 
             if let errorMessage = edit.errorMessage, !errorMessage.isEmpty {
                 ExplorerInlineErrorLine(
                     message: errorMessage,
-                    leadingIndent: indent + max(12, chevronSize + 2) + 5 + rowIconSize + 5
+                    leadingIndent: indent + chevronWidth + 5 + rowIconSize + 5
                 )
             }
         }
@@ -822,116 +1525,201 @@ private struct ExplorerTrashUndoBanner: View {
     }
 }
 
-private struct FileTreeNodeView: View {
-    @ObservedObject var item: FileItem
+private struct FileTreeFlatRowView: View {
+    let row: FileTreeDisplayRow
+    let rowHeight: CGFloat
     let activeFilePath: String?
     let inactiveSplitFilePath: String?
     let selectedPaths: Set<String>
     let inlineEdit: ExplorerInlineEdit?
     let pendingPermanentDelete: ExplorerPendingPermanentDelete?
     let treeFocused: Bool
-    let gitIgnoredPaths: Set<String>
     let gitStatusByCanonicalPath: [String: GitChangedFileItem]
-    let parentIgnored: Bool
     let fileTags: ProjectFileTags
-    let fileTagFilter: FileTagFilter
-    let visibleColorTagPaths: Set<String>?
-    let parentMatchedColorTag: Bool
     let uiFontSize: CGFloat
     let uiFontFamily: String
     let themeCacheKey: String
-    let depth: Int
     let actions: FileTreeActions
+
     @State private var isHovered = false
-
     @State private var targeted = false
-    private var selection: [URL] {
+
+    private var primaryItem: FileItem {
+        row.primaryItem!
+    }
+
+    private func selection(for targetItem: FileItem) -> [URL] {
         let selected = actions.workspace.explorerSelection
-        return selected.contains(item.url) ? Array(selected) : [item.url]
+        return selected.contains(targetItem.url) ? Array(selected) : [targetItem.url]
     }
 
-    private var itemRelativePath: String? {
-        actions.workspace.normalizedWorkspaceRelativePath(for: item.url)
-    }
-
-    private var itemTag: FileTagColor? {
-        guard let rel = itemRelativePath else { return nil }
+    private func itemTag(for targetItem: FileItem) -> FileTagColor? {
+        guard let rel = actions.workspace.normalizedWorkspaceRelativePath(for: targetItem.url) else { return nil }
         return fileTags.tags[rel]
     }
 
-    private var itemMatchesFilterColor: Bool {
-        if parentMatchedColorTag { return true }
-        guard case .color(let color) = fileTagFilter else { return false }
-        return itemTag == color
-    }
-
-    private func isChildVisible(_ child: FileItem) -> Bool {
-        switch fileTagFilter {
-        case .all:
-            return true
-        case .color:
-            guard let rel = actions.workspace.normalizedWorkspaceRelativePath(for: child.url) else { return false }
-            return itemMatchesFilterColor || (visibleColorTagPaths?.contains(rel) == true)
-        case .untagged:
-            guard let rel = actions.workspace.normalizedWorkspaceRelativePath(for: child.url) else { return true }
-            return fileTags.tags[rel] == nil
-        }
-    }
-
     private var activeRenameEdit: ExplorerInlineEdit? {
-        guard let edit = inlineEdit, edit.renameTargetPath == item.url.standardized.path else {
-            return nil
-        }
-        return edit
-    }
-
-    private var childInlineCreateEdit: ExplorerInlineEdit? {
-        guard item.isDirectory,
-              let edit = inlineEdit,
-              edit.renameTargetPath == nil,
-              edit.parentDirectoryPath == item.url.standardized.path else {
+        guard let edit = inlineEdit, edit.renameTargetPath == primaryItem.url.standardized.path else {
             return nil
         }
         return edit
     }
 
     private var isActiveFile: Bool {
-        !item.isDirectory && activeFilePath == item.canonicalPath
+        !primaryItem.isDirectory && activeFilePath == primaryItem.canonicalPath
     }
 
     private var isSecondarySplitFile: Bool {
-        !item.isDirectory && !isActiveFile && inactiveSplitFilePath == item.canonicalPath
+        !primaryItem.isDirectory && !isActiveFile && inactiveSplitFilePath == primaryItem.canonicalPath
     }
 
     private var isPendingPermanentDeleteTarget: Bool {
-        pendingPermanentDelete?.canonicalTargetPaths.contains(item.canonicalPath) == true
+        guard let pending = pendingPermanentDelete else { return false }
+        return row.segments.contains { pending.canonicalTargetPaths.contains($0.canonicalPath) }
     }
 
     private var anchoredPermanentDelete: ExplorerPendingPermanentDelete? {
-        guard let pending = pendingPermanentDelete, pending.anchorPath == item.url.standardized.path else {
+        guard let pending = pendingPermanentDelete, pending.anchorPath == primaryItem.url.standardized.path else {
             return nil
         }
         return pending
     }
 
-    private var isSelected: Bool {
-        targeted || selectedPaths.contains(item.canonicalPath)
+    private var isAnySegmentSelected: Bool {
+        targeted || row.segments.contains { selectedPaths.contains($0.canonicalPath) }
     }
 
-    private var isIgnored: Bool {
-        parentIgnored || gitIgnoredPaths.contains(item.url.standardized.path)
+    @ViewBuilder
+    private func contextMenuItems(for targetItem: FileItem) -> some View {
+        let targetDirectory = targetItem.isDirectory ? targetItem.url : targetItem.url.deletingLastPathComponent()
+        let itemSelection = selection(for: targetItem)
+
+        if !targetItem.isDirectory {
+            Button(L10n("explorer.context.open")) {
+                actions.onOpen(targetItem.url)
+            }
+            if itemSelection.count == 2,
+               let other = itemSelection.first(where: { $0 != targetItem.url }),
+               !other.hasDirectoryPath {
+                Button(L10n("compare.title")) { actions.workspace.compareFiles(targetItem.url, other) }
+            } else {
+                CompareFileMenu(workspace: actions.workspace, url: targetItem.url)
+            }
+            Divider()
+        }
+
+        Button(L10n("explorer.context.newFile")) {
+            DispatchQueue.main.async {
+                actions.onNewFile(targetDirectory)
+            }
+        }
+        Button(L10n("explorer.context.newFolder")) {
+            DispatchQueue.main.async {
+                actions.onNewFolder(targetDirectory)
+            }
+        }
+
+        Divider()
+
+        Button(L10n("menu.edit.copy")) { actions.workspace.copyFiles(itemSelection, cut: false) }
+        Button(L10n("menu.edit.cut")) { actions.workspace.copyFiles(itemSelection, cut: true) }
+        Button(L10n("menu.edit.paste")) { actions.workspace.pasteFiles(into: targetDirectory) }
+        Button(L10n("tree.terminal")) { actions.workspace.onOpenTerminalAt?(targetDirectory) }
+        Button(L10n("search.context.findInFolder")) { actions.workspace.searchInFolder(targetDirectory) }
+        Divider()
+        Button(L10n("explorer.context.rename")) {
+            DispatchQueue.main.async {
+                actions.onRename(targetItem.url, targetItem.isDirectory)
+            }
+        }
+        Button(L10n("explorer.context.duplicate")) {
+            actions.onDuplicate(targetItem.url, targetItem.isDirectory)
+        }
+        Button(L10n("explorer.context.delete")) {
+            let urls = itemSelection
+            DispatchQueue.main.async { actions.workspace.trashFiles(urls) }
+        }
+        Button(L10n("explorer.context.deletePermanently"), role: .destructive) {
+            let urls = itemSelection
+            let anchorURL = targetItem.url
+            DispatchQueue.main.async {
+                actions.workspace.requestPermanentDelete(urls, anchor: anchorURL)
+                actions.onRestoreTreeFocus()
+            }
+        }
+
+        Divider()
+
+        Button(L10n("tree.copyName")) { actions.workspace.copyFileName(targetItem.url) }
+        Button(L10n("explorer.context.copyPath")) {
+            actions.onCopyPath(targetItem.url, false)
+        }
+        Button(L10n("explorer.context.copyRelativePath")) {
+            actions.onCopyPath(targetItem.url, true)
+        }
+        Button(L10n("explorer.context.revealInFinder")) {
+            actions.onRevealInFinder(targetItem.url)
+        }
+
+        Divider()
+
+        let tagTargets = itemSelection
+        let targetTags = Set(tagTargets.compactMap { actions.workspace.fileTag(for: $0) })
+        let anyTagged = !targetTags.isEmpty
+        let tagMenuTitle = tagTargets.count > 1
+            ? L10n("fileTag.menu.batchTitleFormat", tagTargets.count)
+            : L10n("fileTag.menu.title")
+        Menu(tagMenuTitle) {
+            ForEach(FileTagColor.allCases) { color in
+                let allHaveThisColor = !tagTargets.isEmpty && tagTargets.allSatisfy {
+                    actions.workspace.fileTag(for: $0) == color
+                }
+                let titleText = allHaveThisColor
+                    ? "\(fileTags.displayName(for: color)) ✓"
+                    : fileTags.displayName(for: color)
+                Button {
+                    actions.workspace.setFileTag(color, for: tagTargets)
+                } label: {
+                    Label {
+                        Text(titleText)
+                    } icon: {
+                        Image(nsImage: color.menuSwatchImage())
+                            .renderingMode(.original)
+                    }
+                }
+            }
+
+            Divider()
+
+            Button(L10n("fileTag.menu.clear")) {
+                actions.workspace.setFileTag(nil, for: tagTargets)
+            }
+            .disabled(!anyTagged)
+
+            Divider()
+
+            Button(L10n("fileTag.menu.customizeLabels")) {
+                DispatchQueue.main.async {
+                    actions.workspace.isFileTagLabelsEditorPresented = true
+                }
+            }
+        }
     }
 
     var body: some View {
         let _ = themeCacheKey
         let _ = uiFontFamily
-        let ignored = isIgnored
+        let item = primaryItem
+        let ignored = row.isIgnored
         let renameEdit = activeRenameEdit
         let isFloating = ThemeManager.shared.windowLayoutStyle == .floatingIslands
-        let indent = CGFloat(depth) * 14 + 8
+        let indent = CGFloat(row.depth) * 14 + 8
         let rowIconSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 1.08, minimum: 12)
         let chevronSize = ThemeManager.iconSize(forFontSize: uiFontSize, ratio: 0.80, minimum: 10)
-        VStack(alignment: .leading, spacing: 1) {
+        let chevronWidth = max(12, chevronSize + 2)
+        let rowSelected = isAnySegmentSelected
+
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
                 Spacer()
                     .frame(width: indent)
@@ -940,13 +1728,19 @@ private struct FileTreeNodeView: View {
                     Image(systemName: item.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: chevronSize, weight: .semibold))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .frame(width: max(12, chevronSize + 2))
+                        .frame(width: chevronWidth, height: rowHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if renameEdit == nil {
+                                actions.onToggleChevron(row)
+                            }
+                        }
 
                     Image(systemName: item.isExpanded ? "folder.fill" : "folder")
                         .font(.system(size: rowIconSize))
                         .foregroundColor(Color(nsColor: ignored ? ZedTheme.mutedText : ZedTheme.function))
                 } else {
-                    Spacer().frame(width: max(12, chevronSize + 2))
+                    Spacer().frame(width: chevronWidth)
                     let previewLang: CodeLanguage = {
                         if let renameEdit {
                             let trimmed = renameEdit.draftName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1002,16 +1796,49 @@ private struct FileTreeNodeView: View {
                         RoundedRectangle(cornerRadius: 4)
                             .stroke(hasError ? Color.red.opacity(0.85) : Color(nsColor: ZedTheme.cursor), lineWidth: 1)
                     )
+                } else if row.isCompactedDirectory {
+                    HStack(spacing: 1) {
+                        ForEach(Array(row.segments.enumerated()), id: \.element.id) { idx, seg in
+                            if idx > 0 {
+                                Text("/")
+                                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
+                                    .foregroundColor(Color(nsColor: ZedTheme.mutedText).opacity(0.6))
+                                    .padding(.horizontal, 1)
+                            }
+                            let isLast = (idx == row.segments.count - 1)
+                            let segSelected = selectedPaths.contains(seg.canonicalPath)
+                            CompactedFolderSegmentView(
+                                segment: seg,
+                                tag: itemTag(for: seg),
+                                isSelected: segSelected,
+                                isRowSelected: rowSelected,
+                                isIgnored: ignored,
+                                uiFontSize: uiFontSize,
+                                onTap: {
+                                    actions.onSelectSegment(row, seg, isLast)
+                                },
+                                onDrop: { items in
+                                    actions.workspace.dropFiles(items, into: seg.url)
+                                }
+                            )
+                            .draggable(ExplorerDrag(urls: selection(for: seg), owner: actions.workspace.workspaceID))
+                            .contextMenu {
+                                contextMenuItems(for: seg)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
                 } else {
-                    let tag = itemTag
+                    let tag = itemTag(for: item)
                     let nameWeight: Font.Weight = (isActiveFile || tag == .red)
                         ? .semibold
                         : (tag == .yellow || isSecondarySplitFile ? .medium : .regular)
                     let nameColor: NSColor = {
                         if let tag {
-                            return tag.textNSColor(isDark: ZedTheme.isDark, isSelected: isSelected || isActiveFile)
+                            return tag.textNSColor(isDark: ZedTheme.isDark, isSelected: rowSelected || isActiveFile)
                         }
-                        if isActiveFile || isSelected {
+                        if isActiveFile || rowSelected {
                             return ZedTheme.primaryText
                         }
                         if ignored {
@@ -1042,9 +1869,10 @@ private struct FileTreeNodeView: View {
                     Spacer(minLength: 4)
                 }
             }
-            .opacity(ignored && !isSelected && !isActiveFile && renameEdit == nil ? 0.65 : 1.0)
-            .padding(.vertical, renameEdit != nil ? 2.5 : 3.5)
+            .opacity(ignored && !rowSelected && !isActiveFile && renameEdit == nil ? 0.65 : 1.0)
             .padding(.trailing, 8)
+            .frame(minHeight: rowHeight)
+            .background(FileTreeIndentGuidesView(depth: row.depth, chevronWidth: chevronWidth))
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(
@@ -1052,7 +1880,7 @@ private struct FileTreeNodeView: View {
                             ? Color.clear
                             : (isPendingPermanentDeleteTarget
                                 ? Color.red.opacity(0.12)
-                                : (isSelected
+                                : (rowSelected
                                     ? Color(nsColor: ZedTheme.selectionBackground).opacity(treeFocused ? 0.78 : 0.48)
                                     : (isActiveFile
                                         ? Color(nsColor: ZedTheme.activeLineBackground).opacity(0.95)
@@ -1085,140 +1913,30 @@ private struct FileTreeNodeView: View {
             .onHover { hovering in
                 isHovered = hovering
             }
-            .id(item.id)
             .onTapGesture {
                 if renameEdit == nil {
-                    actions.onSelect(item)
+                    actions.onSelectSegment(row, item, true)
                 }
             }
-            .draggable(ExplorerDrag(urls: selection, owner: actions.workspace.workspaceID))
+            .draggable(ExplorerDrag(urls: selection(for: item), owner: actions.workspace.workspaceID))
             .dropDestination(for: ExplorerDrag.self) { items, _ in
                 actions.workspace.dropFiles(items, into: item.isDirectory ? item.url : item.url.deletingLastPathComponent())
             } isTargeted: { targeted = $0 }
             .contextMenu {
-                let targetDirectory = item.isDirectory ? item.url : item.url.deletingLastPathComponent()
-
-                if !item.isDirectory {
-                    Button(L10n("explorer.context.open")) {
-                        actions.onOpen(item.url)
-                    }
-                    if selection.count == 2, let other = selection.first(where: { $0 != item.url }), !other.hasDirectoryPath {
-                        Button(L10n("compare.title")) { actions.workspace.compareFiles(item.url, other) }
-                    } else {
-                        CompareFileMenu(workspace: actions.workspace, url: item.url)
-                    }
-                    Divider()
-                }
-
-                Button(L10n("explorer.context.newFile")) {
-                    DispatchQueue.main.async {
-                        actions.onNewFile(targetDirectory)
-                    }
-                }
-                Button(L10n("explorer.context.newFolder")) {
-                    DispatchQueue.main.async {
-                        actions.onNewFolder(targetDirectory)
-                    }
-                }
-
-                Divider()
-
-                Button(L10n("menu.edit.copy")) { actions.workspace.copyFiles(selection, cut: false) }
-                Button(L10n("menu.edit.cut")) { actions.workspace.copyFiles(selection, cut: true) }
-                Button(L10n("menu.edit.paste")) { actions.workspace.pasteFiles(into: targetDirectory) }
-                Button(L10n("tree.terminal")) { actions.workspace.onOpenTerminalAt?(targetDirectory) }
-                Button(L10n("search.context.findInFolder")) { actions.workspace.searchInFolder(targetDirectory) }
-                Divider()
-                Button(L10n("explorer.context.rename")) {
-                    DispatchQueue.main.async {
-                        actions.onRename(item.url, item.isDirectory)
-                    }
-                }
-                Button(L10n("explorer.context.duplicate")) {
-                    actions.onDuplicate(item.url, item.isDirectory)
-                }
-                Button(L10n("explorer.context.delete")) {
-                    let urls = selection
-                    DispatchQueue.main.async { actions.workspace.trashFiles(urls) }
-                }
-                Button(L10n("explorer.context.deletePermanently"), role: .destructive) {
-                    let urls = selection
-                    let anchorURL = item.url
-                    DispatchQueue.main.async {
-                        actions.workspace.requestPermanentDelete(urls, anchor: anchorURL)
-                        actions.onRestoreTreeFocus()
-                    }
-                }
-
-                Divider()
-
-                Button(L10n("tree.copyName")) { actions.workspace.copyFileName(item.url) }
-                Button(L10n("explorer.context.copyPath")) {
-                    actions.onCopyPath(item.url, false)
-                }
-                Button(L10n("explorer.context.copyRelativePath")) {
-                    actions.onCopyPath(item.url, true)
-                }
-                Button(L10n("explorer.context.revealInFinder")) {
-                    actions.onRevealInFinder(item.url)
-                }
-
-                Divider()
-
-                let tagTargets = selection
-                let targetTags = Set(tagTargets.compactMap { actions.workspace.fileTag(for: $0) })
-                let anyTagged = !targetTags.isEmpty
-                let tagMenuTitle = tagTargets.count > 1
-                    ? L10n("fileTag.menu.batchTitleFormat", tagTargets.count)
-                    : L10n("fileTag.menu.title")
-                Menu(tagMenuTitle) {
-                    ForEach(FileTagColor.allCases) { color in
-                        let allHaveThisColor = !tagTargets.isEmpty && tagTargets.allSatisfy {
-                            actions.workspace.fileTag(for: $0) == color
-                        }
-                        let titleText = allHaveThisColor
-                            ? "\(fileTags.displayName(for: color)) ✓"
-                            : fileTags.displayName(for: color)
-                        Button {
-                            actions.workspace.setFileTag(color, for: tagTargets)
-                        } label: {
-                            Label {
-                                Text(titleText)
-                            } icon: {
-                                Image(nsImage: color.menuSwatchImage())
-                                    .renderingMode(.original)
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button(L10n("fileTag.menu.clear")) {
-                        actions.workspace.setFileTag(nil, for: tagTargets)
-                    }
-                    .disabled(!anyTagged)
-
-                    Divider()
-
-                    Button(L10n("fileTag.menu.customizeLabels")) {
-                        DispatchQueue.main.async {
-                            actions.workspace.isFileTagLabelsEditorPresented = true
-                        }
-                    }
-                }
+                contextMenuItems(for: item)
             }
 
             if let renameEdit, let errorMessage = renameEdit.errorMessage, !errorMessage.isEmpty {
                 ExplorerInlineErrorLine(
                     message: errorMessage,
-                    leadingIndent: indent + max(12, chevronSize + 2) + 5 + rowIconSize + 5
+                    leadingIndent: indent + chevronWidth + 5 + rowIconSize + 5
                 )
             }
 
             if let pending = anchoredPermanentDelete {
                 ExplorerInlinePermanentDeleteConfirmView(
                     pending: pending,
-                    depth: depth,
+                    depth: row.depth,
                     uiFontSize: uiFontSize,
                     onConfirm: {
                         _ = actions.workspace.confirmPendingPermanentDelete()
@@ -1231,47 +1949,63 @@ private struct FileTreeNodeView: View {
                 )
                 .id("inline-perm-delete-\(pending.id.uuidString)")
             }
-
-            if item.isDirectory && item.isExpanded {
-                if let createEdit = childInlineCreateEdit {
-                    ExplorerInlineCreateRowView(
-                        workspace: actions.workspace,
-                        edit: createEdit,
-                        depth: depth + 1,
-                        uiFontSize: uiFontSize,
-                        onRestoreTreeFocus: actions.onRestoreTreeFocus
-                    )
-                    .id("inline-edit-\(createEdit.id.uuidString)")
-                }
-                if let children = item.children {
-                    ForEach(children) { child in
-                        if isChildVisible(child) {
-                            FileTreeNodeView(
-                                item: child,
-                                activeFilePath: activeFilePath,
-                                inactiveSplitFilePath: inactiveSplitFilePath,
-                                selectedPaths: selectedPaths,
-                                inlineEdit: inlineEdit,
-                                pendingPermanentDelete: pendingPermanentDelete,
-                                treeFocused: treeFocused,
-                                gitIgnoredPaths: gitIgnoredPaths,
-                                gitStatusByCanonicalPath: gitStatusByCanonicalPath,
-                                parentIgnored: ignored,
-                                fileTags: fileTags,
-                                fileTagFilter: fileTagFilter,
-                                visibleColorTagPaths: visibleColorTagPaths,
-                                parentMatchedColorTag: itemMatchesFilterColor,
-                                uiFontSize: uiFontSize,
-                                uiFontFamily: uiFontFamily,
-                                themeCacheKey: themeCacheKey,
-                                depth: depth + 1,
-                                actions: actions
-                            )
-                        }
-                    }
-                }
-            }
         }
+    }
+}
+
+private struct CompactedFolderSegmentView: View {
+    let segment: FileItem
+    let tag: FileTagColor?
+    let isSelected: Bool
+    let isRowSelected: Bool
+    let isIgnored: Bool
+    let uiFontSize: CGFloat
+    let onTap: () -> Void
+    let onDrop: ([ExplorerDrag]) -> Bool
+
+    @State private var isHovered = false
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        let nameWeight: Font.Weight = (tag == .red || isSelected) ? .semibold : (tag == .yellow ? .medium : .regular)
+        let nameColor: NSColor = {
+            if let tag {
+                return tag.textNSColor(isDark: ZedTheme.isDark, isSelected: isSelected || isRowSelected)
+            }
+            if isSelected || isRowSelected || isHovered {
+                return ZedTheme.primaryText
+            }
+            if isIgnored {
+                return ZedTheme.mutedText
+            }
+            return ZedTheme.secondaryText
+        }()
+
+        Text(segment.name)
+            .fontWeight(nameWeight)
+            .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
+            .foregroundColor(Color(nsColor: nameColor))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 2.5)
+            .padding(.vertical, 1)
+            .background(
+                RoundedRectangle(cornerRadius: 3.5)
+                    .fill(
+                        isDropTargeted
+                            ? Color.accentColor.opacity(0.24)
+                            : (isSelected
+                                ? Color(nsColor: ZedTheme.cursor).opacity(ZedTheme.isDark ? 0.24 : 0.16)
+                                : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.95) : Color.clear))
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 3.5))
+            .onHover { isHovered = $0 }
+            .onTapGesture(perform: onTap)
+            .dropDestination(for: ExplorerDrag.self) { items, _ in
+                onDrop(items)
+            } isTargeted: { isDropTargeted = $0 }
+            .help(segment.url.lastPathComponent)
     }
 }
 

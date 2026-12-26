@@ -362,8 +362,18 @@ final class IslandWrapperViewController: NSViewController {
 
 @MainActor
 final class IslandDividerHandleView: NSView {
-    let isVerticalSplit: Bool // true = left|right divider, false = top|bottom divider
+    var isVerticalSplit: Bool { // true = left|right divider, false = top|bottom divider
+        didSet {
+            if oldValue != isVerticalSplit {
+                updateTrackingAreas()
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
     var isFloatingMode: Bool = false {
+        didSet { updateDividerColor() }
+    }
+    var isCompactMode: Bool = false {
         didSet { updateDividerColor() }
     }
     var onDragDelta: ((CGFloat) -> Void)?
@@ -399,7 +409,13 @@ final class IslandDividerHandleView: NSView {
     }
 
     func updateDividerColor() {
-        layer?.backgroundColor = (isFloatingMode ? NSColor.clear : ZedTheme.border).cgColor
+        if isFloatingMode {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        } else if isCompactMode {
+            layer?.backgroundColor = ZedTheme.border.withAlphaComponent(0.55).cgColor
+        } else {
+            layer?.backgroundColor = ZedTheme.border.cgColor
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -503,11 +519,37 @@ final class IslandSplitContainerView: NSView {
         case second
     }
 
-    let axis: Axis
+    private(set) var axis: Axis
     let pinnedSide: PinnedSide
     let firstView: NSView
     let secondView: NSView
     let dividerView: IslandDividerHandleView
+
+    var isCompactMode: Bool = false {
+        didSet {
+            if oldValue != isCompactMode {
+                dividerView.isCompactMode = isCompactMode
+            }
+        }
+    }
+
+    var isSecondMaximized: Bool = false {
+        didSet {
+            guard oldValue != isSecondMaximized else { return }
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    func setAxis(_ newAxis: Axis) {
+        guard axis != newAxis else { return }
+        axis = newAxis
+        dividerView.isVerticalSplit = (newAxis == .horizontal)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        dividerView.updateTrackingAreas()
+        window?.invalidateCursorRects(for: dividerView)
+    }
 
     var isFloatingMode: Bool = false {
         didSet {
@@ -638,6 +680,15 @@ final class IslandSplitContainerView: NSView {
         let w = bounds.width
         let h = bounds.height
         guard w > 0, h > 0 else { return }
+
+        if pinnedSide == .second && isSecondMaximized && !isSecondCollapsed {
+            firstView.isHidden = true
+            dividerView.isHidden = true
+            secondView.isHidden = false
+            secondView.frame = bounds
+            return
+        }
+        firstView.isHidden = (pinnedSide == .first && isFirstCollapsed)
 
         let gap = dividerThickness
         switch axis {
@@ -1358,6 +1409,164 @@ private struct DynamicCapsuleSegmentButton<Label: View>: View {
 
 // MARK: - Floating Sidebar Segmented Switcher & Compact Footer
 
+struct CompactSidebarHeaderView: View {
+    @ObservedObject var workspace: WorkspaceState
+    @ObservedObject private var themeManager = ThemeManager.shared
+
+    private var shouldShowWorktreeSelector: Bool {
+        workspace.gitWorktrees.count > 1 || workspace.activeOverlay == .worktreeSwitcher
+    }
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        let headerIcon = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 13)
+        VStack(spacing: 0) {
+            // Row 1: Traffic lights safe space + sidebar toggle + Files/Git/Search switchers
+            ZStack {
+                Color(nsColor: ZedTheme.tabBarBackground)
+                TitlebarWindowDragArea()
+
+                HStack(spacing: 2) {
+                    if !workspace.isWindowFullScreen {
+                        Color.clear
+                            .frame(width: 72, height: 1)
+                    } else {
+                        Spacer().frame(width: 6)
+                    }
+
+                    ChromeGhostIconButton(
+                        icon: "sidebar.left",
+                        iconSize: headerIcon,
+                        isActive: workspace.isSidebarVisible,
+                        helpText: L10n("header.sidebar.help")
+                    ) {
+                        workspace.onToggleSidebarAction?()
+                    }
+
+                    Spacer(minLength: 2)
+
+                    compactModeButton(
+                        mode: .explorer,
+                        icon: "folder",
+                        helpText: L10n("statusbar.dock.explorerHelp"),
+                        showBadge: false
+                    )
+                    compactModeButton(
+                        mode: .git,
+                        icon: "arrow.triangle.branch",
+                        helpText: L10n("statusbar.dock.gitHelp"),
+                        showBadge: !workspace.gitChanges.isEmpty
+                    )
+                    compactModeButton(
+                        mode: .search,
+                        icon: "magnifyingglass",
+                        helpText: L10n("statusbar.dock.searchHelp"),
+                        showBadge: false
+                    )
+                }
+                .padding(.trailing, 6)
+            }
+            .frame(height: 32)
+            .overlay(alignment: .bottom) {
+                ChromeHairline(opacity: 0.45)
+            }
+
+            // Row 2: Project switcher (+ subtle worktree switcher when multiple worktrees exist)
+            HStack(spacing: 4) {
+                Button {
+                    if workspace.hasWorkspaceOpen {
+                        workspace.toggleOverlay(.projectSwitcher)
+                    } else {
+                        workspace.openFolderPanel()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: workspace.hasWorkspaceOpen ? "folder.fill" : "folder.badge.plus")
+                            .font(.system(size: max(11, headerIcon - 1), weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.function))
+                        Text(workspace.hasWorkspaceOpen ? workspace.rootURL.lastPathComponent : L10n("menu.file.openFolder"))
+                            .font(themeManager.uiSwiftUIFont(size: themeManager.uiCompactFontSize, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(workspace.hasWorkspaceOpen ? L10n("header.project.help") : L10n("menu.file.openFolder"))
+
+                Spacer(minLength: 2)
+
+                if workspace.hasWorkspaceOpen && workspace.isGitRepository && shouldShowWorktreeSelector {
+                    Button {
+                        workspace.toggleOverlay(.worktreeSwitcher)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.right.and.arrow.down.left")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Text(workspace.currentWorktreeName)
+                                .font(themeManager.uiSwiftUIFont(size: max(10, themeManager.uiMetaFontSize), weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundColor(Color(nsColor: workspace.activeOverlay == .worktreeSwitcher ? ZedTheme.function : ZedTheme.mutedText))
+                        .frame(maxWidth: 88, alignment: .trailing)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n("header.worktree.help"))
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Color(nsColor: ZedTheme.sidebarBackground))
+            .overlay(alignment: .bottom) {
+                ChromeHairline(opacity: 0.45)
+            }
+        }
+    }
+
+    private func compactModeButton(
+        mode: SidebarMode,
+        icon: String,
+        helpText: String,
+        showBadge: Bool
+    ) -> some View {
+        let isActive = workspace.sidebarMode == mode
+        let iconSize = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.05, minimum: 12)
+        return Button {
+            workspace.sidebarMode = mode
+            if mode == .git {
+                workspace.refreshGitMetadata()
+            } else if mode == .search {
+                workspace.searchFocusNonce &+= 1
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: icon)
+                    .font(.system(size: iconSize, weight: isActive ? .semibold : .regular))
+                    .foregroundColor(Color(nsColor: isActive ? ZedTheme.function : ZedTheme.secondaryText))
+                    .frame(width: 24, height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isActive ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.65) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                if showBadge {
+                    Circle()
+                        .fill(Color(nsColor: ZedTheme.function))
+                        .frame(width: 4.5, height: 4.5)
+                        .offset(x: -2, y: 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+}
+
 struct FloatingSidebarHeaderView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
@@ -1553,8 +1762,8 @@ struct FloatingEditorTabHUDView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         if let tab = workspace.focusedTab {
-            if tab.isMarkdownPreview {
-                Text(L10n("editor.markdown.previewReadOnly"))
+            if tab.isMarkdownPreview || tab.isPinnedSearchResult {
+                Text(L10n(tab.isPinnedSearchResult ? "search.pinned.readOnlyBadge" : "editor.markdown.previewReadOnly"))
                     .font(.system(size: 10))
                     .foregroundColor(Color(nsColor: ZedTheme.mutedText))
                     .padding(.horizontal, 7)

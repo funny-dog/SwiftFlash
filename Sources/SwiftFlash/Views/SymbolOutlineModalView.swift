@@ -23,7 +23,24 @@ struct SymbolOutlineModalView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var countBox = SwitcherCountBox()
     @State private var eventMonitor: Any?
+    @State private var hasUserNavigatedSelection = false
     @FocusState private var isInputFocused: Bool
+
+    private func preferredCurrentSymbolIndex(in items: [DisplayRow]) -> Int {
+        guard !isWorkspaceMode,
+              query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let current = workspace.currentBreadcrumbSymbol else {
+            return 0
+        }
+        if let exact = items.firstIndex(where: { $0.id == current.id }) {
+            return exact
+        }
+        let targetLine = current.selectionRange.start.line + 1
+        if let fallback = items.firstIndex(where: { $0.name == current.name && $0.line == targetLine }) {
+            return fallback
+        }
+        return 0
+    }
 
     private var displayRows: [DisplayRow] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -204,6 +221,13 @@ struct SymbolOutlineModalView: View {
                             .padding(6)
                         }
                         .frame(maxHeight: 360)
+                        .onAppear {
+                            guard !items.isEmpty else { return }
+                            let target = min(max(0, selectedIndex), items.count - 1)
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
+                        }
                         .onChange(of: selectedIndex) { _, newIdx in
                             proxy.scrollTo(newIdx, anchor: .center)
                         }
@@ -223,9 +247,11 @@ struct SymbolOutlineModalView: View {
         }
         .onAppear {
             query = ""
-            selectedIndex = 0
+            hasUserNavigatedSelection = false
             workspaceResults = []
-            countBox.count = displayRows.count
+            let initialItems = displayRows
+            selectedIndex = preferredCurrentSymbolIndex(in: initialItems)
+            countBox.count = initialItems.count
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
                 isInputFocused = true
             }
@@ -235,14 +261,20 @@ struct SymbolOutlineModalView: View {
             }
         }
         .onChange(of: query) { _, newValue in
-            selectedIndex = 0
+            hasUserNavigatedSelection = false
+            let items = displayRows
+            selectedIndex = preferredCurrentSymbolIndex(in: items)
             if isWorkspaceMode {
                 triggerWorkspaceSymbolQuery(newValue)
             }
-            countBox.count = displayRows.count
+            countBox.count = items.count
         }
         .onChange(of: workspace.activeDocumentSymbols) { _, _ in
-            countBox.count = displayRows.count
+            let items = displayRows
+            countBox.count = items.count
+            if !isWorkspaceMode && !hasUserNavigatedSelection {
+                selectedIndex = preferredCurrentSymbolIndex(in: items)
+            }
         }
         .onDisappear {
             searchTask?.cancel()
@@ -273,7 +305,10 @@ struct SymbolOutlineModalView: View {
             countBox: countBox,
             hostWindow: { workspace.hostWindow },
             selectedIndex: { selectedIndex },
-            setSelectedIndex: { selectedIndex = $0 },
+            setSelectedIndex: {
+                hasUserNavigatedSelection = true
+                selectedIndex = $0
+            },
             onDismiss: { workspace.dismissOverlay() }
         )
     }

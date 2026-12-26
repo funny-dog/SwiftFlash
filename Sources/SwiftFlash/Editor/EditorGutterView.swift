@@ -37,9 +37,17 @@ final class EditorGutterView: NSView {
             }
         }
     }
+    var bookmarkedLines: Set<Int> = [] {
+        didSet {
+            if oldValue != bookmarkedLines {
+                needsDisplay = true
+            }
+        }
+    }
     var onToggleFoldLine: ((Int) -> Void)?
     var onRunTestAtLine: ((Int) -> Void)?
     var onClickGitDiffLine: ((Int, NSPoint) -> Void)?
+    var onContextMenuForLine: ((Int) -> NSMenu?)?
 
     var activeLineIndex: Int {
         guard let textView, let selection = textView.selectionManager.textSelections.first else { return 0 }
@@ -243,6 +251,12 @@ final class EditorGutterView: NSView {
         lastDragLine = nil
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let index = lineIndex(at: point) else { return nil }
+        return onContextMenuForLine?(index)
+    }
+
     func updateFontSize(_ editorSize: CGFloat) {
         gutterFont = ThemeManager.shared.gutterFont(editorSize: editorSize, weight: .regular)
         activeGutterFont = ThemeManager.shared.gutterFont(editorSize: editorSize, weight: .medium)
@@ -289,6 +303,7 @@ final class EditorGutterView: NSView {
             let isCaret = caretLines.contains(linePos.index)
             let isSelected = selectedLines.contains(linePos.index)
             let hovered = hoverLine == linePos.index
+            let isBookmarked = bookmarkedLines.contains(linePos.index)
             let isCurrent = isCaret || isSelected || hovered
             if isCaret {
                 let rowRect = NSRect(x: 0, y: yInGutter, width: bounds.width, height: linePos.height)
@@ -305,6 +320,17 @@ final class EditorGutterView: NSView {
                     ZedTheme.gutterActiveText.withAlphaComponent(0.06).setFill()
                     row.fill()
                 }
+            }
+            if isBookmarked {
+                let rowRect = NSRect(x: 0, y: yInGutter, width: bounds.width, height: linePos.height)
+                ZedTheme.function.withAlphaComponent(ZedTheme.isDark ? 0.10 : 0.08).setFill()
+                rowRect.fill()
+                ZedTheme.function.setFill()
+                NSBezierPath(
+                    roundedRect: NSRect(x: 0, y: yInGutter + 2, width: 2.5, height: max(4, linePos.height - 4)),
+                    xRadius: 1,
+                    yRadius: 1
+                ).fill()
             }
 
             if let sev = lineSeverities[linePos.index] {

@@ -16,7 +16,7 @@ struct CompletedGlobalSearchSignature: Equatable, Sendable {
     let matchingFileCount: Int
 }
 
-struct SearchResultFileGroup: Identifiable, Sendable {
+struct SearchResultFileGroup: Identifiable, Equatable, Sendable {
     var id: String { url.standardized.path }
     let url: URL
     let relativePath: String
@@ -64,6 +64,7 @@ final class GlobalSearchState {
     var activeReplacePlan: ReplacePreviewPlan? = nil
     var isReplacePreviewVisible: Bool = false
     var lastReplaceReport: ReplaceExecutionReport? = nil
+    var pinnedSessionsByKey: [String: PinnedSearchResultSession] = [:]
 
     func appendSearchResults<S: Sequence>(_ chunk: S) where S.Element == SearchMatch {
         var added: [SearchMatch] = []
@@ -165,6 +166,7 @@ struct EditorPaneHandlers {
     var applyTextEdits: ((UUID, [LSPTextEdit]) -> Bool)?
     var runTestAtCursor: (() -> Void)?
     var gitDiffUpdated: (() -> Void)?
+    var bookmarksUpdated: (() -> Void)?
     var selectedRange: (() -> NSRange)?
     var applySaveCleanup: ((UUID, String) -> Bool)?
     var performEdit: ((EditorCommand) -> Void)?
@@ -204,6 +206,12 @@ final class WorkspaceState: ObservableObject {
     @Published var explorerTrashUndoNotice: ExplorerTrashUndoNotice? = nil
     var explorerTrashUndoDismissTask: Task<Void, Never>? = nil
     @Published var revealRequest = UUID()
+    @Published var explorerTreeRevision: UInt64 = 0
+    @Published var isSidebarOutlineExpanded: Bool {
+        didSet {
+            userDefaults.set(isSidebarOutlineExpanded, forKey: Self.sidebarOutlineExpandedDefaultsKey)
+        }
+    }
     var cutChangeCount: Int?
     var onOpenTerminalAt: ((URL) -> Void)?
     var onRunCommandInTerminal: ((String, URL) -> Void)?
@@ -269,6 +277,12 @@ final class WorkspaceState: ObservableObject {
     @Published var isSidebarVisible: Bool = true
     @Published var isAISidebarVisible: Bool = false
     @Published var isTerminalVisible: Bool = true
+    @Published var toolPanelDockPosition: ToolPanelDockPosition = .bottom
+    @Published var isToolPanelMaximized: Bool = false
+    @Published var isTerminalHostedInEditor: Bool = false
+    @Published var isTransitioningTerminalHost: Bool = false
+    @Published var isWindowFullScreen: Bool = false
+    weak var terminalManagerRef: TerminalTabManager?
     @Published var activeOverlay: OverlayPanelMode = .none
 
     // Project Switcher & Bounded Session Snapshots (LRU up to 8 projects)
@@ -386,16 +400,25 @@ final class WorkspaceState: ObservableObject {
     @Published var fileTags = ProjectFileTags()
     @Published var fileTagFilter: FileTagFilter = .all
     @Published var isFileTagLabelsEditorPresented: Bool = false
+    var bookmarksCache = ProjectBookmarksCache()
+    @Published var projectBookmarks: [ProjectBookmark] = []
     var onQuerySidebarWidth: (() -> Double?)?
     var onApplySidebarWidth: ((Double) -> Void)?
     var onQueryBottomPanelHeight: (() -> Double?)?
     var onApplyBottomPanelHeight: ((Double) -> Void)?
+    var onQueryToolPanelSideWidth: (() -> Double?)?
+    var onApplyToolPanelSideWidth: ((Double) -> Void)?
+    var onApplyToolPanelDock: ((ToolPanelDockPosition) -> Void)?
+    var onApplyToolPanelMaximized: ((Bool) -> Void)?
     var onExportTerminalLayout: (() -> PersistedTerminalLayout?)?
     var onRestoreTerminalLayout: ((PersistedTerminalLayout) -> Void)?
     var onOpenProjectInNewWindowRequested: ((URL) -> Void)?
     var closedFiles: [String: [ClosedFile]] = [:]
     var tabHistory: [UUID] = []
     var cyclingTabs: [UUID] = []
+    @Published var tabSwitcher: TabSwitcherState? = nil
+    var previewTabIDByPane: [EditorPane: UUID] = [:]
+    var savingTabIDs: Set<UUID> = []
     var isChoosingSaveLocation = false
     var tabViewStates: [UUID: TabViewState] = [:]
 
@@ -569,6 +592,15 @@ final class WorkspaceState: ObservableObject {
         }
         set { setLegacyHandler(\.gitDiffUpdated, newValue) }
     }
+    var onBookmarksUpdated: (() -> Void)? {
+        get {
+            { [weak self] in
+                self?.paneHandlers[.primary]?.bookmarksUpdated?()
+                self?.paneHandlers[.secondary]?.bookmarksUpdated?()
+            }
+        }
+        set { setLegacyHandler(\.bookmarksUpdated, newValue) }
+    }
 
     // Window / Chrome actions
     var onToggleSidebarAction: (() -> Void)?
@@ -587,6 +619,10 @@ final class WorkspaceState: ObservableObject {
     var searchGeneration: UInt64 = 0
     var gitMetadataTask: Task<Void, Never>?
     var symbolsTask: Task<Void, Never>?
+    var symbolsEditDebounceTask: Task<Void, Never>?
+    var symbolRequestGeneration: UInt64 = 0
+    /// Optional override for document symbol fetching (used by tests to simulate async/out-of-order LSP responses).
+    var documentSymbolsProvider: ((URL, CodeLanguage, String, URL) async -> [LSPDocumentSymbol])?
     var autoSaveTasks: [UUID: Task<Void, Never>] = [:]
     private var hasLoadedWorkspaceTree = false
     private var isNavigatingHistory = false
@@ -599,6 +635,7 @@ final class WorkspaceState: ObservableObject {
     var isProductionDefaults: Bool { userDefaults === UserDefaults.standard }
 
     private static let recentProjectsDefaultsKey = "swiftflash.recentProjects"
+    private static let sidebarOutlineExpandedDefaultsKey = "swiftflash.sidebarOutlineExpanded"
 
     var activeTab: EditorTab? {
         guard let activeTabID else { return nil }
@@ -679,9 +716,11 @@ final class WorkspaceState: ObservableObject {
         initialURL: URL? = nil,
         userDefaults: UserDefaults = .standard,
         restoreLastProjectIfNil: Bool = true,
-        fileTagsStorageDirectory: URL? = nil
+        fileTagsStorageDirectory: URL? = nil,
+        bookmarksStorageDirectory: URL? = nil
     ) {
         self.userDefaults = userDefaults
+        self.isSidebarOutlineExpanded = userDefaults.bool(forKey: Self.sidebarOutlineExpandedDefaultsKey)
         self.fileHistory = userDefaults === UserDefaults.standard ? .shared : nil
         if let fileTagsStorageDirectory {
             self.fileTagsCache = ProjectFileTagsCache(storageDirectory: fileTagsStorageDirectory)
@@ -696,6 +735,20 @@ final class WorkspaceState: ObservableObject {
                 return dir.path
             }()
             self.fileTagsCache = ProjectFileTagsCache(storageDirectory: URL(fileURLWithPath: path, isDirectory: true))
+        }
+        if let bookmarksStorageDirectory {
+            self.bookmarksCache = ProjectBookmarksCache(storageDirectory: bookmarksStorageDirectory)
+        } else if userDefaults === UserDefaults.standard {
+            self.bookmarksCache = ProjectBookmarksCache(storageDirectory: ProjectBookmarksLoader.defaultStorageDirectory)
+        } else {
+            let key = "swiftflash.testBookmarksStorageDir"
+            let path = userDefaults.string(forKey: key) ?? {
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("SwiftFlashBookmarksStore-\(UUID().uuidString)", isDirectory: true)
+                userDefaults.set(dir.path, forKey: key)
+                return dir.path
+            }()
+            self.bookmarksCache = ProjectBookmarksCache(storageDirectory: URL(fileURLWithPath: path, isDirectory: true))
         }
 
         let startURL: URL?
@@ -716,6 +769,7 @@ final class WorkspaceState: ObservableObject {
             self.windowProjects = [startURL]
             loadRecentProjects(currentURL: startURL)
             reloadFileTags(resetFilter: true)
+            reloadBookmarks()
             reloadWorkspace()
             if !restorePersistedSessionIfAvailable(for: startURL) {
                 openInitialFiles()
@@ -853,6 +907,8 @@ final class WorkspaceState: ObservableObject {
         searchTask?.cancel()
         gitMetadataTask?.cancel()
         symbolsTask?.cancel()
+        symbolsEditDebounceTask?.cancel()
+        symbolRequestGeneration &+= 1
         cancelAllAutoSaves()
         taskRunner.resetProject()
         aiChatStore.cancel()
@@ -1053,11 +1109,15 @@ final class WorkspaceState: ObservableObject {
                     cancelAutoSave(for: tab.id)
                     statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
                 }
+                markExternalConflictDiffStaleIfNeeded(forTabID: tab.id, reason: L10n("editor.externalConflict.staleDiskDeleted"))
 
             case .skippedLargeUnchanged(let isReadOnly), .unreadable(let isReadOnly):
                 if tab.isReadOnlyOnDisk != isReadOnly {
                     tab.isReadOnlyOnDisk = isReadOnly
                     tabMutated = true
+                }
+                if case .unreadable = probe {
+                    markExternalConflictDiffStaleIfNeeded(forTabID: tab.id, reason: L10n("editor.externalConflict.staleDiskChanged"))
                 }
 
             case .loaded(let isReadOnly, let currentMeta, let diskText, let diskEncoding, let hasBOM, let diskHash):
@@ -1126,6 +1186,10 @@ final class WorkspaceState: ObservableObject {
                             tabMutated = true
                             cancelAutoSave(for: tab.id)
                             statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                        }
+                        if case .externalConflict(let conflict) = gitWorkflow.diffSessionsByKey[Self.externalConflictDiffKey(forTabID: tab.id)]?.origin,
+                           conflict.diskContentHash != diskHash {
+                            markExternalConflictDiffStaleIfNeeded(forTabID: tab.id, reason: L10n("editor.externalConflict.staleDiskChanged"))
                         }
                     }
                 }
@@ -1202,6 +1266,7 @@ final class WorkspaceState: ObservableObject {
             syncFindStateAfterTabOrFocusChange()
         }
         onGitDiffUpdated?()
+        markExternalConflictDiffResolvedIfNeeded(forTabID: id, message: L10n("editor.externalConflict.resolvedReloaded"))
     }
 
     func keepLocalChangesForTab(id: UUID) {
@@ -1214,6 +1279,7 @@ final class WorkspaceState: ObservableObject {
             openTabs[idx].isDeletedOnDisk = false
         }
         openTabs[idx].hasExternalConflict = false
+        markExternalConflictDiffResolvedIfNeeded(forTabID: id, message: L10n("editor.externalConflict.resolvedKeptLocal"))
     }
 
     func autoSaveTabIfLeavingOnFocusChange(from leavingTabID: UUID?, to enteringTabID: UUID?) {
@@ -1236,6 +1302,7 @@ final class WorkspaceState: ObservableObject {
     }
 
     func toggleOverlay(_ mode: OverlayPanelMode) {
+        cancelTabSwitcher()
         if activeOverlay == mode {
             dismissOverlay()
         } else {
@@ -1282,6 +1349,15 @@ final class WorkspaceState: ObservableObject {
         openFile(url: target.url, atLine: target.line, atColumn: target.column, recordHistory: false)
     }
 
+    func jumpToNavigationHistoryEntry(_ entry: NavigationHistoryEntry) {
+        let stdURL = entry.location.url.standardized
+        guard FileManager.default.fileExists(atPath: stdURL.path) else {
+            statusMessage = L10n("status.externalFileDeletedFormat", stdURL.lastPathComponent)
+            return
+        }
+        openFile(url: stdURL, atLine: entry.location.line, atColumn: entry.location.column, recordHistory: true)
+    }
+
     // MARK: - Split Editor Controls
 
     func toggleSplitEditor() {
@@ -1300,7 +1376,16 @@ final class WorkspaceState: ObservableObject {
             }
             autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: secondaryTabID)
             focusedEditorPane = .secondary
+            if let secID = secondaryTabID, let state = tabViewStates[secID] {
+                editorStatus.cursorLine = state.cursorLine
+                editorStatus.cursorColumn = state.cursorColumn
+            } else {
+                editorStatus.cursorLine = 1
+                editorStatus.cursorColumn = 1
+            }
             syncFindStateAfterTabOrFocusChange()
+            refreshTasksForCurrentContext()
+            refreshActiveDocumentSymbols()
             handlers(for: .secondary)?.focusEditor?()
             persistCurrentProjectSession()
         }
@@ -1509,6 +1594,7 @@ final class WorkspaceState: ObservableObject {
             focusedEditorPane = sourcePane
         }
         syncFindStateAfterTabOrFocusChange()
+        refreshActiveDocumentSymbols()
         return previewID
     }
 
@@ -1520,6 +1606,7 @@ final class WorkspaceState: ObservableObject {
         activeTabID = tabID
         focusedEditorPane = .primary
         syncFindStateAfterTabOrFocusChange()
+        refreshActiveDocumentSymbols()
     }
 
     func openMarkdownSourceBeside(previewTabID: UUID) {
@@ -1532,6 +1619,7 @@ final class WorkspaceState: ObservableObject {
             isSplitEditorActive = true
             focusedEditorPane = .primary
             syncFindStateAfterTabOrFocusChange()
+            refreshActiveDocumentSymbols()
             handlers(for: .primary)?.focusEditor?()
         } else if let url = source.sourceURL, FileManager.default.fileExists(atPath: url.path) {
             secondaryTabID = previewTabID
@@ -1596,10 +1684,13 @@ final class WorkspaceState: ObservableObject {
                 if let state = tabViewStates[tab.id] {
                     editorStatus.cursorLine = state.cursorLine
                     editorStatus.cursorColumn = state.cursorColumn
+                } else {
+                    editorStatus.cursorLine = 1
+                    editorStatus.cursorColumn = 1
                 }
                 refreshTasksForCurrentContext()
-                refreshActiveDocumentSymbols()
             }
+            refreshActiveDocumentSymbols()
         }
         trackFocusedFile()
         handlers(for: pane)?.focusEditor?()
@@ -1644,17 +1735,22 @@ final class WorkspaceState: ObservableObject {
             expandedFolderPaths: expandedPaths,
             lastRunTaskID: taskRunner.defaultRunTaskID ?? taskRunner.lastRunTask?.id,
             lastTestTaskID: taskRunner.defaultTestTaskID,
-            terminalLayout: onExportTerminalLayout?()
+            terminalLayout: onExportTerminalLayout?(),
+            toolPanelDockRaw: toolPanelDockPosition.rawValue,
+            toolPanelSideWidth: onQueryToolPanelSideWidth?(),
+            isTerminalHostedInEditor: isTerminalHostedInEditor
         )
         SessionPersistence.saveSession(session, userDefaults: userDefaults)
     }
 
     var openTasks: [URL: Task<Void, Never>] = [:]
+    var previewOpenURLs: Set<URL> = []
     var lastOpenRequest: URL?
 
     private func cancelPendingOpens() {
         for task in openTasks.values { task.cancel() }
         openTasks.removeAll()
+        previewOpenURLs.removeAll()
         lastOpenRequest = nil
     }
 
@@ -1671,6 +1767,18 @@ final class WorkspaceState: ObservableObject {
         }
         if let bh = persisted.bottomPanelHeight, bh >= 100 && bh <= 700 {
             onApplyBottomPanelHeight?(bh)
+        }
+        if let sideW = persisted.toolPanelSideWidth, sideW >= 200 && sideW <= 760 {
+            onApplyToolPanelSideWidth?(sideW)
+        }
+        if let dockRaw = persisted.toolPanelDockRaw,
+           let dock = ToolPanelDockPosition(rawValue: dockRaw) {
+            toolPanelDockPosition = dock
+            onApplyToolPanelDock?(ThemeManager.shared.windowLayoutStyle == .compact ? dock : .bottom)
+        }
+        if persisted.isTerminalHostedInEditor == true,
+           ThemeManager.shared.windowLayoutStyle == .compact {
+            moveTerminalToEditorTab()
         }
         if let termLayout = persisted.terminalLayout { onRestoreTerminalLayout?(termLayout) }
     }
@@ -1918,6 +2026,9 @@ final class WorkspaceState: ObservableObject {
                 }
             }
 
+            if isTerminalHostedInEditor || terminalEditorTabID != nil {
+                moveTerminalBackToPanel(showPanel: false)
+            }
             if wasOpen {
                 saveProjectSessionSnapshot(forKey: currentKey)
                 persistCurrentProjectSession()
@@ -1954,6 +2065,8 @@ final class WorkspaceState: ObservableObject {
             pendingRestore.removeAll()
             cancelModeChecks()
             symbolsTask?.cancel()
+            symbolsEditDebounceTask?.cancel()
+            symbolRequestGeneration &+= 1
             // Cancel stale search & index work immediately before changing rootURL.
             searchTask?.cancel()
             searchTask = nil
@@ -1992,11 +2105,14 @@ final class WorkspaceState: ObservableObject {
             cutChangeCount = nil
             tabHistory.removeAll()
             cyclingTabs.removeAll()
+            tabSwitcher = nil
+            previewTabIDByPane.removeAll()
             configCache = EditorConfigCache()
             projectSettingsCache.invalidate()
             rootURL = target
             hasWorkspaceOpen = true
             reloadFileTags(resetFilter: true)
+            reloadBookmarks()
             aiChatStore.switchProject(to: target.path)
             if isProductionDefaults {
                 LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
@@ -2011,6 +2127,7 @@ final class WorkspaceState: ObservableObject {
                 pendingRestore = snapshot.pendingRestore
                 let restoredVirtualKeys = Set(snapshot.openTabs.compactMap(\.virtualKey))
                 gitWorkflow.diffSessionsByKey = snapshot.diffSessionsByKey.filter { restoredVirtualKeys.contains($0.key) }
+                searchState.pinnedSessionsByKey = snapshot.pinnedSearchSessionsByKey.filter { restoredVirtualKeys.contains($0.key) }
                 resumePendingRestore()
                 if let layout = SessionPersistence.loadSession(for: target, userDefaults: userDefaults) {
                     applySavedLayout(layout)
@@ -2050,16 +2167,18 @@ final class WorkspaceState: ObservableObject {
     }
 
     private func saveProjectSessionSnapshot(forKey key: String) {
-        let activeVirtualKeys = Set(openTabs.compactMap(\.virtualKey))
+        let activeVirtualKeys = Set(openTabs.filter { !$0.isTerminalToolTab }.compactMap(\.virtualKey))
         let preservedDiffSessions = gitWorkflow.diffSessionsByKey.filter { activeVirtualKeys.contains($0.key) }
+        let preservedPinnedSearch = searchState.pinnedSessionsByKey.filter { activeVirtualKeys.contains($0.key) }
         projectSessions[key] = ProjectSessionSnapshot(
-            openTabs: openTabs,
+            openTabs: openTabs.filter { !$0.isTerminalToolTab },
             activeTabID: activeTabID,
             secondaryTabID: secondaryTabID,
             isSplitEditorActive: isSplitEditorActive,
             tabViewStates: tabViewStates,
             pendingRestore: pendingRestore,
-            diffSessionsByKey: preservedDiffSessions
+            diffSessionsByKey: preservedDiffSessions,
+            pinnedSearchSessionsByKey: preservedPinnedSearch
         )
         projectSessionOrder.removeAll { $0 == key }
         projectSessionOrder.append(key)
@@ -2375,6 +2494,10 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
+    func cancelModeCheck(for id: UUID) {
+        modeChecks.removeValue(forKey: id)?.cancel()
+    }
+
     private func setReducedMode(_ reduced: Bool, id: UUID, version: UInt64) {
         guard let i = openTabs.firstIndex(where: { $0.id == id }),
               openTabs[i].contentVersion == version, openTabs[i].isLargeFileMode != reduced else { return }
@@ -2412,6 +2535,11 @@ final class WorkspaceState: ObservableObject {
     func closeTab(id: UUID) -> TabCloseResult {
         guard let index = openTabs.firstIndex(where: { $0.id == id }) else { return .notFound }
         let tab = openTabs[index]
+        if tab.isTerminalToolTab {
+            // Closing the terminal editor tab relocates it back to the panel without killing the shell.
+            moveTerminalBackToPanel(showPanel: true)
+            return .closed
+        }
         if tab.isDirty {
             let decision = promptUnsavedDecision(
                 title: L10n("alert.saveChanges.titleFormat", tab.title),
@@ -2436,6 +2564,9 @@ final class WorkspaceState: ObservableObject {
         if let key = closedTab.virtualKey {
             gitWorkflow.cancelAndInvalidateDiffLoad(forKey: key)
             gitWorkflow.diffSessionsByKey[key] = nil
+            searchState.pinnedSessionsByKey[key] = nil
+        } else {
+            markExternalConflictDiffStaleIfNeeded(forTabID: closedTab.id, reason: L10n("editor.externalConflict.staleTabClosed"))
         }
         rememberClosed(closedTab, at: currentIndex)
 
@@ -2593,7 +2724,13 @@ final class WorkspaceState: ObservableObject {
         let previousVersion = tab.contentVersion
         let changed = tab.updateBufferContent(newContent, deferModeCheck: true, history: fileHistory)
         guard previousVersion != tab.contentVersion else { return }
-        if changed { openTabs[idx] = tab }
+        var promoted = false
+        if tab.isPreview && tab.virtualKey == nil {
+            tab.isPreview = false
+            clearPreviewTabTracking(tabID: tab.id)
+            promoted = true
+        }
+        if changed || promoted { openTabs[idx] = tab }
         else { recovery.record(tab, in: self) }
         scheduleModeCheck(tab)
         tab = openTabs[idx]
@@ -2627,6 +2764,9 @@ final class WorkspaceState: ObservableObject {
         }
         if findState.isFindBarVisible && tabID == focusedTabID {
             recomputeFindMatches()
+        }
+        if tabID == focusedTabID && tab.virtualKey == nil && !tab.isLargeFileMode {
+            scheduleSymbolRefreshAfterEdit(tabID: tabID, version: tab.contentVersion)
         }
         scheduleAutoSave(for: tabID)
     }
@@ -3101,8 +3241,56 @@ final class WorkspaceState: ObservableObject {
         }
     }
 
+    private func scheduleSymbolRefreshAfterEdit(tabID: UUID, version: UInt64) {
+        symbolsEditDebounceTask?.cancel()
+        symbolsEditDebounceTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard !Task.isCancelled, let self,
+                  self.focusedTabID == tabID,
+                  self.focusedTab?.contentVersion == version else { return }
+            self.refreshActiveDocumentSymbols()
+        }
+    }
+
+    func openSymbolOutline(forPane pane: EditorPane) {
+        if isSplitEditorActive && focusedEditorPane != pane {
+            focusPane(pane)
+        }
+        activeOverlay = .symbolOutline
+        refreshActiveDocumentSymbols()
+    }
+
+    func jumpToOutlineSymbol(_ symbol: LSPDocumentSymbol) {
+        guard let tab = focusedTab, tab.virtualKey == nil else { return }
+        recordCurrentNavigationLocation()
+        let line = max(1, symbol.selectionRange.start.line + 1)
+        let column = max(1, symbol.selectionRange.start.character + 1)
+        currentBreadcrumbSymbol = symbol
+        editorStatus.cursorLine = line
+        editorStatus.cursorColumn = column
+        var state = tabViewStates[tab.id] ?? TabViewState()
+        state.cursorLine = line
+        state.cursorColumn = column
+        tabViewStates[tab.id] = state
+        onJumpToLocationRequested?(line, column)
+        onFocusEditorRequested?()
+    }
+
+    func breadcrumbChildren(of directoryURL: URL, activeFileURL: URL?) -> [BreadcrumbDirectoryEntry] {
+        BreadcrumbDirectoryEntry.listChildren(
+            of: directoryURL,
+            workspaceRoot: rootURL,
+            filter: effectiveExplorerFilter,
+            activeFileURL: activeFileURL
+        )
+    }
+
     func refreshActiveDocumentSymbols() {
         symbolsTask?.cancel()
+        symbolsEditDebounceTask?.cancel()
+        symbolRequestGeneration &+= 1
+        let expectedGeneration = symbolRequestGeneration
+
         guard let tab = focusedTab, tab.virtualKey == nil, !tab.isLargeFileMode else {
             activeDocumentSymbols = []
             currentBreadcrumbSymbol = nil
@@ -3115,21 +3303,35 @@ final class WorkspaceState: ObservableObject {
         activeDocumentSymbols = localSymbols
         updateBreadcrumbSymbol(forLine: editorStatus.cursorLine)
 
-        guard isProductionDefaults, let url = tab.url else { return }
+        guard let url = tab.url else { return }
+        let provider = documentSymbolsProvider
+        guard provider != nil || isProductionDefaults else { return }
+
         let root = rootURL
+        let expectedPane = focusedEditorPane
         let expectedTabID = tab.id
         let version = tab.contentVersion
 
         symbolsTask = Task { [weak self] in
-            let lspSymbols = await LSPManager.shared.requestDocumentSymbols(
-                url: url,
-                language: language,
-                content: content,
-                workspaceRoot: root
-            )
+            let lspSymbols: [LSPDocumentSymbol]
+            if let provider {
+                lspSymbols = await provider(url, language, content, root)
+            } else {
+                lspSymbols = await LSPManager.shared.requestDocumentSymbols(
+                    url: url,
+                    language: language,
+                    content: content,
+                    workspaceRoot: root
+                )
+            }
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard !Task.isCancelled, let self, self.rootURL == root, self.focusedTabID == expectedTabID,
+                guard !Task.isCancelled,
+                      let self,
+                      self.symbolRequestGeneration == expectedGeneration,
+                      self.rootURL == root,
+                      self.focusedEditorPane == expectedPane,
+                      self.focusedTabID == expectedTabID,
                       self.focusedTab?.contentVersion == version else { return }
                 if !lspSymbols.isEmpty {
                     self.activeDocumentSymbols = lspSymbols
@@ -3358,8 +3560,205 @@ final class WorkspaceState: ObservableObject {
     }
 
     func showBottomPanel(_ tab: BottomPanelTab) {
+        if tab == .terminal && isTerminalHostedInEditor {
+            focusTerminalEditorTab()
+            return
+        }
         bottomPanelTab = tab
         onShowBottomPanelAction?(tab)
+    }
+
+    // MARK: - Tool Panel Docking, Maximize & Terminal Relocation (Batch 4)
+
+    var effectiveToolPanelDockPosition: ToolPanelDockPosition {
+        ThemeManager.shared.windowLayoutStyle == .compact ? toolPanelDockPosition : .bottom
+    }
+
+    var terminalEditorTabID: UUID? {
+        openTabs.first(where: \.isTerminalToolTab)?.id
+    }
+
+    func setToolPanelDockPosition(_ dock: ToolPanelDockPosition) {
+        guard toolPanelDockPosition != dock else {
+            onApplyToolPanelDock?(effectiveToolPanelDockPosition)
+            return
+        }
+        toolPanelDockPosition = dock
+        if isToolPanelMaximized {
+            isToolPanelMaximized = false
+            onApplyToolPanelMaximized?(false)
+        }
+        onApplyToolPanelDock?(effectiveToolPanelDockPosition)
+        persistCurrentProjectSession()
+    }
+
+    func toggleToolPanelDockPosition() {
+        setToolPanelDockPosition(toolPanelDockPosition == .bottom ? .right : .bottom)
+    }
+
+    func setToolPanelMaximized(_ maximized: Bool) {
+        let allowed = ThemeManager.shared.windowLayoutStyle == .compact
+        let target = allowed ? maximized : false
+        guard isToolPanelMaximized != target else {
+            onApplyToolPanelMaximized?(target)
+            return
+        }
+        if target && !isTerminalVisible {
+            isTerminalVisible = true
+        }
+        isToolPanelMaximized = target
+        onApplyToolPanelMaximized?(target)
+    }
+
+    func toggleToolPanelMaximized() {
+        setToolPanelMaximized(!isToolPanelMaximized)
+    }
+
+    /// Moves the live terminal into the editor tab bar without restarting or creating any replacement shell.
+    func moveTerminalToEditorTab(in pane: EditorPane? = nil) {
+        guard !isTransitioningTerminalHost else { return }
+        if isTerminalHostedInEditor {
+            focusTerminalEditorTab()
+            return
+        }
+
+        isTransitioningTerminalHost = true
+        terminalManagerRef?.isRelocating = true
+        defer {
+            terminalManagerRef?.isRelocating = false
+            isTransitioningTerminalHost = false
+        }
+
+        if isToolPanelMaximized {
+            isToolPanelMaximized = false
+            onApplyToolPanelMaximized?(false)
+        }
+
+        let targetPane = pane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
+        let tabID: UUID
+        if let existingIdx = openTabs.firstIndex(where: \.isTerminalToolTab) {
+            tabID = openTabs[existingIdx].id
+        } else {
+            let newTab = EditorTab(
+                id: UUID(),
+                url: nil,
+                virtualKey: EditorTab.terminalToolKey,
+                title: L10n("terminal.tab.title"),
+                content: "",
+                savedContent: "",
+                language: .shell,
+                isPreview: false
+            )
+            openTabs.append(newTab)
+            tabID = newTab.id
+        }
+
+        isTerminalHostedInEditor = true
+        if targetPane == .secondary && isSplitEditorActive {
+            secondaryTabID = tabID
+            focusedEditorPane = .secondary
+        } else {
+            activeTabID = tabID
+            focusedEditorPane = .primary
+        }
+
+        // Collapse panel when it was only displaying the terminal so the editor immediately gains space.
+        if bottomPanelTab == .terminal && isTerminalVisible {
+            isTerminalVisible = false
+        }
+        terminalManagerRef?.focusedSession?.restoreTerminalFocusNonce &+= 1
+        persistCurrentProjectSession()
+    }
+
+    /// Focuses the terminal editor tab if it is currently hosted inside the editor area.
+    func focusTerminalEditorTab() {
+        guard let tabID = terminalEditorTabID else { return }
+        if isSplitEditorActive && secondaryTabID == tabID {
+            focusedEditorPane = .secondary
+        } else {
+            activeTabID = tabID
+            focusedEditorPane = .primary
+        }
+        terminalManagerRef?.focusedSession?.restoreTerminalFocusNonce &+= 1
+    }
+
+    /// Safely returns the live terminal from the editor tab bar back to the tool panel, preserving the exact PTY session.
+    func moveTerminalBackToPanel(showPanel: Bool = true) {
+        guard !isTransitioningTerminalHost else { return }
+        let existingTabID = terminalEditorTabID
+        guard isTerminalHostedInEditor || existingTabID != nil else {
+            if showPanel {
+                bottomPanelTab = .terminal
+                isTerminalVisible = true
+            }
+            return
+        }
+
+        isTransitioningTerminalHost = true
+        terminalManagerRef?.isRelocating = true
+        defer {
+            terminalManagerRef?.isRelocating = false
+            isTransitioningTerminalHost = false
+        }
+
+        isTerminalHostedInEditor = false
+        if let tabID = existingTabID {
+            let removedIdx = openTabs.firstIndex(where: { $0.id == tabID })
+            openTabs.removeAll { $0.id == tabID }
+            tabHistory.removeAll { $0 == tabID }
+            cyclingTabs.removeAll { $0 == tabID }
+            clearPreviewTabTracking(tabID: tabID)
+            tabViewStates.removeValue(forKey: tabID)
+
+            if activeTabID == tabID {
+                if let removedIdx, !openTabs.isEmpty {
+                    activeTabID = openTabs[min(removedIdx, openTabs.count - 1)].id
+                } else {
+                    activeTabID = openTabs.first?.id
+                }
+            }
+            if secondaryTabID == tabID {
+                if let fallback = openTabs.first(where: { $0.id != activeTabID }) ?? openTabs.first {
+                    secondaryTabID = fallback.id
+                } else {
+                    secondaryTabID = nil
+                    isSplitEditorActive = false
+                    focusedEditorPane = .primary
+                }
+            }
+            if openTabs.isEmpty {
+                isSplitEditorActive = false
+                focusedEditorPane = .primary
+            } else if isSplitEditorActive && openTabs.count <= 1 {
+                isSplitEditorActive = false
+                secondaryTabID = nil
+                focusedEditorPane = .primary
+            }
+        }
+
+        if showPanel {
+            bottomPanelTab = .terminal
+            isTerminalVisible = true
+            terminalManagerRef?.focusedSession?.restoreTerminalFocusNonce &+= 1
+        }
+        persistCurrentProjectSession()
+    }
+
+    /// Safely settles any compact-only tool state before switching to classic or floating islands layout.
+    func settleTerminalForLayoutChange(to newStyle: WindowLayoutStyle) {
+        guard newStyle != .compact else {
+            onApplyToolPanelDock?(toolPanelDockPosition)
+            onApplyToolPanelMaximized?(isToolPanelMaximized)
+            return
+        }
+        if isTerminalHostedInEditor || terminalEditorTabID != nil {
+            moveTerminalBackToPanel(showPanel: true)
+        }
+        if isToolPanelMaximized {
+            isToolPanelMaximized = false
+            onApplyToolPanelMaximized?(false)
+        }
+        onApplyToolPanelDock?(.bottom)
     }
 
     func refreshTasksForCurrentContext() {

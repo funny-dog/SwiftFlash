@@ -15,6 +15,7 @@ struct DraggedTerminalTab: Codable, Transferable {
 struct IntegratedTerminalView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject var manager: TerminalTabManager
+    var isHostedInEditor: Bool = false
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var renamingTabID: UUID? = nil
     @State private var renameDraft: String = ""
@@ -64,6 +65,29 @@ struct IntegratedTerminalView: View {
             }
 
             // Split & Quick Action Buttons
+            if isHostedInEditor {
+                terminalMiniButton("plus", help: L10n("terminal.newTab")) {
+                    guard !workspace.isTransitioningTerminalHost && !manager.isRelocating else { return }
+                    manager.createTab(in: workspace.rootURL)
+                }
+                .disabled(workspace.isTransitioningTerminalHost || manager.isRelocating)
+
+                terminalMiniButton(
+                    workspace.toolPanelDockPosition == .right
+                        ? "rectangle.rightthird.inset.filled"
+                        : "rectangle.bottomthird.inset.filled",
+                    help: L10n("terminal.tab.moveBackTooltip")
+                ) {
+                    workspace.moveTerminalBackToPanel(showPanel: true)
+                }
+                .disabled(workspace.isTransitioningTerminalHost || manager.isRelocating)
+            } else if themeManager.windowLayoutStyle == .compact {
+                terminalMiniButton("arrow.up.right.square", help: L10n("terminal.tab.moveToEditorHelp")) {
+                    workspace.moveTerminalToEditorTab()
+                }
+                .disabled(workspace.isTransitioningTerminalHost || manager.isRelocating)
+            }
+
             terminalMiniButton("rectangle.split.2x1", help: L10n("terminal.split.right")) {
                 manager.splitTerminal(axis: .horizontal, fallbackDirectory: workspace.rootURL)
             }
@@ -71,6 +95,25 @@ struct IntegratedTerminalView: View {
                 manager.splitTerminal(axis: .vertical, fallbackDirectory: workspace.rootURL)
             }
             Menu {
+                if isHostedInEditor {
+                    Button(L10n("terminal.tab.moveBackToPanelKeepSession")) {
+                        workspace.moveTerminalBackToPanel(showPanel: true)
+                    }
+                    Button(L10n("panel.dock.bottom")) {
+                        workspace.setToolPanelDockPosition(.bottom)
+                        workspace.moveTerminalBackToPanel(showPanel: true)
+                    }
+                    Button(L10n("panel.dock.right")) {
+                        workspace.setToolPanelDockPosition(.right)
+                        workspace.moveTerminalBackToPanel(showPanel: true)
+                    }
+                    Divider()
+                } else if themeManager.windowLayoutStyle == .compact {
+                    Button(L10n("terminal.tab.moveToEditor")) {
+                        workspace.moveTerminalToEditorTab()
+                    }
+                    Divider()
+                }
                 if let focused = manager.focusedSession {
                     Button(L10n("terminal.action.find")) { focused.openSearch() }
                     Button(L10n("terminal.action.scrollToBottom")) { focused.scrollToBottom() }
@@ -78,6 +121,7 @@ struct IntegratedTerminalView: View {
                     Button(L10n("terminal.action.clearScrollback")) { focused.clearScrollback() }
                     Divider()
                     Button(L10n("terminal.action.newInSameDir")) {
+                        guard !workspace.isTransitioningTerminalHost && !manager.isRelocating else { return }
                         manager.createTab(in: focused.currentDirectory)
                     }
                     Button(L10n("terminal.action.revealInFinder")) {
@@ -95,6 +139,15 @@ struct IntegratedTerminalView: View {
                     Button(L10n("terminal.split.close")) {
                         manager.closeSecondarySplit()
                     }
+                }
+                Divider()
+                if let activeTab = manager.activeTab {
+                    Button(L10n("terminal.tab.terminateSession"), role: .destructive) {
+                        manager.closeTab(id: activeTab.id, fallbackDirectory: workspace.rootURL, confirmActiveTask: true)
+                    }
+                }
+                Button(L10n("terminal.tab.terminateAllSessions"), role: .destructive) {
+                    manager.closeAllTabs(fallbackDirectory: workspace.rootURL)
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")

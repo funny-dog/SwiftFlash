@@ -27,12 +27,17 @@ struct BottomPanelView: View {
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        let isCompact = themeManager.windowLayoutStyle == .compact
         VStack(spacing: 0) {
             panelHeader
 
             switch workspace.bottomPanelTab {
             case .terminal:
-                IntegratedTerminalView(workspace: workspace, manager: terminalManager)
+                if workspace.isTerminalHostedInEditor {
+                    terminalHostedInEditorPlaceholder
+                } else {
+                    IntegratedTerminalView(workspace: workspace, manager: terminalManager, isHostedInEditor: false)
+                }
             case .run:
                 runOutputBody
             case .problems:
@@ -42,118 +47,210 @@ struct BottomPanelView: View {
             }
         }
         .background(isFloating ? Color.clear : Color(nsColor: ZedTheme.sidebarBackground))
+        .environment(\.isCompactLayoutStyle, isCompact)
+    }
+
+    private var terminalHostedInEditorPlaceholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "terminal")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+            Text(L10n("terminal.tab.hostedInEditorMessage"))
+                .font(themeManager.uiSwiftUIFont(size: 12))
+                .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+            HStack(spacing: 10) {
+                Button {
+                    workspace.focusTerminalEditorTab()
+                } label: {
+                    Text(L10n("terminal.tab.focusInEditor"))
+                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.function))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.hoverBackground).opacity(0.65)))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    workspace.moveTerminalBackToPanel(showPanel: true)
+                } label: {
+                    Text(L10n("terminal.tab.moveBackToPanelKeepSession"))
+                        .font(themeManager.uiSwiftUIFont(size: 11.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color(nsColor: ZedTheme.activeTabBackground)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var panelHeader: some View {
-        HStack(spacing: 8) {
-            tabPill(
-                tab: .terminal,
-                icon: "terminal.fill",
-                title: L10n("panel.tab.terminal"),
-                badgeCount: terminalManager.tabs.count > 1 ? terminalManager.tabs.count : 0,
-                badgeColor: ZedTheme.function
-            )
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
+        let isCompact = themeManager.windowLayoutStyle == .compact
+        let barIcon = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13)
+        return GeometryReader { geo in
+            let isNarrowPanel = geo.size.width < 460
+            let showTabLabels = !isNarrowPanel
+            HStack(spacing: isNarrowPanel ? 4 : 8) {
+                tabPill(
+                    tab: .terminal,
+                    icon: "terminal.fill",
+                    title: L10n("panel.tab.terminal"),
+                    badgeCount: terminalManager.tabs.count > 1 ? terminalManager.tabs.count : 0,
+                    badgeColor: ZedTheme.function,
+                    iconOnly: !showTabLabels
+                )
 
-            tabPill(
-                tab: .run,
-                icon: taskRunner.isRunning ? "play.circle.fill" : "play.fill",
-                title: L10n("panel.tab.run"),
-                badgeCount: 0,
-                badgeColor: ZedTheme.function
-            )
+                tabPill(
+                    tab: .run,
+                    icon: taskRunner.isRunning ? "play.circle.fill" : "play.fill",
+                    title: L10n("panel.tab.run"),
+                    badgeCount: 0,
+                    badgeColor: ZedTheme.function,
+                    iconOnly: !showTabLabels
+                )
 
-            let errorCount = workspace.totalErrorCount
-            let warningCount = workspace.totalWarningCount
-            tabPill(
-                tab: .problems,
-                icon: "exclamationmark.triangle",
-                title: L10n("panel.tab.problems"),
-                badgeCount: errorCount + warningCount,
-                badgeColor: errorCount > 0 ? NSColor(hex: 0xE06C75) : NSColor(hex: 0xE5C07B)
-            )
+                let errorCount = workspace.totalErrorCount
+                let warningCount = workspace.totalWarningCount
+                tabPill(
+                    tab: .problems,
+                    icon: "exclamationmark.triangle",
+                    title: L10n("panel.tab.problems"),
+                    badgeCount: errorCount + warningCount,
+                    badgeColor: errorCount > 0 ? NSColor(hex: 0xE06C75) : NSColor(hex: 0xE5C07B),
+                    iconOnly: !showTabLabels
+                )
 
-            tabPill(
-                tab: .references,
-                icon: "point.3.connected.trianglepath.dotted",
-                title: L10n("panel.tab.references"),
-                badgeCount: workspace.referenceResults.count,
-                badgeColor: ZedTheme.function
-            )
+                tabPill(
+                    tab: .references,
+                    icon: "point.3.connected.trianglepath.dotted",
+                    title: L10n("panel.tab.references"),
+                    badgeCount: workspace.referenceResults.count,
+                    badgeColor: ZedTheme.function,
+                    iconOnly: !showTabLabels
+                )
 
-            Spacer()
+                Spacer(minLength: 4)
 
-            if workspace.bottomPanelTab == .terminal {
-                if let activeTerm = terminalManager.activeTab {
-                    Text(activeTerm.currentDirectory.lastPathComponent)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .padding(.trailing, 4)
+                if workspace.bottomPanelTab == .terminal && !workspace.isTerminalHostedInEditor {
+                    if !isNarrowPanel, let activeTerm = terminalManager.activeTab {
+                        Text(activeTerm.currentDirectory.lastPathComponent)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.trailing, 4)
+                    }
+
+                    ChromeGhostIconButton(
+                        icon: "plus",
+                        iconSize: barIcon,
+                        isDisabled: workspace.isTransitioningTerminalHost || terminalManager.isRelocating,
+                        helpText: L10n("terminal.newTab")
+                    ) {
+                        terminalManager.createTab(in: workspace.rootURL)
+                    }
+                    if isCompact {
+                        ChromeGhostIconButton(
+                            icon: "arrow.up.right.square",
+                            iconSize: barIcon,
+                            isDisabled: workspace.isTransitioningTerminalHost,
+                            helpText: L10n("terminal.tab.moveToEditorHelp")
+                        ) {
+                            workspace.moveTerminalToEditorTab()
+                        }
+                    }
+                    if !isNarrowPanel {
+                        ChromeGhostIconButton(icon: "arrow.clockwise", iconSize: barIcon, helpText: L10n("terminal.restartHelp")) {
+                            terminalManager.activeTab?.restart(in: workspace.rootURL)
+                        }
+                        ChromeGhostIconButton(icon: "trash", iconSize: barIcon, helpText: L10n("terminal.clearHelp")) {
+                            terminalManager.activeTab?.clearScreen()
+                        }
+                    }
+                } else if workspace.bottomPanelTab == .run {
+                    runToolbarControls
+                } else if workspace.bottomPanelTab == .problems {
+                    if !isNarrowPanel && (errorCount > 0 || warningCount > 0) {
+                        Text(L10n("problems.summaryFormat", errorCount, warningCount))
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    }
+                } else if workspace.bottomPanelTab == .references {
+                    if !isNarrowPanel && !workspace.referenceTargetTitle.isEmpty {
+                        Text(workspace.referenceTargetTitle)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(nsColor: ZedTheme.function))
+                            .lineLimit(1)
+                    }
+                    if !isNarrowPanel && !workspace.isLoadingReferences && workspace.referenceResultSource == .localFastSearch && !workspace.referenceResults.isEmpty {
+                        Text(L10n("navigation.source.localFast"))
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.typeName).opacity(0.14)))
+                    }
+                    if workspace.isLoadingReferences {
+                        ProgressView()
+                            .scaleEffect(0.5)
+                            .frame(width: 12, height: 12)
+                    }
                 }
 
-                let barIcon = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.12, minimum: 13)
-                ChromeGhostIconButton(icon: "plus", iconSize: barIcon, helpText: L10n("terminal.newTab")) {
-                    terminalManager.createTab(in: workspace.rootURL)
+                if isCompact {
+                    ChromeGhostIconButton(
+                        icon: workspace.toolPanelDockPosition == .bottom
+                            ? "rectangle.rightthird.inset.filled"
+                            : "rectangle.bottomthird.inset.filled",
+                        iconSize: barIcon,
+                        helpText: L10n("panel.dock.toggleHelp")
+                    ) {
+                        workspace.toggleToolPanelDockPosition()
+                    }
+                    ChromeGhostIconButton(
+                        icon: workspace.isToolPanelMaximized
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right",
+                        iconSize: barIcon - 1,
+                        isActive: workspace.isToolPanelMaximized,
+                        accentColor: workspace.isToolPanelMaximized ? ZedTheme.function : nil,
+                        helpText: L10n(workspace.isToolPanelMaximized ? "panel.restoreHelp" : "panel.maximizeHelp")
+                    ) {
+                        workspace.toggleToolPanelMaximized()
+                    }
                 }
-                ChromeGhostIconButton(icon: "arrow.clockwise", iconSize: barIcon, helpText: L10n("terminal.restartHelp")) {
-                    terminalManager.activeTab?.restart(in: workspace.rootURL)
-                }
-                ChromeGhostIconButton(icon: "trash", iconSize: barIcon, helpText: L10n("terminal.clearHelp")) {
-                    terminalManager.activeTab?.clearScreen()
-                }
-            } else if workspace.bottomPanelTab == .run {
-                runToolbarControls
-            } else if workspace.bottomPanelTab == .problems {
-                if errorCount > 0 || warningCount > 0 {
-                    Text(L10n("problems.summaryFormat", errorCount, warningCount))
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                }
-            } else if workspace.bottomPanelTab == .references {
-                if !workspace.referenceTargetTitle.isEmpty {
-                    Text(workspace.referenceTargetTitle)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundColor(Color(nsColor: ZedTheme.function))
-                }
-                if !workspace.isLoadingReferences && workspace.referenceResultSource == .localFastSearch && !workspace.referenceResults.isEmpty {
-                    Text(L10n("navigation.source.localFast"))
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(Color(nsColor: ZedTheme.typeName))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.typeName).opacity(0.14)))
-                }
-                if workspace.isLoadingReferences {
-                    ProgressView()
-                        .scaleEffect(0.5)
-                        .frame(width: 12, height: 12)
+
+                ChromeGhostIconButton(icon: "xmark", iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12), helpText: L10n("terminal.hideHelp")) {
+                    workspace.onToggleTerminalAction?()
                 }
             }
-
-            ChromeGhostIconButton(icon: "xmark", iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12), helpText: L10n("terminal.hideHelp")) {
-                workspace.onToggleTerminalAction?()
-            }
+            .padding(.horizontal, isFloating ? 12 : 8)
+            .frame(width: geo.size.width, height: isFloating ? 32 : 28)
         }
-        .padding(.horizontal, themeManager.windowLayoutStyle == .floatingIslands ? 12 : 10)
-        .frame(height: themeManager.windowLayoutStyle == .floatingIslands ? 32 : 28)
+        .frame(height: isFloating ? 32 : 28)
         .background(
-            themeManager.windowLayoutStyle == .floatingIslands
+            isFloating
                 ? Color.clear
                 : Color(nsColor: ZedTheme.tabBarBackground)
         )
         .overlay(alignment: .top) {
-            if themeManager.windowLayoutStyle != .floatingIslands {
-                ChromeHairline()
+            if !isFloating {
+                ChromeHairline(opacity: isCompact ? 0.5 : 1.0)
             }
         }
         .overlay(alignment: .bottom) {
-            if themeManager.windowLayoutStyle == .floatingIslands {
+            if isFloating {
                 Rectangle()
                     .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
                     .frame(height: 1)
             } else {
-                ChromeHairline(opacity: 0.5)
+                ChromeHairline(opacity: 0.45)
             }
         }
     }
@@ -163,14 +260,16 @@ struct BottomPanelView: View {
         icon: String,
         title: String,
         badgeCount: Int,
-        badgeColor: NSColor
+        badgeColor: NSColor,
+        iconOnly: Bool = false
     ) -> some View {
         BottomPanelTabPillButton(
             isActive: workspace.bottomPanelTab == tab,
             icon: icon,
             title: title,
             badgeCount: badgeCount,
-            badgeColor: badgeColor
+            badgeColor: badgeColor,
+            iconOnly: iconOnly
         ) {
             workspace.bottomPanelTab = tab
         }
@@ -768,12 +867,24 @@ struct BottomPanelView: View {
     }
 }
 
+private struct CompactLayoutEnvKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var isCompactLayoutStyle: Bool {
+        get { self[CompactLayoutEnvKey.self] }
+        set { self[CompactLayoutEnvKey.self] = newValue }
+    }
+}
+
 private struct BottomPanelTabPillButton: View {
     let isActive: Bool
     let icon: String
     let title: String
     let badgeCount: Int
     let badgeColor: NSColor
+    var iconOnly: Bool = false
     let action: () -> Void
 
     @ObservedObject private var themeManager = ThemeManager.shared
@@ -783,14 +894,18 @@ private struct BottomPanelTabPillButton: View {
         let _ = themeManager.activeThemeCacheKey
         let tabFont = themeManager.uiCompactFontSize
         let tabIcon = ThemeManager.iconSize(forFontSize: tabFont, ratio: 1.08, minimum: 12)
+        let isCompact = themeManager.windowLayoutStyle == .compact
+        let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: iconOnly ? 2 : 5) {
                 Image(systemName: icon)
                     .font(.system(size: tabIcon, weight: .medium))
-                Text(title)
-                    .font(themeManager.uiSwiftUIFont(size: tabFont, weight: isActive ? .semibold : .medium))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                if !iconOnly {
+                    Text(title)
+                        .font(themeManager.uiSwiftUIFont(size: tabFont, weight: isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -801,26 +916,27 @@ private struct BottomPanelTabPillButton: View {
                 }
             }
             .foregroundColor(Color(nsColor: isActive || isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText))
-            .padding(.horizontal, 7)
+            .padding(.horizontal, iconOnly ? 5 : 7)
             .padding(.vertical, 3.5)
             .background(
-                RoundedRectangle(cornerRadius: themeManager.windowLayoutStyle == .floatingIslands ? 7 : 5, style: .continuous)
+                RoundedRectangle(cornerRadius: isFloating ? 7 : 5, style: .continuous)
                     .fill(
                         isActive
-                            ? (themeManager.windowLayoutStyle == .floatingIslands
+                            ? (isFloating
                                 ? Color(nsColor: IslandGlassPalette.activeTabCapsuleFill)
-                                : Color(nsColor: ZedTheme.activeTabBackground))
+                                : (isCompact ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.6) : Color(nsColor: ZedTheme.activeTabBackground)))
                             : (isHovered
-                                ? (themeManager.windowLayoutStyle == .floatingIslands
+                                ? (isFloating
                                     ? Color(nsColor: IslandGlassPalette.softPillFill)
-                                    : Color(nsColor: ZedTheme.hoverBackground).opacity(0.65))
+                                    : Color(nsColor: ZedTheme.hoverBackground).opacity(0.45))
                                 : Color.clear)
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: themeManager.windowLayoutStyle == .floatingIslands ? 7 : 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: isFloating ? 7 : 5, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.12), value: isHovered)
+        .help(title)
     }
 }

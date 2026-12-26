@@ -1009,6 +1009,11 @@ struct ThemeAndFontSettingsModalView: View {
                         title: L10n("settings.layout.classic"),
                         description: L10n("settings.layout.classicDesc")
                     )
+                    layoutStyleCard(
+                        style: .compact,
+                        title: L10n("settings.layout.compact"),
+                        description: L10n("settings.layout.compactDesc")
+                    )
                 }
                 .padding(12)
             }
@@ -2253,6 +2258,73 @@ struct ThemeAndFontSettingsModalView: View {
                     }
                 }
                 .padding(6)
+            }
+
+        case .compact:
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 2.5) {
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFF5F57))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0xFEBC2E))).frame(width: 3.5, height: 3.5)
+                            Circle().fill(Color(nsColor: NSColor(hex: 0x28C840))).frame(width: 3.5, height: 3.5)
+                            Spacer()
+                            RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.6)).frame(width: 4, height: 4)
+                            RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.4)).frame(width: 4, height: 4)
+                            RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.4)).frame(width: 4, height: 4)
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(height: 11)
+                        Rectangle()
+                            .fill(Color(nsColor: ZedTheme.border).opacity(0.5))
+                            .frame(height: 0.5)
+                        HStack {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color(nsColor: ZedTheme.secondaryText).opacity(0.45))
+                                .frame(width: 24, height: 3.5)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 5)
+                        .frame(height: 9)
+                        Rectangle()
+                            .fill(Color(nsColor: ZedTheme.border).opacity(0.5))
+                            .frame(height: 0.5)
+                        Spacer()
+                    }
+                    .frame(width: 50)
+                    .background(Color(nsColor: ZedTheme.sidebarBackground))
+
+                    Rectangle()
+                        .fill(Color(nsColor: ZedTheme.border).opacity(0.55))
+                        .frame(width: 1)
+
+                    VStack(spacing: 0) {
+                        HStack(spacing: 3) {
+                            RoundedRectangle(cornerRadius: 1.5).fill(Color(nsColor: ZedTheme.background)).frame(width: 26, height: 7)
+                            RoundedRectangle(cornerRadius: 1.5).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.25)).frame(width: 22, height: 6)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(height: 11)
+                        .background(Color(nsColor: ZedTheme.tabBarBackground))
+                        Rectangle()
+                            .fill(Color(nsColor: ZedTheme.border).opacity(0.5))
+                            .frame(height: 0.5)
+                        Rectangle().fill(Color(nsColor: ZedTheme.background))
+                    }
+                }
+                Rectangle()
+                    .fill(Color(nsColor: ZedTheme.border).opacity(0.5))
+                    .frame(height: 1)
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.5)).frame(width: 34, height: 2.5)
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.function).opacity(0.6)).frame(width: 16, height: 2.5)
+                    RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: ZedTheme.mutedText).opacity(0.45)).frame(width: 22, height: 2.5)
+                }
+                .padding(.horizontal, 5)
+                .frame(height: 7)
+                .background(Color(nsColor: ZedTheme.statusBarBackground))
             }
         }
     }

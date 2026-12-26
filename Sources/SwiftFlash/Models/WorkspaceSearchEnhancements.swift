@@ -1217,3 +1217,382 @@ extension WorkspaceState {
         }
     }
 }
+
+// MARK: - Pinned Search Results & Copy All Matching Lines
+
+struct PinnedSearchResultSession: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let key: String
+    let title: String
+    let rootPath: String
+    let query: String
+    let options: WorkspaceSearchOptions
+    let scopeDisplayName: String
+    let isTruncated: Bool
+    let matches: [SearchMatch]
+    let groupedResults: [SearchResultFileGroup]
+    let totalOccurrenceCount: Int
+    let createdAt: Date
+    var lastValidationWarning: String? = nil
+    var lastValidationMatchID: UUID? = nil
+}
+
+enum PinnedSearchValidationResult: Equatable, Sendable {
+    case valid(column: Int, matchLength: Int?)
+    case movedOrModified(reason: String, fallbackLine: Int)
+    case fileMissing(reason: String)
+    case unreadable(reason: String)
+}
+
+enum WorkspaceSearchCopyHelper {
+    /// Extracts the exact raw full line at `lineNumber` (1-based) from `text` without trimming or truncation.
+    static func lineText(at lineNumber: Int, in text: String) -> String? {
+        guard lineNumber > 0 else { return nil }
+        var found: String?
+        WorkspaceSearchEngine.enumerateLinesUTF16(in: text) { span, stop in
+            if span.lineNumber == lineNumber {
+                found = span.text
+                stop = true
+            }
+        }
+        return found
+    }
+
+    /// Resolves the full unmodified line text for a `SearchMatch`.
+    /// Prefers `verification.rawLineText`, then live open buffer / disk file, never using cropped UI preview text.
+    static func resolveFullLineText(
+        for match: SearchMatch,
+        openBuffers: [String: String]
+    ) -> String? {
+        if let raw = match.verification?.rawLineText {
+            return raw
+        }
+        let stdPath = match.url.standardized.path
+        if let buffer = openBuffers[stdPath] {
+            return lineText(at: match.lineNumber, in: buffer)
+        }
+        let target = match.url.resolvingSymlinksInPath()
+        if FileManager.default.fileExists(atPath: target.path),
+           WorkspaceState.isWithinEditableFileSizeLimit(target),
+           let data = try? Data(contentsOf: target),
+           let decoded = SafeTextFileIO.decode(data, mode: .allowLatin1Fallback) {
+            return lineText(at: match.lineNumber, in: decoded.text)
+        }
+        return nil
+    }
+
+    /// Returns unique full matching lines ordered by file path and line number.
+    /// Multiple hits on the same `(file, lineNumber)` are deduplicated to one line.
+    static func orderedUniqueFullLines(
+        from matches: [SearchMatch],
+        openBuffers: [String: String] = [:]
+    ) -> [String] {
+        guard !matches.isEmpty else { return [] }
+        let sorted = matches.sorted { lhs, rhs in
+            if lhs.relativePath != rhs.relativePath {
+                return lhs.relativePath < rhs.relativePath
+            }
+            let lhsPath = lhs.url.standardized.path
+            let rhsPath = rhs.url.standardized.path
+            if lhsPath != rhsPath {
+                return lhsPath < rhsPath
+            }
+            if lhs.lineNumber != rhs.lineNumber {
+                return lhs.lineNumber < rhs.lineNumber
+            }
+            return lhs.column < rhs.column
+        }
+        var seen = Set<String>()
+        var lines: [String] = []
+        lines.reserveCapacity(sorted.count)
+        for match in sorted {
+            let dedupeKey = "\(match.url.standardized.path)#\(match.lineNumber)"
+            guard seen.insert(dedupeKey).inserted else { continue }
+            if let full = resolveFullLineText(for: match, openBuffers: openBuffers) {
+                lines.append(full)
+            }
+        }
+        return lines
+    }
+
+    static func formattedMatchingLines(
+        from matches: [SearchMatch],
+        openBuffers: [String: String] = [:]
+    ) -> String {
+        orderedUniqueFullLines(from: matches, openBuffers: openBuffers).joined(separator: "\n")
+    }
+}
+
+enum PinnedSearchValidator {
+    @MainActor
+    static func validate(
+        match: SearchMatch,
+        in currentContent: String,
+        query: String,
+        options: WorkspaceSearchOptions
+    ) -> PinnedSearchValidationResult {
+        var targetLineText: String? = nil
+        var lineCount = 0
+        WorkspaceSearchEngine.enumerateLinesUTF16(in: currentContent) { span, stop in
+            lineCount = span.lineNumber
+            if span.lineNumber == match.lineNumber {
+                targetLineText = span.text
+                stop = true
+            }
+        }
+        guard let currentLine = targetLineText else {
+            return .movedOrModified(
+                reason: L10n("search.pinned.lineMissing", match.lineNumber),
+                fallbackLine: max(1, lineCount)
+            )
+        }
+        let regex = try? WorkspaceSearchEngine.buildRegex(query: query, options: options)
+        let currentRanges: [NSRange] = regex.map {
+            $0.matches(in: currentLine, range: NSRange(location: 0, length: (currentLine as NSString).length)).map(\.range)
+        } ?? []
+
+        if let verification = match.verification {
+            guard DocumentPolicy.identical(currentLine, verification.rawLineText) else {
+                return .movedOrModified(
+                    reason: L10n("search.pinned.fileChanged", match.url.lastPathComponent),
+                    fallbackLine: match.lineNumber
+                )
+            }
+            if regex != nil {
+                if !currentRanges.isEmpty {
+                    let first = currentRanges[0]
+                    return .valid(column: first.location + 1, matchLength: first.length > 0 ? first.length : nil)
+                }
+                return .movedOrModified(
+                    reason: L10n("search.pinned.fileChanged", match.url.lastPathComponent),
+                    fallbackLine: match.lineNumber
+                )
+            }
+            let len = (match.previewMatchRange?.length ?? 0) > 0 ? match.previewMatchRange?.length : nil
+            return .valid(column: match.column, matchLength: len)
+        }
+
+        if let first = currentRanges.first {
+            return .valid(column: first.location + 1, matchLength: first.length > 0 ? first.length : nil)
+        }
+        return .movedOrModified(
+            reason: L10n("search.pinned.fileChanged", match.url.lastPathComponent),
+            fallbackLine: match.lineNumber
+        )
+    }
+}
+
+extension WorkspaceState {
+    private func searchScopeDisplayName(for scope: WorkspaceSearchScope) -> String {
+        switch scope {
+        case .workspace:
+            return L10n("search.scope.workspace")
+        case .openFiles:
+            return L10n("search.scope.openFiles")
+        case .folder(let url):
+            return url.lastPathComponent
+        }
+    }
+
+    @discardableResult
+    func pinCurrentSearchResults() -> PinnedSearchResultSession? {
+        guard !isSearching, !searchResults.isEmpty else { return nil }
+        let completed = searchState.lastCompletedSearch
+        let query = completed?.query ?? searchQuery
+        guard !query.isEmpty else { return nil }
+        let options = completed?.options ?? currentSearchOptions
+        let isTruncated = completed?.isTruncated ?? searchState.isResultTruncated
+        let rootPath = completed?.rootPath ?? rootURL.standardized.path
+        let matchesSnapshot = searchResults
+        let groupsSnapshot = searchState.groupedResults
+        let totalOccurrences = searchState.totalOccurrenceCount
+        let id = UUID()
+        let key = EditorTab.pinnedSearchKeyPrefix + id.uuidString
+        let shortQuery = query.count > 24 ? String(query.prefix(24)) + "…" : query
+        let title = L10n("search.pinned.tabTitleFormat", shortQuery)
+        let session = PinnedSearchResultSession(
+            id: id,
+            key: key,
+            title: title,
+            rootPath: rootPath,
+            query: query,
+            options: options,
+            scopeDisplayName: searchScopeDisplayName(for: options.scope),
+            isTruncated: isTruncated,
+            matches: matchesSnapshot,
+            groupedResults: groupsSnapshot,
+            totalOccurrenceCount: totalOccurrences,
+            createdAt: Date()
+        )
+        searchState.pinnedSessionsByKey[key] = session
+
+        let targetPane: EditorPane = (isSplitEditorActive && focusedEditorPane == .secondary) ? .secondary : .primary
+        let leavingTabID = focusedTabID
+        let tab = EditorTab(
+            id: UUID(),
+            url: nil,
+            virtualKey: key,
+            title: title,
+            content: "",
+            savedContent: "",
+            language: .plainText
+        )
+        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: tab.id)
+        openTabs.append(tab)
+        if targetPane == .secondary {
+            secondaryTabID = tab.id
+            focusedEditorPane = .secondary
+        } else {
+            activeTabID = tab.id
+            focusedEditorPane = .primary
+        }
+        syncFindStateAfterTabOrFocusChange()
+        statusMessage = L10n("search.pinned.createdFormat", matchesSnapshot.count)
+        return session
+    }
+
+    private func openBuffersMap() -> [String: String] {
+        var map: [String: String] = [:]
+        for tab in openTabs where tab.virtualKey == nil {
+            if let path = tab.url?.standardized.path {
+                map[path] = tab.content
+            }
+        }
+        return map
+    }
+
+    @discardableResult
+    func copyAllMatchingLines(from matches: [SearchMatch]) -> Int {
+        let lines = WorkspaceSearchCopyHelper.orderedUniqueFullLines(
+            from: matches,
+            openBuffers: openBuffersMap()
+        )
+        guard !lines.isEmpty else {
+            statusMessage = L10n("search.copyAllLines.empty")
+            return 0
+        }
+        let payload = lines.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(payload, forType: .string)
+        statusMessage = L10n("search.copyAllLines.copiedFormat", lines.count)
+        return lines.count
+    }
+
+    @discardableResult
+    func copyAllMatchingLinesFromCurrentSearch() -> Int {
+        copyAllMatchingLines(from: searchResults)
+    }
+
+    @discardableResult
+    func copyAllMatchingLinesFromPinnedSession(key: String) -> Int {
+        guard let session = searchState.pinnedSessionsByKey[key] else { return 0 }
+        return copyAllMatchingLines(from: session.matches)
+    }
+
+    func copyFullSearchMatchLine(_ match: SearchMatch) {
+        guard let line = WorkspaceSearchCopyHelper.resolveFullLineText(
+            for: match,
+            openBuffers: openBuffersMap()
+        ) else {
+            statusMessage = L10n("search.copyAllLines.empty")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(line, forType: .string)
+        statusMessage = L10n("search.copyAllLines.copiedFormat", 1)
+    }
+
+    @discardableResult
+    func openPinnedSearchMatch(
+        _ match: SearchMatch,
+        inSessionKey key: String,
+        inSideSplit: Bool
+    ) -> PinnedSearchValidationResult {
+        guard var session = searchState.pinnedSessionsByKey[key] else {
+            return .fileMissing(reason: L10n("search.pinned.fileDeleted"))
+        }
+
+        let currentContent: String
+        if let tabIdx = editableTabIndex(for: match.url) {
+            currentContent = openTabs[tabIdx].content
+        } else {
+            let target = match.url.resolvingSymlinksInPath()
+            guard FileManager.default.fileExists(atPath: match.url.standardized.path)
+                    || FileManager.default.fileExists(atPath: target.path) else {
+                let reason = L10n("search.pinned.fileDeleted")
+                session.lastValidationWarning = reason
+                session.lastValidationMatchID = match.id
+                searchState.pinnedSessionsByKey[key] = session
+                statusMessage = reason
+                return .fileMissing(reason: reason)
+            }
+            guard Self.isWithinEditableFileSizeLimit(target),
+                  let data = try? Data(contentsOf: target),
+                  let decoded = SafeTextFileIO.decode(data, mode: .allowLatin1Fallback) else {
+                let reason = L10n("search.pinned.fileUnreadable")
+                session.lastValidationWarning = reason
+                session.lastValidationMatchID = match.id
+                searchState.pinnedSessionsByKey[key] = session
+                statusMessage = reason
+                return .unreadable(reason: reason)
+            }
+            currentContent = decoded.text
+        }
+
+        let validation = PinnedSearchValidator.validate(
+            match: match,
+            in: currentContent,
+            query: session.query,
+            options: session.options
+        )
+        switch validation {
+        case .valid(let column, let matchLength):
+            session.lastValidationWarning = nil
+            session.lastValidationMatchID = nil
+            searchState.pinnedSessionsByKey[key] = session
+            openFile(
+                url: match.url,
+                atLine: match.lineNumber,
+                atColumn: column,
+                matchLength: matchLength,
+                recordHistory: true,
+                targetPane: inSideSplit ? .secondary : nil
+            )
+        case .movedOrModified(let reason, let fallbackLine):
+            session.lastValidationWarning = reason
+            session.lastValidationMatchID = match.id
+            searchState.pinnedSessionsByKey[key] = session
+            statusMessage = reason
+            openFile(
+                url: match.url,
+                atLine: fallbackLine,
+                atColumn: 1,
+                matchLength: nil,
+                recordHistory: true,
+                targetPane: inSideSplit ? .secondary : nil
+            )
+        case .fileMissing(let reason), .unreadable(let reason):
+            session.lastValidationWarning = reason
+            session.lastValidationMatchID = match.id
+            searchState.pinnedSessionsByKey[key] = session
+            statusMessage = reason
+        }
+        return validation
+    }
+
+    func rerunPinnedSearchInSidebar(key: String) {
+        guard let session = searchState.pinnedSessionsByKey[key] else { return }
+        searchState.searchQuery = session.query
+        searchState.searchCaseSensitive = session.options.caseSensitive
+        searchState.searchWholeWord = session.options.wholeWord
+        searchState.searchUseRegex = session.options.useRegex
+        searchState.searchIncludeGlob = session.options.includeGlob
+        searchState.searchExcludeGlob = session.options.excludeGlob
+        searchState.respectGitIgnore = session.options.respectGitIgnore
+        searchState.includeHidden = session.options.includeHidden
+        searchState.includeExcluded = session.options.includeExcluded
+        searchState.searchScope = session.options.scope
+        onEnsureSidebarModeAction?(.search)
+        performGlobalSearch(debounceMs: 0)
+    }
+}
