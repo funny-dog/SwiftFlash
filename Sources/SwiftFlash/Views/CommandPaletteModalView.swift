@@ -24,6 +24,16 @@ struct CommandPaletteModalView: View {
 
     private var allCommands: [PaletteCommand] {
         var commands: [PaletteCommand] = [
+            PaletteCommand(id: "git.timeline.open", title: L10n("git.timeline.open"), category: "Git", shortcut: "",
+                           icon: "clock.arrow.circlepath", keywords: "git history graph log") { workspace.openGitHistory() },
+            PaletteCommand(id: "git.timeline.selection", title: L10n("git.timeline.selection"), category: "Git", shortcut: "",
+                           icon: "text.line.first.and.arrowtriangle.forward", keywords: "git log selection lines") {
+                workspace.openSelectionHistory()
+            },
+            PaletteCommand(id: "git.timeline.blame", title: L10n(workspace.showsLineBlame ? "git.timeline.hideBlame" : "git.timeline.showBlame"),
+                           category: "Git", shortcut: "", icon: "person.text.rectangle", keywords: "git blame author") {
+                workspace.showsLineBlame.toggle()
+            },
             PaletteCommand(id: "explorer.newFile", title: L10n("explorer.context.newFile"), category: "File", shortcut: "", icon: "doc.badge.plus", keywords: "new file create explorer") {
                 guard workspace.hasWorkspaceOpen else { return }
                 let targetDir = workspace.explorerSelection.first.map {

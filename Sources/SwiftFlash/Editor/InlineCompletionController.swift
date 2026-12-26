@@ -89,6 +89,7 @@ final class InlineCompletionController {
     }
 
     var isShowingSuggestion: Bool { suggestion != nil && !ghostView.isHidden }
+    var onVisibilityChange: (() -> Void)?
 
     func reattachIfNeeded() {
         guard let textView, ghostView.superview !== textView else { return }
@@ -104,8 +105,10 @@ final class InlineCompletionController {
         requestTask?.cancel()
         requestTask = nil
         generation &+= 1
+        let wasShowing = isShowingSuggestion
         suggestion = nil
         ghostView.isHidden = true
+        if wasShowing { onVisibilityChange?() }
     }
 
     /// Called after the user edited text. Schedules a new suggestion request.
@@ -271,5 +274,6 @@ final class InlineCompletionController {
         ghostView.isHidden = false
         ghostView.needsDisplay = true
         suggestion = text
+        onVisibilityChange?()
     }
 }

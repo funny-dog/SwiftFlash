@@ -28,6 +28,7 @@
 - 🕘 **本地文件历史** —— 右键文件标签页或在命令面板中选择「本地文件历史」，可比较、恢复和撤销。首次编辑保留原文，普通编辑每 10 分钟最多记录一次，空闲时不记录。快照在本机以明文保存，跳过常见敏感路径与超过 5 MiB 的文件，每个路径最多 20 版，保留 30 天，总量上限 200 MiB。
 - 🗂 **多项目、Worktree 与分支切换** —— 顶部栏一键切换最近项目（`⌃⌘O`）、Git Worktree（`⌘⇧W`）与分支（`⌘⇧B`）。
 - 🔀 **内置 Git 面板与 Diff 视图** —— 查看变更（已暂存 / 未暂存 / 未跟踪）、行内 Gutter Diff 标记与 Hunk 暂存/撤销、提交历史、按领先/落后状态动态切换的远程操作按钮，以及多服务商 AI 提交信息生成（API Key 安全存储于 macOS Keychain）。
+- **Git 历史与行归属** —— 在 Git 侧栏的「历史」中点击「在编辑区打开 Git 历史」，按提交说明、哈希、作者或仓库相对路径筛选。右键代码可开启「显示当前行 Git 归属」（默认关闭），选中代码后可「查看选区 Git 历史」。未保存选区无法可靠对应到 HEAD 时，可改看文件 Git 历史。
 - 📝 **原生 Markdown 实时预览** —— 支持 `⌘⇧V` 侧边/全屏实时预览，原生解析标题、表格、代码块高亮、任务列表与安全本地/HTTPS 图片。
 - 🔍 **快速打开与全局搜索替换** —— `⌘P` 模糊定位工作区文件、`⌘T` 工作区符号跳转，`⌘⇧F` 支持流式 ripgrep 搜索、大小写/全词/正则/通配符过滤。批量替换可按文件和匹配项预览、勾选，取消后保留已完成的修改。
 - 💻 **原生 PTY 多标签终端、任务与脚本运行** —— `⌘J` 呼出完整交互式 PTY 终端（支持多标签页 `⌃⇧\``、`⌘` 点击路径跳转与 TUI 程序），`⌘R` / `⌘U` 一键运行与测试项目，并支持零运行时 User Scripts 菜单。
@@ -96,6 +97,7 @@ bash scripts/install-local.sh
 - 🕘 **Local File History** — Use the tab context menu or Command Palette to compare and restore versions. You can undo a restore. The first edit captures the original text. Ordinary edits trigger at most one snapshot every 10 minutes, with none during idle time. Snapshots are stored locally in plain text. Common sensitive paths and files over 5 MiB are skipped. History keeps up to 20 versions per path for 30 days, capped at 200 MiB overall.
 - 🗂 **Project, Worktree & Branch Switchers** — Quickly jump between projects (`⌃⌘O`), Git worktrees (`⌘⇧W`), and branches (`⌘⇧B`) from the titlebar.
 - 🔀 **Integrated Git Panel & Diff Viewer** — Inspect staged/unstaged/untracked changes, inline gutter diff bars with hunk stage/revert, commit history, dynamic ahead/behind remote actions, and multi-provider AI commit message generation with macOS Keychain storage.
+- **Git History and Line Blame** — Choose Open Git History in Editor from the Git sidebar’s History panel. Filter by message, hash, author or repository-relative path. Right-click code to enable Show Current Line Blame (off by default) or select text and choose Show Git History for Selection. If unsaved lines cannot be mapped reliably to HEAD, open the file’s Git history instead.
 - 📝 **Native Markdown Live Preview** — Zero-dependency split or full-pane live preview with headings, tables, syntax-highlighted code blocks, task lists, and safe local/HTTPS image loading.
 - 🔍 **Quick Open & Workspace Search/Replace** — Fuzzy file navigation (`⌘P`), workspace symbol search (`⌘T`), and streaming ripgrep search/replace (`⌘⇧F`) with regex, whole word, case sensitivity, and glob filters. Preview and select individual files or matches before replacing. Cancelling leaves completed edits in place.
 - 💻 **Real PTY Multi-Tab Terminal, Tasks & User Scripts** — Full interactive PTY shell tabs (`⌘J` / `⌃⇧\``) with `⌘`-click path navigation, one-click project run & test (`⌘R` / `⌘U`), and zero-runtime User Scripts.

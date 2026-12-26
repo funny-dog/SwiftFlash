@@ -294,6 +294,9 @@ final class WorkspaceState: ObservableObject {
 
     // Git Worktree & Branch State
     @Published var isGitRepository: Bool = false
+    @Published var showsLineBlame = false {
+        didSet { userDefaults.set(showsLineBlame, forKey: "swiftflash.showsLineBlame") }
+    }
     @Published var gitBranch: String = "no-git"
     @Published var currentWorktreeName: String = "main"
     @Published var gitWorktrees: [GitWorktreeItem] = []
@@ -720,6 +723,7 @@ final class WorkspaceState: ObservableObject {
         bookmarksStorageDirectory: URL? = nil
     ) {
         self.userDefaults = userDefaults
+        self.showsLineBlame = userDefaults.bool(forKey: "swiftflash.showsLineBlame")
         self.isSidebarOutlineExpanded = userDefaults.bool(forKey: Self.sidebarOutlineExpandedDefaultsKey)
         self.fileHistory = userDefaults === UserDefaults.standard ? .shared : nil
         if let fileTagsStorageDirectory {
@@ -2632,10 +2636,10 @@ final class WorkspaceState: ObservableObject {
         closeTabs(onLeft: false, of: id)
     }
 
-    func selectTab(id: UUID, in pane: EditorPane? = nil) {
+    func selectTab(id: UUID, in pane: EditorPane? = nil, autoSaveLeaving: Bool = true) {
         let targetPane = pane ?? (isSplitEditorActive ? focusedEditorPane : .primary)
         let leavingTabID = focusedTabID
-        autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: id)
+        if autoSaveLeaving { autoSaveTabIfLeavingOnFocusChange(from: leavingTabID, to: id) }
         if targetPane == .secondary && isSplitEditorActive {
             if secondaryTabID != id {
                 recordCurrentNavigationLocation()

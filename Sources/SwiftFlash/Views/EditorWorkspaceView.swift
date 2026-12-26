@@ -36,7 +36,7 @@ struct EditorWorkspaceView: View {
 
             if workspace.activeTab != nil {
                 if (findState.isFindBarVisible || findState.isGoToLineVisible),
-                   !(workspace.focusedTab?.isTerminalToolTab == true) {
+                   !(workspace.focusedTab?.isTerminalToolTab == true), workspace.focusedTab?.gitHistoryScope == nil {
                     EditorFindBarView(workspace: workspace, findState: findState)
                         .layoutPriority(1)
                 }
@@ -636,7 +636,12 @@ struct EditorWorkspaceView: View {
             }
 
             if let tab {
-                if tab.isTerminalToolTab {
+                if let scope = tab.gitHistoryScope {
+                    GitHistoryView(workspace: workspace, scope: scope)
+                        .id(tab.id)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                } else if tab.isTerminalToolTab {
                     if let manager = workspace.terminalManagerRef {
                         IntegratedTerminalView(workspace: workspace, manager: manager, isHostedInEditor: true)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)

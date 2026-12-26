@@ -437,6 +437,7 @@ struct EditorTab: Identifiable, Equatable {
     static let markdownPreviewKeyPrefix = "md-preview:"
     static let pinnedSearchKeyPrefix = "pinned-search:"
     static let terminalToolKey = "tool:terminal"
+    var gitHistoryScope: GitHistoryScope?
 
     let id: UUID
     var url: URL?
@@ -600,6 +601,7 @@ struct EditorTab: Identifiable, Equatable {
         lhs.id == rhs.id
             && lhs.url == rhs.url
             && lhs.virtualKey == rhs.virtualKey
+            && lhs.gitHistoryScope == rhs.gitHistoryScope
             && lhs.title == rhs.title
             && lhs.isPinned == rhs.isPinned
             && lhs.isPreview == rhs.isPreview

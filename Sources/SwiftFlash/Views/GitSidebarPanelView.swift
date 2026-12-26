@@ -390,6 +390,15 @@ struct ZedGitPanelView: View {
                 Spacer()
 
                 Button {
+                    workspace.openGitHistory()
+                } label: {
+                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                }
+                .buttonStyle(.plain)
+                .help(L10n("git.timeline.open"))
+                .accessibilityLabel(L10n("git.timeline.open"))
+
+                Button {
                     workspace.toggleHistoryCurrentFileFilter()
                 } label: {
                     HStack(spacing: 3) {

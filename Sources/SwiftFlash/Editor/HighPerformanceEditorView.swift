@@ -557,6 +557,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var detectedSwiftTests: [SwiftTestTargetDescriptor] = []
     private var gitDiffHunks: [GitDiffHunk] = []
     private var gitDiffTask: Task<Void, Never>?
+    private let lineBlame = GitLineBlameButton()
     private var pendingIncrementalChange: LSPContentChangeEvent?
     private var pendingBookmarkEdit: (fileURL: URL, oldText: String, range: NSRange?, isFallbackDiff: Bool)?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
@@ -674,6 +675,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     func teardown() {
         isTornDown = true
+        lineBlame.reset()
         highlightTask?.cancel()
         checkpointConvergenceTask?.cancel()
         completionTask?.cancel()
@@ -877,12 +879,30 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     private func setupObservers() {
+        lineBlame.editor = self
+        inlineCompletion.onVisibilityChange = { [weak self] in self?.lineBlame.reposition() }
         textView.extraContextMenuEntries = { [weak self] in
             guard let self, let workspace = self.workspace,
-                  AIAssistantSettings.shared.chatEnabled,
-                  self.displayedTab?.virtualKey == nil else { return [] }
+                  let tab = self.displayedTab, tab.virtualKey == nil else { return [] }
             var entries: [FlashTextView.ContextMenuEntry] = []
             let hasSelection = (self.textView.selectionManager.textSelections.first?.range.length ?? 0) > 0
+            if tab.url != nil {
+                if let range = self.textView.selectionManager.textSelections.first?.range, range.length > 0 {
+                    entries.append(.init(title: L10n("git.timeline.selection")) { [weak self] in
+                        guard let self, self.currentTabID == tab.id else { return }
+                        self.workspace?.openSelectionHistory(tab: tab, range: range, pane: self.pane)
+                    })
+                }
+                entries.append(.init(title: L10n(workspace.showsLineBlame ? "git.timeline.hideBlame" : "git.timeline.showBlame")) { [weak workspace] in
+                    workspace?.showsLineBlame.toggle()
+                })
+                if let id = self.lineBlame.commitID {
+                    entries.append(.init(title: L10n("git.timeline.openCommit") + " " + id.prefix(8)) { [weak workspace] in
+                        workspace?.openGitHistory(.commit(id))
+                    })
+                }
+            }
+            guard AIAssistantSettings.shared.chatEnabled else { return entries }
             if hasSelection {
                 entries.append(.init(title: L10n("ai.palette.inlineChat")) { [weak self] in
                     self?.openInlineAI(intent: .ask, initialPrompt: nil, autoSend: false)
@@ -944,6 +964,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     self.workspace?.updateTabScroll(tabID: tabID, y: self.scrollView.documentVisibleRect.origin.y)
                 }
                 self.updateHorizontalScrollIndicator()
+                self.lineBlame.reposition()
                 self.broadcastMarkdownScrollIfNeeded()
                 self.scheduleViewportHighlight(debounceMs: 12)
                 if self.workspace?.findState.isFindBarVisible == true {
@@ -1449,7 +1470,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scheduleViewportHighlight(debounceMs: 0)
     }
 
-    private var displayedTab: EditorTab? {
+    var displayedTab: EditorTab? {
         guard let workspace, let currentTabID else { return nil }
         return workspace.openTabs.first { $0.id == currentTabID }
     }
@@ -1548,6 +1569,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func syncWithTab(_ tab: EditorTab?) {
+        defer { lineBlame.update() }
         guard let tab else {
             if let oldID = currentTabID, let existingUndo = textView._undoManager {
                 tabUndoManagers[oldID] = existingUndo
@@ -2350,6 +2372,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 workspace?.updateActiveTabContent(textView.string)
             }
             gutterView.needsDisplay = true
+            lineBlame.update()
             invalidateHighlightCache(fromUTF16Offset: range.location)
             scheduleFoldableRangesRecompute(debounceMs: 180)
             scheduleViewportHighlight(debounceMs: 18)
@@ -2403,6 +2426,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     // MARK: - Cursor Position (O(log N) via B-Tree LineStorage)
 
     private func updateCursorStatus() {
+        defer { lineBlame.update() }
         gutterView.updateSelection()
         guides.needsDisplay = true
         let sel = textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
