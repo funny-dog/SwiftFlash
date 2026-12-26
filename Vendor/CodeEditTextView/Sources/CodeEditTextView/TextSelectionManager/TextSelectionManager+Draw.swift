@@ -50,8 +50,9 @@ extension TextSelectionManager {
         highlightedLines.insert(linePosition.data.id)
         context.saveGState()
 
-        let startX: CGFloat = selectedLineBorderColor != nil ? max(rect.minX, 0) : max(rect.minX, edgeInsets.left)
-        let endX: CGFloat = selectedLineBorderColor != nil
+        let fullWidth = fullWidthSelectedLineHighlight || selectedLineBorderColor != nil
+        let startX: CGFloat = fullWidth ? max(rect.minX, 0) : max(rect.minX, edgeInsets.left)
+        let endX: CGFloat = fullWidth
             ? min(rect.maxX, textView?.frame.width ?? rect.maxX)
             : min(rect.maxX, (textView?.frame.width ?? rect.maxX) - edgeInsets.right)
 

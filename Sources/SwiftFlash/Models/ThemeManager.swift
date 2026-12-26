@@ -296,7 +296,7 @@ extension ThemePalette {
                 typeNameHex: 0xE5C07B,
                 functionHex: 0x61AFEF,
                 stringHex: 0x98C379,
-                commentHex: 0x5C6370,
+                commentHex: 0x858E9E,
                 numberHex: 0xD19A66,
                 attributeHex: 0xE06C75,
                 operatorHex: 0x56B6C2
@@ -359,10 +359,10 @@ extension ThemePalette {
                 gutterTextHex: 0x9D9D9F,
                 gutterActiveTextHex: 0x383A42,
                 keywordHex: 0xA626A4,
-                typeNameHex: 0xC18401,
+                typeNameHex: 0x986500,
                 functionHex: 0x4078F2,
-                stringHex: 0x50A14F,
-                commentHex: 0xA0A1A7,
+                stringHex: 0x357D38,
+                commentHex: 0x707680,
                 numberHex: 0x986801,
                 attributeHex: 0xE45649,
                 operatorHex: 0x0184BC
@@ -791,6 +791,62 @@ struct ResolvedThemeColors {
     }
 }
 
+enum EditorFontWeight: String, CaseIterable, Identifiable, Sendable {
+    case light = "light"
+    case regular = "regular"
+    case medium = "medium"
+
+    var id: String { rawValue }
+
+    var nsWeight: NSFont.Weight {
+        switch self {
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        }
+    }
+
+    var swiftUIWeight: Font.Weight {
+        switch self {
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        }
+    }
+
+    var numericValue: Int {
+        switch self {
+        case .light: return 300
+        case .regular: return 400
+        case .medium: return 500
+        }
+    }
+}
+
+enum EditorLineHeightPreset: String, CaseIterable, Identifiable, Sendable {
+    case standard = "standard"
+    case comfortable = "comfortable"
+    case relaxed = "relaxed"
+
+    var id: String { rawValue }
+
+    /// Matches Zed's `buffer_line_height` design:
+    /// - Standard (~1.35): crisp, denser code layout that still fits CJK cleanly
+    /// - Comfortable (1.618): Zed's default golden-ratio reading rhythm
+    /// - Relaxed (1.80): airy spacing for long reading sessions
+    var multiplier: CGFloat {
+        switch self {
+        case .standard: return 1.35
+        case .comfortable: return 1.618
+        case .relaxed: return 1.80
+        }
+    }
+
+    static func matching(multiplier: CGFloat, tolerance: CGFloat = 0.025) -> EditorLineHeightPreset? {
+        allCases.first { abs($0.multiplier - multiplier) <= tolerance }
+    }
+}
+
 // MARK: - Theme & Font Manager
 
 @MainActor
@@ -798,7 +854,12 @@ final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
     static let defaultEditorSize: CGFloat = 14
     static let defaultTerminalSize: CGFloat = 13
-    static let defaultLineHeight: CGFloat = 1.38
+    /// Zed's default golden-ratio comfortable line height (relative to font point size).
+    static let defaultLineHeight: CGFloat = EditorLineHeightPreset.comfortable.multiplier
+    static let minLineHeightMultiplier: CGFloat = 1.15
+    static let maxLineHeightMultiplier: CGFloat = 2.20
+    private static let legacyDefaultLineHeight: CGFloat = 1.38
+    private static let currentLineHeightMetricsVersion = 2
 
     static let editorialSansDisplayName = "Editorial Sans"
     private static let legacyEditorialSansDisplayName = "Claude Sans"
@@ -810,10 +871,14 @@ final class ThemeManager: ObservableObject {
         static let appearanceMode = "swiftflash.appearanceMode"
         static let activeThemePluginID = "swiftflash.activeThemePluginID"
         static let editorFontFamily = "swiftflash.editorFontFamily"
+        static let editorFontWeight = "swiftflash.editorFontWeight"
+        static let enableFontLigatures = "swiftflash.enableFontLigatures"
+        static let italicComments = "swiftflash.italicComments"
         static let uiFontFamily = "swiftflash.uiFontFamily"
         static let editorFontSize = "swiftflash.editorFontSize"
         static let terminalFontSize = "swiftflash.terminalFontSize"
         static let lineHeightMultiplier = "swiftflash.lineHeightMultiplier"
+        static let lineHeightMetricsVersion = "swiftflash.lineHeightMetricsVersion"
         static let uiFontSize = "swiftflash.uiFontSize"
         static let aiChatFontFamily = "swiftflash.aiChatFontFamily"
         static let aiChatFontSize = "swiftflash.aiChatFontSize"
@@ -827,17 +892,21 @@ final class ThemeManager: ObservableObject {
     }
 
     private static let preferredFontOrder = [
+        "Lilex",
+        "Zed Mono",
         "JetBrains Mono",
         "SF Mono",
-        "System Monospace",
+        "Berkeley Mono",
+        "Maple Mono",
         "Fira Code",
         "Cascadia Code",
+        "IBM Plex Mono",
         "Iosevka",
         "Hack",
         "Menlo",
         "Monaco",
-        "Courier New",
-        editorialSansDisplayName
+        "System Monospace",
+        "Courier New"
     ]
 
     private static let preferredUIFontOrder = [
@@ -851,6 +920,14 @@ final class ThemeManager: ObservableObject {
     private static func registerLocalExtraFonts() {
         guard !hasRegisteredLocalExtraFonts else { return }
         hasRegisteredLocalExtraFonts = true
+
+        // Register the bundled faces for this process only. Respect installed versions.
+        for face in ["Lilex-Regular", "Lilex-Italic"] {
+            if NSFont(name: face, size: 14) == nil,
+               let url = Bundle.module.url(forResource: face, withExtension: "ttf") {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+        }
 
         var candidateDirs: [URL] = []
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
@@ -953,6 +1030,24 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var editorFontWeight: EditorFontWeight {
+        didSet {
+            UserDefaults.standard.set(editorFontWeight.rawValue, forKey: Keys.editorFontWeight)
+        }
+    }
+
+    @Published var enableFontLigatures: Bool {
+        didSet {
+            UserDefaults.standard.set(enableFontLigatures, forKey: Keys.enableFontLigatures)
+        }
+    }
+
+    @Published var italicComments: Bool {
+        didSet {
+            UserDefaults.standard.set(italicComments, forKey: Keys.italicComments)
+        }
+    }
+
     @Published var uiFontFamily: String {
         didSet {
             UserDefaults.standard.set(uiFontFamily, forKey: Keys.uiFontFamily)
@@ -983,7 +1078,7 @@ final class ThemeManager: ObservableObject {
 
     @Published var lineHeightMultiplier: CGFloat {
         didSet {
-            let clamped = min(max(lineHeightMultiplier, 1.1), 1.8)
+            let clamped = min(max(lineHeightMultiplier, Self.minLineHeightMultiplier), Self.maxLineHeightMultiplier)
             if clamped != lineHeightMultiplier {
                 lineHeightMultiplier = clamped
                 return
@@ -1077,8 +1172,7 @@ final class ThemeManager: ObservableObject {
 
     private(set) var resolvedColors: ResolvedThemeColors
 
-    /// Lazily enumerates preferred fonts (including Editorial Sans if available locally),
-    /// fixed-pitch system fonts, and remaining installed font families.
+    /// Keep code fonts first in the shortcuts, but retain proportional fonts in the picker.
     lazy var availableMonospacedFonts: [String] = {
         let fontManager = NSFontManager.shared
         var fontList: [String] = []
@@ -1102,7 +1196,10 @@ final class ThemeManager: ObservableObject {
             fontList.append(family)
         }
 
-        // Remaining visible system/registered font families (including proportional fonts like Anthropic Sans)
+        if Self.isFontAvailable(Self.editorialSansDisplayName), seen.insert(Self.editorialSansDisplayName).inserted {
+            fontList.append(Self.editorialSansDisplayName)
+        }
+        // Remaining visible system/registered font families
         for family in fontManager.availableFontFamilies.sorted() where !family.hasPrefix(".") {
             if seen.insert(family).inserted {
                 fontList.append(family)
@@ -1140,16 +1237,100 @@ final class ThemeManager: ObservableObject {
         editorFont(size: editorFontSize)
     }
 
-    func editorFont(size: CGFloat) -> NSFont {
+    func editorFont(size: CGFloat, weight: EditorFontWeight? = nil, ligatures: Bool? = nil) -> NSFont {
+        let effectiveWeight = (weight ?? editorFontWeight).nsWeight
+        let effectiveLigatures = ligatures ?? enableFontLigatures
+        let base: NSFont
         if editorFontFamily == "System Monospace" || editorFontFamily == "SF Mono" {
-            return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            base = NSFont.monospacedSystemFont(ofSize: size, weight: effectiveWeight)
+        } else {
+            base = Self.resolveNSFont(family: editorFontFamily, size: size, weight: effectiveWeight)
+                ?? NSFont.monospacedSystemFont(ofSize: size, weight: effectiveWeight)
         }
-        return Self.resolveNSFont(family: editorFontFamily, size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        return Self.applyingLigatureFeature(to: base, enabled: effectiveLigatures)
+    }
+
+    /// Returns a true italic variant of the current editor font if the font family provides one.
+    /// Avoids synthetic obliquing when a font lacks a native italic face.
+    func editorItalicFont(size: CGFloat? = nil) -> NSFont? {
+        let base = editorFont(size: size ?? editorFontSize)
+        let converted = NSFontManager.shared.convert(base, toHaveTrait: .italicFontMask)
+        guard NSFontManager.shared.traits(of: converted).contains(.italicFontMask) else {
+            return nil
+        }
+        return Self.applyingLigatureFeature(to: converted, enabled: enableFontLigatures)
+    }
+
+    /// Shared typing attributes for the code editor (font, foreground color, ligatures).
+    func editorTypingAttributes(foregroundColor: NSColor? = nil) -> [NSAttributedString.Key: Any] {
+        [
+            .font: editorFont,
+            .foregroundColor: foregroundColor ?? resolvedColors.plainText,
+            .ligature: enableFontLigatures ? 1 : 0
+        ]
+    }
+
+    /// Computes the pixel-aligned uniform line height matching `TextLayoutManager.currentUniformLineMetrics()`.
+    func computedLineHeight(for font: NSFont? = nil, multiplier: CGFloat? = nil) -> CGFloat {
+        let resolvedFont = font ?? editorFont
+        let resolvedMult = multiplier ?? lineHeightMultiplier
+        let ctFont = resolvedFont as CTFont
+        let glyphHeight = CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont)
+        return max(ceil(glyphHeight + 1.0), (resolvedFont.pointSize * resolvedMult).rounded())
+    }
+
+    /// Resolves a crisp monospaced-digit font for line numbers that harmonizes with the active editor font.
+    func gutterFont(editorSize: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        let size = max(10, editorSize)
+        let candidate = editorFont(size: size, ligatures: false)
+        if candidate.isFixedPitch {
+            let base: NSFont
+            if editorFontFamily == "System Monospace" || editorFontFamily == "SF Mono" {
+                base = NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+            } else {
+                base = Self.resolveNSFont(family: editorFontFamily, size: size, weight: weight) ?? candidate
+            }
+            return Self.applyingMonospacedDigitsFeature(to: base)
+        }
+        return NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    }
+
+    private static func applyingLigatureFeature(to font: NSFont, enabled: Bool) -> NSFont {
+        let features: [[NSFontDescriptor.FeatureKey: Int]] = [
+            [
+                .typeIdentifier: kContextualAlternatesType,
+                .selectorIdentifier: enabled ? kContextualAlternatesOnSelector : kContextualAlternatesOffSelector
+            ],
+            [
+                .typeIdentifier: kLigaturesType,
+                .selectorIdentifier: enabled ? kCommonLigaturesOnSelector : kCommonLigaturesOffSelector
+            ]
+        ]
+        let descriptor = font.fontDescriptor.addingAttributes([.featureSettings: features])
+        return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+    }
+
+    private static func applyingMonospacedDigitsFeature(to font: NSFont) -> NSFont {
+        let features: [[NSFontDescriptor.FeatureKey: Int]] = [
+            [
+                .typeIdentifier: kNumberSpacingType,
+                .selectorIdentifier: kMonospacedNumbersSelector
+            ]
+        ]
+        let descriptor = font.fontDescriptor.addingAttributes([.featureSettings: features])
+        return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+    }
+
+    static func migrateLegacyLineHeight(_ legacy: CGFloat) -> CGFloat {
+        if abs(legacy - legacyDefaultLineHeight) < 0.015 {
+            return defaultLineHeight
+        }
+        let scaled = ((legacy * 1.18) * 100.0).rounded() / 100.0
+        return min(max(scaled, minLineHeightMultiplier), maxLineHeightMultiplier)
     }
 
     func terminalFont(size: CGFloat) -> NSFont {
-        let candidate = editorFont(size: size)
+        let candidate = editorFont(size: size, weight: .regular, ligatures: false)
         if candidate.isFixedPitch {
             return candidate
         }
@@ -1157,13 +1338,7 @@ final class ThemeManager: ObservableObject {
     }
 
     func editorSwiftUIFont(size: CGFloat) -> Font {
-        if editorFontFamily == "System Monospace" || editorFontFamily == "SF Mono" {
-            return Font(NSFont.monospacedSystemFont(ofSize: size, weight: .regular))
-        }
-        if let nsFont = Self.resolveNSFont(family: editorFontFamily, size: size) {
-            return Font(nsFont)
-        }
-        return .system(size: size, design: .monospaced)
+        Font(editorFont(size: size))
     }
 
     var uiHeaderFontSize: CGFloat { max(12, uiFontSize - 1.0) }
@@ -1279,11 +1454,21 @@ final class ThemeManager: ObservableObject {
         let savedFamily = rawSavedFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedFamily
         if let savedFamily, Self.isFontAvailable(savedFamily) {
             self.editorFontFamily = savedFamily
-        } else if NSFont(name: "JetBrains Mono", size: 13) != nil {
-            self.editorFontFamily = "JetBrains Mono"
+        } else if let preferred = Self.preferredFontOrder.first(where: { Self.isFontAvailable($0) }) {
+            self.editorFontFamily = preferred
         } else {
             self.editorFontFamily = "SF Mono"
         }
+
+        if let savedWeight = defaults.string(forKey: Keys.editorFontWeight),
+           let parsedWeight = EditorFontWeight(rawValue: savedWeight) {
+            self.editorFontWeight = parsedWeight
+        } else {
+            self.editorFontWeight = .regular
+        }
+
+        self.enableFontLigatures = defaults.object(forKey: Keys.enableFontLigatures) as? Bool ?? true
+        self.italicComments = defaults.object(forKey: Keys.italicComments) as? Bool ?? true
 
         let rawSavedUIFamily = defaults.string(forKey: Keys.uiFontFamily)
         let savedUIFamily = rawSavedUIFamily == Self.legacyEditorialSansDisplayName ? Self.editorialSansDisplayName : rawSavedUIFamily
@@ -1302,7 +1487,23 @@ final class ThemeManager: ObservableObject {
         self.terminalFontSize = savedTerminalSize >= 10 && savedTerminalSize <= 24 ? CGFloat(savedTerminalSize) : Self.defaultTerminalSize
 
         let savedLineHeight = defaults.double(forKey: Keys.lineHeightMultiplier)
-        self.lineHeightMultiplier = savedLineHeight >= 1.1 && savedLineHeight <= 1.8 ? CGFloat(savedLineHeight) : Self.defaultLineHeight
+        let savedMetricsVersion = defaults.integer(forKey: Keys.lineHeightMetricsVersion)
+        if savedMetricsVersion < Self.currentLineHeightMetricsVersion {
+            let resolvedLineHeight: CGFloat
+            if savedLineHeight >= 1.1 && savedLineHeight <= 2.2 {
+                resolvedLineHeight = Self.migrateLegacyLineHeight(CGFloat(savedLineHeight))
+            } else {
+                resolvedLineHeight = Self.defaultLineHeight
+            }
+            self.lineHeightMultiplier = resolvedLineHeight
+            defaults.set(Double(resolvedLineHeight), forKey: Keys.lineHeightMultiplier)
+            defaults.set(Self.currentLineHeightMetricsVersion, forKey: Keys.lineHeightMetricsVersion)
+        } else {
+            self.lineHeightMultiplier = savedLineHeight >= Double(Self.minLineHeightMultiplier)
+                && savedLineHeight <= Double(Self.maxLineHeightMultiplier)
+                ? CGFloat(savedLineHeight)
+                : Self.defaultLineHeight
+        }
 
         let savedUIFontSize = defaults.double(forKey: Keys.uiFontSize)
         self.uiFontSize = savedUIFontSize >= 11 && savedUIFontSize <= 16 ? CGFloat(savedUIFontSize) : 13.0
@@ -1395,6 +1596,20 @@ final class ThemeManager: ObservableObject {
 
     func resetFontSize() {
         editorFontSize = Self.defaultEditorSize
+    }
+
+    func increaseLineHeight() {
+        let next = ((lineHeightMultiplier + 0.05) * 100.0).rounded() / 100.0
+        lineHeightMultiplier = min(Self.maxLineHeightMultiplier, next)
+    }
+
+    func decreaseLineHeight() {
+        let next = ((lineHeightMultiplier - 0.05) * 100.0).rounded() / 100.0
+        lineHeightMultiplier = max(Self.minLineHeightMultiplier, next)
+    }
+
+    func resetLineHeight() {
+        lineHeightMultiplier = Self.defaultLineHeight
     }
 
     func increaseTerminalFontSize() {

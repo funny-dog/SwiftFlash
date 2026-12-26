@@ -262,7 +262,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
         }
 
-        let launchURLs = Self.parseLaunchArguments(Array(CommandLine.arguments.dropFirst())) + pendingOpenURLs
+        let cliOptions = CLILaunchSupport.parse(Array(CommandLine.arguments.dropFirst()))
+        let launchURLs = cliOptions.urls + pendingOpenURLs
         pendingOpenURLs.removeAll()
 
         var initialFolder: URL?
@@ -291,8 +292,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let mainController = createWindow(
             initialURL: initialFolder,
-            restoreLastProjectIfNil: initialFolder == nil && remainingURLs.isEmpty
+            restoreLastProjectIfNil: initialFolder == nil && remainingURLs.isEmpty && !cliOptions.readStdin
         )
+        if PerformanceBenchmark.isEnabled {
+            DispatchQueue.main.async {
+                PerformanceBenchmark.markFirstFrame()
+                if PerformanceBenchmark.shouldExitAfterBench && remainingURLs.isEmpty {
+                    PerformanceBenchmark.emitReportIfNeeded()
+                    NSApp.terminate(nil)
+                }
+            }
+        }
 
         let tm = ThemeManager.shared
         themeCancellable = Publishers.CombineLatest3(
@@ -319,7 +329,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             mainController.workspace.recordRecentProject(extraDir)
         }
         if !remainingURLs.isEmpty {
+            let beforeIDs = Set(mainController.workspace.openTabs.map(\.id))
             mainController.workspace.openExternalURLs(remainingURLs)
+            if let waitPath = cliOptions.waitFilePath {
+                if let openedTab = mainController.workspace.openTabs.first(where: { !beforeIDs.contains($0.id) })
+                    ?? mainController.workspace.focusedTab {
+                    CLIWaitTracker.shared.register(waitFilePath: waitPath, for: openedTab.id)
+                } else {
+                    CLIWaitTracker.shared.registerGlobal(waitFilePath: waitPath)
+                }
+            }
+        } else if let waitPath = cliOptions.waitFilePath, !cliOptions.readStdin {
+            CLIWaitTracker.shared.registerGlobal(waitFilePath: waitPath)
+        }
+        if cliOptions.readStdin {
+            openStdinBuffer(in: mainController.workspace, stdinFilePath: cliOptions.stdinFilePath, waitFilePath: cliOptions.waitFilePath)
         }
         AutoUpdateManager.shared.startBackgroundPollingIfEligible()
     }
@@ -339,6 +363,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         ws.onOpenProjectInNewWindowRequested = { [weak self] url in
             _ = self?.createWindow(initialURL: url, restoreLastProjectIfNil: false)
+        }
+        ws.onTabClosed = { tabID in
+            CLIWaitTracker.shared.handleTabClosed(id: tabID)
         }
 
         let controller = IDEWindowController(workspace: ws, cascadeFrom: activeController?.window)
@@ -444,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        PerformanceBenchmark.emitReportIfNeeded()
         AutoUpdateManager.shared.stopBackgroundPolling()
         if let tabMonitor { NSEvent.removeMonitor(tabMonitor) }
         themeCancellable?.cancel()
@@ -458,161 +486,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             controller.shutdownWindowResources()
         }
         LocalFileHistory.shared.flush()
+        CLIWaitTracker.shared.signalAll()
         LSPManager.shared.shutdownAll()
     }
 
     nonisolated static func parseLaunchArguments(_ arguments: [String]) -> [URL] {
-        var urls: [URL] = []
-        let fm = FileManager.default
-        for arg in arguments {
-            guard !arg.isEmpty else { continue }
-            let lower = arg.lowercased()
-            if lower.hasPrefix("swiftflash://") || lower.hasPrefix("file://") {
-                if let url = URL(string: arg) {
-                    urls.append(url)
-                } else if let encoded = arg.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
-                          let url = URL(string: encoded) {
-                    urls.append(url)
-                }
-                continue
+        CLILaunchSupport.parse(arguments).urls
+    }
+
+    private func openStdinBuffer(in workspace: WorkspaceState, stdinFilePath: String?, waitFilePath: String?) {
+        Task.detached(priority: .userInitiated) {
+            let data: Data
+            if let stdinFilePath {
+                data = (try? Data(contentsOf: URL(fileURLWithPath: stdinFilePath))) ?? Data()
+                try? FileManager.default.removeItem(atPath: stdinFilePath)
+            } else {
+                data = (try? FileHandle.standardInput.readToEnd()) ?? Data()
             }
-            let fileURL = URL(fileURLWithPath: arg).standardized
-            let exists = fm.fileExists(atPath: fileURL.path)
-            if arg.hasPrefix("-") && !exists {
-                continue
-            }
-            if exists {
-                urls.append(fileURL)
-                continue
-            }
-            // Support `path/to/file.swift:42` and `path/to/file.swift:42:10` CLI syntax.
-            let resolved = WorkspaceState.resolvePathAndLineSuffix(fileURL.path)
-            if resolved.line != nil, fm.fileExists(atPath: resolved.path) {
-                var components = URLComponents()
-                components.scheme = "swiftflash"
-                components.host = "open"
-                var items = [URLQueryItem(name: "path", value: resolved.path)]
-                if let line = resolved.line {
-                    items.append(URLQueryItem(name: "line", value: String(line)))
-                }
-                if let col = resolved.column {
-                    items.append(URLQueryItem(name: "column", value: String(col)))
-                }
-                components.queryItems = items
-                if let schemeURL = components.url {
-                    urls.append(schemeURL)
+            let text = String(decoding: data, as: UTF8.self)
+            await MainActor.run {
+                let lang: CodeLanguage = (text.hasPrefix("diff --git ") || text.hasPrefix("--- ") || text.contains("\n@@ ")) ? .diff : .plainText
+                let tab = EditorTab(
+                    id: UUID(),
+                    url: nil,
+                    virtualKey: nil,
+                    title: L10n("cli.stdin.title"),
+                    content: text,
+                    savedContent: text,
+                    language: lang
+                )
+                workspace.openTabs.append(tab)
+                workspace.activeTabID = tab.id
+                workspace.focusedEditorPane = .primary
+                if let waitFilePath {
+                    CLIWaitTracker.shared.register(waitFilePath: waitFilePath, for: tab.id)
                 }
             }
         }
-        return urls
     }
 
-    // MARK: - `flash` CLI Installer
+    // MARK: - `flash` / `swiftflash` CLI Installer
 
     nonisolated static func flashCLIWrapperScript(appBundlePath: String = "/Applications/SwiftFlash.app") -> String {
-        let quotedBundle = ProjectTaskDetector.shellQuoted(appBundlePath)
-        return """
-        #!/usr/bin/env bash
-        set -euo pipefail
-
-        DEFAULT_APP_BUNDLE=\(quotedBundle)
-        APP_BUNDLE="${SWIFTFLASH_APP_BUNDLE:-$DEFAULT_APP_BUNDLE}"
-        if [ ! -d "$APP_BUNDLE" ]; then
-          APP_BUNDLE="/Applications/SwiftFlash.app"
-        fi
-        if [ ! -d "$APP_BUNDLE" ]; then
-          echo "SwiftFlash.app not found at $APP_BUNDLE" >&2
-          exit 1
-        fi
-
-        if [ "$#" -eq 0 ]; then
-          open -a "$APP_BUNDLE"
-          exit 0
-        fi
-
-        ARGS=()
-        for raw in "$@"; do
-          if [[ "$raw" == swiftflash://* ]] || [[ "$raw" == file://* ]]; then
-            ARGS+=("$raw")
-            continue
-          fi
-          base="$raw"
-          line=""
-          col=""
-          if [ ! -e "$base" ] && [[ "$raw" =~ ^(.+):([0-9]+):([0-9]+)$ ]]; then
-            if [ -e "${BASH_REMATCH[1]}" ]; then
-              base="${BASH_REMATCH[1]}"
-              line="${BASH_REMATCH[2]}"
-              col="${BASH_REMATCH[3]}"
-            fi
-          elif [ ! -e "$base" ] && [[ "$raw" =~ ^(.+):([0-9]+)$ ]]; then
-            if [ -e "${BASH_REMATCH[1]}" ]; then
-              base="${BASH_REMATCH[1]}"
-              line="${BASH_REMATCH[2]}"
-            fi
-          fi
-          abs_path="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$base")"
-          if [ -n "$line" ]; then
-            encoded="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$abs_path")"
-            if [ -n "$col" ]; then
-              ARGS+=("swiftflash://file${encoded}:${line}:${col}")
-            else
-              ARGS+=("swiftflash://file${encoded}:${line}")
-            fi
-          else
-            ARGS+=("$abs_path")
-          fi
-        done
-
-        open -a "$APP_BUNDLE" "${ARGS[@]}"
-        """
+        CLILaunchSupport.wrapperScript(appBundlePath: appBundlePath, commandName: "flash")
     }
 
     static func installFlashCLI() -> Result<String, Error> {
-        let targetPath = "/usr/local/bin/flash"
-        let bundlePath = Bundle.main.bundleURL.pathExtension == "app"
-            ? Bundle.main.bundleURL.path
-            : "/Applications/SwiftFlash.app"
-        let script = flashCLIWrapperScript(appBundlePath: bundlePath)
+        CLILaunchSupport.installCLI(commandName: "flash")
+    }
 
-        let fm = FileManager.default
-        let binDir = URL(fileURLWithPath: "/usr/local/bin", isDirectory: true)
-        if fm.isWritableFile(atPath: binDir.path) {
-            do {
-                try script.write(toFile: targetPath, atomically: true, encoding: .utf8)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetPath)
-                return .success(targetPath)
-            } catch {
-                return .failure(error)
-            }
-        }
+    static func installSwiftFlashCLI() -> Result<String, Error> {
+        CLILaunchSupport.installCLI(commandName: "swiftflash")
+    }
 
-        // Write to a temporary script and elevate with macOS standard administrator authorization prompt.
-        let tempURL = fm.temporaryDirectory.appendingPathComponent("swiftflash-cli-\(UUID().uuidString).sh")
-        do {
-            try script.write(to: tempURL, atomically: true, encoding: .utf8)
-            defer { try? fm.removeItem(at: tempURL) }
-            let shellCmd = "mkdir -p /usr/local/bin && install -m 755 \(ProjectTaskDetector.shellQuoted(tempURL.path)) /usr/local/bin/flash"
-            let escapedAppleScript = shellCmd
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            let res = ProcessRunner.run(
-                executablePath: "/usr/bin/osascript",
-                arguments: ["-e", "do shell script \"\(escapedAppleScript)\" with administrator privileges"],
-                timeoutSeconds: 60
-            )
-            if res.exitCode == 0 {
-                return .success(targetPath)
-            }
-            let errMsg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failure(NSError(
-                domain: "SwiftFlashCLI",
-                code: Int(res.exitCode),
-                userInfo: [NSLocalizedDescriptionKey: errMsg.isEmpty ? "Installation cancelled" : errMsg]
-            ))
-        } catch {
-            return .failure(error)
+    @objc private func installSwiftFlashCLIAction(_ sender: Any?) {
+        let result = Self.installSwiftFlashCLI()
+        let alert = NSAlert()
+        alert.messageText = L10n("cli.install.alertTitle")
+        switch result {
+        case .success(let path):
+            alert.alertStyle = .informational
+            let msg = L10n("status.cliNamedInstalledFormat", "swiftflash", path)
+            alert.informativeText = msg
+            activeWorkspace?.statusMessage = msg
+        case .failure(let error):
+            alert.alertStyle = .warning
+            let msg = L10n("status.cliNamedInstallFailedFormat", "swiftflash", error.localizedDescription)
+            alert.informativeText = msg
+            activeWorkspace?.statusMessage = msg
         }
+        alert.addButton(withTitle: L10n("common.done"))
+        alert.runModal()
     }
 
     // MARK: - Menu Actions
@@ -1038,6 +982,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         updateItem.target = self
         appMenu.addItem(updateItem)
         self.checkForUpdatesMenuItem = updateItem
+        let installCLIItem = NSMenuItem(title: L10n("command.installSwiftFlashCLI"), action: #selector(installSwiftFlashCLIAction(_:)), keyEquivalent: "")
+        installCLIItem.target = self
+        appMenu.addItem(installCLIItem)
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(makeItem(L10n("menu.app.settings"), action: #selector(openSettingsAction(_:)), key: ","))
         appMenu.addItem(NSMenuItem.separator())

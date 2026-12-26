@@ -153,39 +153,11 @@ struct ZedTopHeaderBarView: View {
                 if workspace.hasWorkspaceOpen, !taskRunner.detectedTasks.isEmpty {
                     HStack(spacing: 3) {
                         Menu {
-                            let targetTasks = taskRunner.detectedTasks.filter { $0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-") }
-                            let generalTasks = taskRunner.detectedTasks.filter { !($0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-")) }
-
-                            if !targetTasks.isEmpty {
-                                Section(L10n("runner.swiftpmTargets")) {
-                                    ForEach(targetTasks) { task in
-                                        Button {
-                                            workspace.runTask(task)
-                                        } label: {
-                                            HStack {
-                                                Image(systemName: task.kind == .test ? "checkmark.diamond" : "play.circle")
-                                                Text("\(task.name)  (\(task.sourceLabel))")
-                                                if task.id == taskRunner.selectedTask?.id {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            ForEach(generalTasks) { task in
-                                Button {
-                                    workspace.runTask(task)
-                                } label: {
-                                    HStack {
-                                        Text("\(task.name)  (\(task.sourceLabel))")
-                                        if task.id == taskRunner.selectedTask?.id {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
+                            HeaderTaskMenuContent(
+                                detectedTasks: taskRunner.detectedTasks,
+                                selectedTaskID: taskRunner.selectedTask?.id,
+                                onRunTask: { workspace.runTask($0) }
+                            )
                         } label: {
                             HStack(spacing: 4) {
                                 Text(taskRunner.selectedTask?.name ?? L10n("runner.run"))
@@ -306,6 +278,62 @@ struct ZedTopHeaderBarView: View {
         .ignoresSafeArea()
         .overlay(alignment: .bottom) {
             ChromeHairline()
+        }
+    }
+}
+
+struct HeaderTaskMenuPartition: Equatable {
+    let targetTasks: [ProjectTask]
+    let generalTasks: [ProjectTask]
+
+    static func partition(_ tasks: [ProjectTask]) -> HeaderTaskMenuPartition {
+        let isSwiftPMTarget: (ProjectTask) -> Bool = { task in
+            task.id.hasPrefix("spm-exec-") || task.id.hasPrefix("spm-test-")
+        }
+        return HeaderTaskMenuPartition(
+            targetTasks: tasks.filter(isSwiftPMTarget),
+            generalTasks: tasks.filter { !isSwiftPMTarget($0) }
+        )
+    }
+}
+
+struct HeaderTaskMenuContent: View {
+    let detectedTasks: [ProjectTask]
+    let selectedTaskID: String?
+    let onRunTask: (ProjectTask) -> Void
+
+    var body: some View {
+        let partitioned = HeaderTaskMenuPartition.partition(detectedTasks)
+
+        if !partitioned.targetTasks.isEmpty {
+            Section(L10n("runner.swiftpmTargets")) {
+                ForEach(partitioned.targetTasks) { task in
+                    Button {
+                        onRunTask(task)
+                    } label: {
+                        HStack {
+                            Image(systemName: task.kind == .test ? "checkmark.diamond" : "play.circle")
+                            Text("\(task.name)  (\(task.sourceLabel))")
+                            if task.id == selectedTaskID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ForEach(partitioned.generalTasks) { task in
+            Button {
+                onRunTask(task)
+            } label: {
+                HStack {
+                    Text("\(task.name)  (\(task.sourceLabel))")
+                    if task.id == selectedTaskID {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
         }
     }
 }

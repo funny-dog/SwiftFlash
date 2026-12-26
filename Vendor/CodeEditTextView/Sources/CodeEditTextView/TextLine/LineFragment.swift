@@ -53,6 +53,7 @@ public final class LineFragment: Identifiable, Equatable {
     public var height: CGFloat
     public var descent: CGFloat
     public var scaledHeight: CGFloat
+    public var fixedBaselineOffset: CGFloat?
 
     /// The difference between the real text height and the scaled height
     public var heightDifference: CGFloat {
@@ -64,13 +65,26 @@ public final class LineFragment: Identifiable, Equatable {
         width: CGFloat,
         height: CGFloat,
         descent: CGFloat,
-        lineHeightMultiplier: CGFloat
+        lineHeightMultiplier: CGFloat,
+        uniformLineHeight: CGFloat? = nil,
+        uniformBaselineOffset: CGFloat? = nil
     ) {
         self.contents = contents
         self.width = width
         self.height = height
         self.descent = descent
-        self.scaledHeight = height * lineHeightMultiplier
+        if let uniformLineHeight, uniformLineHeight > 0 {
+            let effectiveHeight = max(uniformLineHeight, ceil(height))
+            self.scaledHeight = effectiveHeight
+            if effectiveHeight == uniformLineHeight, let uniformBaselineOffset {
+                self.fixedBaselineOffset = uniformBaselineOffset
+            } else {
+                self.fixedBaselineOffset = ((effectiveHeight + (height - descent) - descent) / 2.0).rounded()
+            }
+        } else {
+            self.scaledHeight = height * lineHeightMultiplier
+            self.fixedBaselineOffset = nil
+        }
     }
 
     public static func == (lhs: LineFragment, rhs: LineFragment) -> Bool {

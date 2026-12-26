@@ -48,7 +48,17 @@ extension TextView {
             return
         }
         let eventFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if eventFlags == [.control, .shift] {
+        if eventFlags == [.option] {
+            unmarkText()
+            mouseDragAnchor = convert(event.locationInWindow, from: nil)
+            let ranges = selectionManager.textSelections.map(\.range)
+            let cursor = NSRange(location: offset, length: 0)
+            if ranges.count > 1, ranges.contains(cursor) {
+                selectionManager.setSelectedRanges(ranges.filter { $0 != cursor })
+            } else if !ranges.contains(where: { $0.location <= offset && offset <= $0.max }) {
+                selectionManager.setSelectedRanges(ranges + [cursor])
+            }
+        } else if eventFlags == [.control, .shift] {
             unmarkText()
             selectionManager.addSelectedRange(NSRange(location: offset, length: 0))
         } else if eventFlags.contains(.shift) {

@@ -74,7 +74,10 @@ bash scripts/install-local.sh
 - `⌘\` / `⌘⇧N`：左右分屏编辑 / 新建窗口
 - `⌃-` / `⌃⇧-`：导航后退 / 前进
 - `F12` / `⇧F12` / `⌘K` / `⌥⇧F`：跳转定义 / 查找引用 / 悬停文档 / 格式化文档
-- `⌘D` / `⌥↑↓` / `⌥⇧↑↓` / `⌘⇧K`：多光标选下一个词 / 移动行 / 复制行 / 删除行
+- 单击行号选中整行，拖动或按住 Shift 点击另一行可扩选
+- ⌥ 单击增删光标，⌘⌥↑ / ↓ 向上或向下添加光标，Esc 回到单个选区
+- ⌘D 从光标处按完整单词选取，手动框选后按选中文字匹配，⌘⇧L 选中所有匹配
+- `⌥↑↓` / `⌥⇧↑↓` / `⌘⇧K`：移动行 / 复制行 / 删除行
 - `⌘O` / `⌃⌘O` / `⌘⇧W` / `⌘⇧B`：打开文件夹 / 切换项目 / Worktree / 分支
 - `⌘B` / `⌃⇧G` / `⌘J` / `⌃⌘D`：侧边栏 / Git 面板 / 集成终端 / Git Diff
 - `⌘R` / `⌘U` / `⌘.`：运行 / 测试 / 停止任务
@@ -133,4 +136,4 @@ bash scripts/install-local.sh
 
 ### 📄 License
 
-[MIT License](LICENSE). Includes vendored [CodeEditTextView](Vendor/CodeEditTextView/LICENSE.md) (MIT).
+[MIT License](LICENSE). Includes vendored [CodeEditTextView](Vendor/CodeEditTextView/LICENSE.md) (MIT) and the [Lilex](https://github.com/zed-industries/zed/tree/main/assets/fonts/lilex) Regular and Italic fonts ([SIL OFL 1.1](Sources/SwiftFlash/Resources/Fonts/Lilex-OFL.txt)).

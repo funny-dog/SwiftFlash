@@ -17,7 +17,12 @@ open class CursorView: NSView {
     }
 
     /// The width of the cursor.
-    private let width: CGFloat
+    public var cursorWidth: CGFloat {
+        didSet {
+            frame.size.width = cursorWidth
+            layer?.cornerRadius = cursorWidth >= 1.5 ? min(cursorWidth / 2.0, 1.0) : 0
+        }
+    }
     /// The timer observer.
     private var observer: NSObjectProtocol?
 
@@ -37,13 +42,15 @@ open class CursorView: NSView {
         width: CGFloat = 1.0
     ) {
         self.color = color
-        self.width = width
+        self.cursorWidth = width
 
         super.init(frame: .zero)
 
         frame.size.width = width
         wantsLayer = true
         layer?.backgroundColor = color.cgColor
+        layer?.cornerRadius = width >= 1.5 ? min(width / 2.0, 1.0) : 0
+        layer?.zPosition = 10
     }
 
     func blinkTimer(_ shouldHideCursor: Bool) {

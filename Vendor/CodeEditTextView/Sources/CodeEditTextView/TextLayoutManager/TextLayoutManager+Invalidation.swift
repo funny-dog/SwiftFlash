@@ -35,6 +35,8 @@ extension TextLayoutManager {
     }
 
     public func setNeedsLayout() {
+        _estimateLineHeight = nil
+        _cachedLineMetrics = nil
         needsLayout = true
         visibleLineIds.removeAll(keepingCapacity: true)
         layoutView?.needsLayout = true

@@ -231,11 +231,14 @@ extension TextLayoutManager {
         layoutData: LineLayoutData,
         laidOutFragmentIDs: inout Set<LineFragment.ID>
     ) -> CGSize {
+        let uniformMetrics = currentUniformLineMetrics()
         let lineDisplayData = TextLine.DisplayData(
             maxWidth: layoutData.maxWidth,
             lineHeightMultiplier: lineHeightMultiplier,
             estimatedLineHeight: estimateLineHeight(),
-            breakStrategy: lineBreakStrategy
+            breakStrategy: lineBreakStrategy,
+            uniformLineHeight: uniformMetrics?.lineHeight,
+            uniformBaselineOffset: uniformMetrics?.baselineOffset
         )
 
         let line = position.data

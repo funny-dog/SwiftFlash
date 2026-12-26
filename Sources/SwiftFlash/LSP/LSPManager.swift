@@ -37,9 +37,13 @@ final class LSPManager: ObservableObject {
     private var lastExitSummaries: [String: String] = [:]
     private var lastRecentStderrBySession: [String: [String]] = [:]
     private var intentionalStopKeys: Set<String> = []
-    private var openDocumentMetadata: [String: (url: URL, language: CodeLanguage, workspaceRoot: URL)] = [:]
+    /// Tracks open document metadata per `(workspaceKey, documentKey)` so multiple workspaces
+    /// opening the same file never overwrite each other's restore metadata.
+    private var openDocumentMetadataByWorkspace: [String: [String: (url: URL, language: CodeLanguage, workspaceRoot: URL)]] = [:]
     /// Tracks content per `(documentKey, ownerID)` so diverging buffers across windows are detected safely.
     private var ownerBufferContents: [String: [UUID: String]] = [:]
+    private var ownerBufferSequence: [String: [UUID: UInt64]] = [:]
+    private var bufferUpdateClock: UInt64 = 0
     private static let maxAutoRestarts = 2
     private static let disabledServersDefaultsKey = "swiftflash.lsp.disabledServersByWorkspace.v1"
 
@@ -48,9 +52,11 @@ final class LSPManager: ObservableObject {
     private var openDocumentVersionsBySession: [String: [String: Int]] = [:]
     private var lastSentDocumentContentsBySession: [String: [String: String]] = [:]
     private var pendingIncrementalChangesBySession: [String: [String: [LSPContentChangeEvent]]] = [:]
+    private var latestDocumentContentsByWorkspace: [String: [String: String]] = [:]
     private var latestDocumentContents: [String: String] = [:]
     private var pendingChangeTasks: [String: Task<Void, Never>] = [:]
     private var openDocumentOwners: [String: Set<UUID>] = [:]
+    private var openDocumentOwnersByWorkspace: [String: [String: Set<UUID>]] = [:]
     private var openDocumentManualRefCounts: [String: Int] = [:]
     private var activeWorkspaceOwners: [String: Set<UUID>] = [:]
     private var publishedDiagnosticURLsBySession: [String: Set<URL>] = [:]
@@ -143,7 +149,7 @@ final class LSPManager: ObservableObject {
         }
         if let explicit = runtimeStatesBySession[key] {
             if case .ready = explicit, sessions[key]?.isInitialized != true {
-                return status(for: id).isReady ? .notInstalled : .notInstalled
+                return .notInstalled
             }
             return explicit
         }
@@ -270,7 +276,9 @@ final class LSPManager: ObservableObject {
 
     func recordOwnerBufferContent(url: URL, ownerID: UUID, content: String) {
         let dKey = documentKey(url: url)
+        bufferUpdateClock &+= 1
         ownerBufferContents[dKey, default: [:]][ownerID] = content
+        ownerBufferSequence[dKey, default: [:]][ownerID] = bufferUpdateClock
     }
 
     func hasDivergingBuffers(for url: URL) -> Bool {
@@ -293,11 +301,12 @@ final class LSPManager: ObservableObject {
             return
         }
         let sKey = sessionKey(serverID: serverID, workspaceRoot: workspaceRoot)
-        let normalizedRoot = workspaceRoot.standardized.path
-        for (dKey, meta) in openDocumentMetadata where meta.workspaceRoot.standardized.path == normalizedRoot {
+        let wKey = workspaceKey(workspaceRoot)
+        guard let docs = openDocumentMetadataByWorkspace[wKey] else { return }
+        for (dKey, meta) in docs {
             guard serverDefinition(for: meta.language, url: meta.url)?.id == serverID,
                   let lspLangID = lspLanguageID(for: meta.language, url: meta.url),
-                  let content = latestDocumentContents[dKey] else {
+                  let content = latestContent(forDocumentKey: dKey, workspaceKey: wKey) else {
                 continue
             }
             syncDocumentImmediately(
@@ -560,12 +569,14 @@ final class LSPManager: ObservableObject {
         ownerID: UUID? = nil
     ) async {
         let dKey = documentKey(url: url)
+        let wKey = workspaceKey(workspaceRoot)
         if let ownerID {
             retainOpenDocument(url: url, ownerID: ownerID)
-            ownerBufferContents[dKey, default: [:]][ownerID] = content
+            openDocumentOwnersByWorkspace[wKey, default: [:]][dKey, default: []].insert(ownerID)
+            recordOwnerBufferContent(url: url, ownerID: ownerID, content: content)
         }
-        openDocumentMetadata[dKey] = (url: url, language: language, workspaceRoot: workspaceRoot)
-        latestDocumentContents[dKey] = content
+        openDocumentMetadataByWorkspace[wKey, default: [:]][dKey] = (url: url, language: language, workspaceRoot: workspaceRoot)
+        setLatestContent(content, forDocumentKey: dKey, workspaceKey: wKey)
 
         await ensureStatusesScanned()
         guard let def = serverDefinition(for: language, url: url),
@@ -581,7 +592,7 @@ final class LSPManager: ObservableObject {
             connection: conn,
             url: url,
             languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content
+            content: latestContent(forDocumentKey: dKey, workspaceKey: wKey) ?? content
         )
     }
 
@@ -593,7 +604,8 @@ final class LSPManager: ObservableObject {
         incrementalChange: LSPContentChangeEvent? = nil
     ) {
         let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
+        let wKey = workspaceKey(workspaceRoot)
+        setLatestContent(content, forDocumentKey: dKey, workspaceKey: wKey)
 
         guard let def = serverDefinition(for: language, url: url),
               let lspLangID = lspLanguageID(for: language, url: url) else {
@@ -622,7 +634,7 @@ final class LSPManager: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.pendingChangeTasks.removeValue(forKey: taskKey)
             guard let conn = self.sessions[sKey], conn.isInitialized,
-                  let currentText = self.latestDocumentContents[dKey] else { return }
+                  let currentText = self.latestContent(forDocumentKey: dKey, workspaceKey: wKey) else { return }
             self.syncDocumentImmediately(
                 sessionKey: sKey,
                 connection: conn,
@@ -640,7 +652,8 @@ final class LSPManager: ObservableObject {
         workspaceRoot: URL
     ) {
         let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
+        let wKey = workspaceKey(workspaceRoot)
+        setLatestContent(content, forDocumentKey: dKey, workspaceKey: wKey)
 
         guard let def = serverDefinition(for: language, url: url),
               let lspLangID = lspLanguageID(for: language, url: url) else { return }
@@ -653,6 +666,7 @@ final class LSPManager: ObservableObject {
 
     func notifyDocumentClosed(url: URL, language: CodeLanguage, workspaceRoot: URL, ownerID: UUID? = nil) {
         let dKey = documentKey(url: url)
+        let wKey = workspaceKey(workspaceRoot)
         if let ownerID {
             if var owners = openDocumentOwners[dKey] {
                 owners.remove(ownerID)
@@ -662,9 +676,14 @@ final class LSPManager: ObservableObject {
                     openDocumentOwners[dKey] = owners
                 }
             }
+            removeWorkspaceOwner(ownerID, forDocumentKey: dKey, preferredWorkspaceKey: wKey)
             ownerBufferContents[dKey]?.removeValue(forKey: ownerID)
             if ownerBufferContents[dKey]?.isEmpty == true {
                 ownerBufferContents.removeValue(forKey: dKey)
+            }
+            ownerBufferSequence[dKey]?.removeValue(forKey: ownerID)
+            if ownerBufferSequence[dKey]?.isEmpty == true {
+                ownerBufferSequence.removeValue(forKey: dKey)
             }
         } else if let current = openDocumentManualRefCounts[dKey] {
             if current <= 1 {
@@ -674,12 +693,97 @@ final class LSPManager: ObservableObject {
             }
         }
 
-        // Another window still has this document open; keep session & latest buffer alive.
-        guard openDocumentReferenceCount(for: url) == 0 else { return }
+        let remainingInWorkspace = remainingReferenceCount(forDocumentKey: dKey, workspaceKey: wKey)
+        let remainingGlobally = openDocumentReferenceCount(for: url)
+
+        if remainingInWorkspace > 0 {
+            // Another owner in this workspace still has this document open.
+            // If we have a surviving owner's buffer content, cancel any pending edits from
+            // the closed owner and resync the surviving buffer to the workspace's active sessions.
+            if let recovered = bestSurvivingContent(forDocumentKey: dKey, workspaceKey: wKey) {
+                let effectiveLanguage = openDocumentMetadataByWorkspace[wKey]?[dKey]?.language ?? language
+                let lspLangID = lspLanguageID(for: effectiveLanguage, url: url)
+                let workspaceSuffix = "::" + wKey
+                for (sKey, conn) in sessions where sKey.hasSuffix(workspaceSuffix) {
+                    let taskKey = "\(sKey)::\(dKey)"
+                    pendingChangeTasks[taskKey]?.cancel()
+                    pendingChangeTasks.removeValue(forKey: taskKey)
+                    pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey)
+                    if conn.isInitialized,
+                       let lspLangID,
+                       openDocumentVersionsBySession[sKey]?[dKey] != nil {
+                        syncDocumentImmediately(
+                            sessionKey: sKey,
+                            connection: conn,
+                            url: url,
+                            languageID: lspLangID,
+                            content: recovered
+                        )
+                    }
+                }
+                setLatestContent(recovered, forDocumentKey: dKey, workspaceKey: wKey)
+            }
+            return
+        }
+
+        // No remaining owners in this workspace: close this workspace's document state & sessions.
+        openDocumentMetadataByWorkspace[wKey]?.removeValue(forKey: dKey)
+        if openDocumentMetadataByWorkspace[wKey]?.isEmpty == true {
+            openDocumentMetadataByWorkspace.removeValue(forKey: wKey)
+        }
+        latestDocumentContentsByWorkspace[wKey]?.removeValue(forKey: dKey)
+        if latestDocumentContentsByWorkspace[wKey]?.isEmpty == true {
+            latestDocumentContentsByWorkspace.removeValue(forKey: wKey)
+        }
+
+        let workspaceSuffix = "::" + wKey
+        for (sKey, conn) in sessions where sKey.hasSuffix(workspaceSuffix) {
+            let taskKey = "\(sKey)::\(dKey)"
+            pendingChangeTasks[taskKey]?.cancel()
+            pendingChangeTasks.removeValue(forKey: taskKey)
+
+            if openDocumentVersionsBySession[sKey]?.removeValue(forKey: dKey) != nil {
+                lastSentDocumentContentsBySession[sKey]?.removeValue(forKey: dKey)
+                pendingIncrementalChangesBySession[sKey]?.removeValue(forKey: dKey)
+                conn.didClose(url: url)
+            }
+        }
+        let taskTail = "::\(wKey)::\(dKey)"
+        for taskKey in Array(pendingChangeTasks.keys) where taskKey.hasSuffix(taskTail) {
+            pendingChangeTasks[taskKey]?.cancel()
+            pendingChangeTasks.removeValue(forKey: taskKey)
+        }
+
+        if remainingGlobally > 0 {
+            if let survivingGlobal = bestSurvivingContent(forDocumentKey: dKey, workspaceKey: nil) {
+                latestDocumentContents[dKey] = survivingGlobal
+            } else {
+                latestDocumentContents.removeValue(forKey: dKey)
+            }
+            return
+        }
 
         latestDocumentContents.removeValue(forKey: dKey)
-        openDocumentMetadata.removeValue(forKey: dKey)
         ownerBufferContents.removeValue(forKey: dKey)
+        ownerBufferSequence.removeValue(forKey: dKey)
+        for wk in Array(openDocumentMetadataByWorkspace.keys) {
+            openDocumentMetadataByWorkspace[wk]?.removeValue(forKey: dKey)
+            if openDocumentMetadataByWorkspace[wk]?.isEmpty == true {
+                openDocumentMetadataByWorkspace.removeValue(forKey: wk)
+            }
+        }
+        for wk in Array(latestDocumentContentsByWorkspace.keys) {
+            latestDocumentContentsByWorkspace[wk]?.removeValue(forKey: dKey)
+            if latestDocumentContentsByWorkspace[wk]?.isEmpty == true {
+                latestDocumentContentsByWorkspace.removeValue(forKey: wk)
+            }
+        }
+        for wk in Array(openDocumentOwnersByWorkspace.keys) {
+            openDocumentOwnersByWorkspace[wk]?.removeValue(forKey: dKey)
+            if openDocumentOwnersByWorkspace[wk]?.isEmpty == true {
+                openDocumentOwnersByWorkspace.removeValue(forKey: wk)
+            }
+        }
         for (sKey, conn) in sessions {
             let taskKey = "\(sKey)::\(dKey)"
             pendingChangeTasks[taskKey]?.cancel()
@@ -693,6 +797,151 @@ final class LSPManager: ObservableObject {
         }
     }
 
+    private struct PreparedLSPRequestContext {
+        let connection: LSPServerConnection
+        let sessionKey: String
+        let documentKey: String
+        let workspaceKey: String
+        let languageID: String
+    }
+
+    private enum PreparedLSPConnectionResult {
+        case ready(PreparedLSPRequestContext)
+        case unavailable
+        case unsupported(PreparedLSPRequestContext)
+    }
+
+    /// Resolves (and starts if needed) an LSP connection, optionally checks a capability predicate,
+    /// and flushes pending document changes using the workspace-scoped latest content.
+    /// Preserves exact ordering: cache content -> scan/connect -> capability check -> flush.
+    private func prepareAutoStartRequest(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        workspaceRoot: URL,
+        capability: ((LSPServerConnection) -> Bool)? = nil
+    ) async -> PreparedLSPConnectionResult {
+        let dKey = documentKey(url: url)
+        let wKey = workspaceKey(workspaceRoot)
+        setLatestContent(content, forDocumentKey: dKey, workspaceKey: wKey)
+
+        await ensureStatusesScanned()
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url),
+              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+            return .unavailable
+        }
+
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        let context = PreparedLSPRequestContext(
+            connection: conn,
+            sessionKey: sKey,
+            documentKey: dKey,
+            workspaceKey: wKey,
+            languageID: lspLangID
+        )
+        if let capability, !capability(conn) {
+            return .unsupported(context)
+        }
+
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestContent(forDocumentKey: dKey, workspaceKey: wKey) ?? content,
+            connection: conn
+        )
+        return .ready(context)
+    }
+
+    /// Uses an already-initialized LSP session without triggering status scans or server startup.
+    private func prepareActiveSessionRequest(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        workspaceRoot: URL,
+        capability: ((LSPServerConnection) -> Bool)? = nil
+    ) -> PreparedLSPRequestContext? {
+        guard let def = serverDefinition(for: language, url: url),
+              let lspLangID = lspLanguageID(for: language, url: url) else {
+            return nil
+        }
+        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
+        guard let conn = sessions[sKey], conn.isInitialized else {
+            return nil
+        }
+        if let capability, !capability(conn) {
+            return nil
+        }
+        let dKey = documentKey(url: url)
+        let wKey = workspaceKey(workspaceRoot)
+        setLatestContent(content, forDocumentKey: dKey, workspaceKey: wKey)
+        flushPendingChange(
+            sessionKey: sKey,
+            url: url,
+            languageID: lspLangID,
+            content: latestContent(forDocumentKey: dKey, workspaceKey: wKey) ?? content,
+            connection: conn
+        )
+        return PreparedLSPRequestContext(
+            connection: conn,
+            sessionKey: sKey,
+            documentKey: dKey,
+            workspaceKey: wKey,
+            languageID: lspLangID
+        )
+    }
+
+    private func performScopedRequest<T>(
+        url: URL,
+        language: CodeLanguage,
+        content: String,
+        workspaceRoot: URL,
+        capability: @escaping (LSPServerConnection) -> Bool,
+        isEmpty: (T) -> Bool,
+        operation: (LSPServerConnection) async throws -> T
+    ) async -> LSPScopedResult<T>? {
+        let uri = LSPTextUtilities.uriString(for: url)
+        switch await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: capability
+        ) {
+        case .unavailable:
+            return nil
+        case .unsupported(let ctx):
+            return LSPScopedResult(
+                workspaceRoot: workspaceRoot,
+                sessionID: ctx.connection.sessionID,
+                documentURI: uri,
+                documentVersion: openDocumentVersionsBySession[ctx.sessionKey]?[ctx.documentKey],
+                outcome: .failure(.unsupported)
+            )
+        case .ready(let ctx):
+            let version = openDocumentVersionsBySession[ctx.sessionKey]?[ctx.documentKey]
+            do {
+                let value = try await operation(ctx.connection)
+                return LSPScopedResult(
+                    workspaceRoot: workspaceRoot,
+                    sessionID: ctx.connection.sessionID,
+                    documentURI: uri,
+                    documentVersion: version,
+                    outcome: isEmpty(value) ? .empty : .success(value)
+                )
+            } catch {
+                return LSPScopedResult(
+                    workspaceRoot: workspaceRoot,
+                    sessionID: ctx.connection.sessionID,
+                    documentURI: uri,
+                    documentVersion: version,
+                    outcome: .failure(Self.classifyError(error))
+                )
+            }
+        }
+    }
+
     func requestCompletionList(
         url: URL,
         language: CodeLanguage,
@@ -702,52 +951,17 @@ final class LSPManager: ObservableObject {
         triggerCharacter: String? = nil,
         workspaceRoot: URL
     ) async -> LSPScopedResult<LSPCompletionList>? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
-            return nil
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        let uri = LSPTextUtilities.uriString(for: url)
-        guard conn.capabilities.completionProvider else {
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: openDocumentVersionsBySession[sKey]?[dKey],
-                outcome: .failure(.unsupported)
-            )
-        }
-        flushPendingChange(
-            sessionKey: sKey,
+        await performScopedRequest(
             url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.capabilities.completionProvider },
+            isEmpty: { $0.items.isEmpty },
+            operation: { conn in
+                try await conn.completionList(url: url, line: line, character: character, triggerCharacter: triggerCharacter)
+            }
         )
-        let version = openDocumentVersionsBySession[sKey]?[dKey]
-        do {
-            let list = try await conn.completionList(url: url, line: line, character: character, triggerCharacter: triggerCharacter)
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: version,
-                outcome: list.items.isEmpty ? .empty : .success(list)
-            )
-        } catch {
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: version,
-                outcome: .failure(Self.classifyError(error))
-            )
-        }
     }
 
     func resolveCompletionItem(
@@ -773,59 +987,24 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> LSPScopedResult<[LSPLocation]>? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
-            return nil
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        let uri = LSPTextUtilities.uriString(for: url)
-        let supported: Bool
-        switch kind {
-        case .definition: supported = conn.capabilities.definitionProvider
-        case .declaration: supported = conn.capabilities.declarationProvider
-        case .typeDefinition: supported = conn.capabilities.typeDefinitionProvider
-        case .implementation: supported = conn.capabilities.implementationProvider
-        }
-        guard supported else {
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: openDocumentVersionsBySession[sKey]?[dKey],
-                outcome: .failure(.unsupported)
-            )
-        }
-        flushPendingChange(
-            sessionKey: sKey,
+        await performScopedRequest(
             url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { conn in
+                switch kind {
+                case .definition: return conn.capabilities.definitionProvider
+                case .declaration: return conn.capabilities.declarationProvider
+                case .typeDefinition: return conn.capabilities.typeDefinitionProvider
+                case .implementation: return conn.capabilities.implementationProvider
+                }
+            },
+            isEmpty: { $0.isEmpty },
+            operation: { conn in
+                try await conn.navigate(kind: kind, url: url, line: line, character: character)
+            }
         )
-        let version = openDocumentVersionsBySession[sKey]?[dKey]
-        do {
-            let locs = try await conn.navigate(kind: kind, url: url, line: line, character: character)
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: version,
-                outcome: locs.isEmpty ? .empty : .success(locs)
-            )
-        } catch {
-            return LSPScopedResult(
-                workspaceRoot: workspaceRoot,
-                sessionID: conn.sessionID,
-                documentURI: uri,
-                documentVersion: version,
-                outcome: .failure(Self.classifyError(error))
-            )
-        }
     }
 
     func requestDocumentHighlights(
@@ -836,18 +1015,16 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> [LSPDocumentHighlight] {
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url) else {
+        guard let ctx = prepareActiveSessionRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.capabilities.documentHighlightProvider }
+        ) else {
             return []
         }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        guard let conn = sessions[sKey], conn.isInitialized, conn.capabilities.documentHighlightProvider else {
-            return []
-        }
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-        flushPendingChange(sessionKey: sKey, url: url, languageID: lspLangID, content: content, connection: conn)
-        return (try? await conn.documentHighlight(url: url, line: line, character: character)) ?? []
+        return (try? await ctx.connection.documentHighlight(url: url, line: line, character: character)) ?? []
     }
 
     func requestRangeFormattingOutcome(
@@ -859,22 +1036,17 @@ final class LSPManager: ObservableObject {
         tabSize: Int = 4,
         insertSpaces: Bool = true
     ) async -> LSPRequestOutcome<[LSPTextEdit]> {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.capabilities.documentRangeFormattingProvider }
+        ) else {
             return .failure(.unsupported)
         }
-        guard conn.capabilities.documentRangeFormattingProvider else {
-            return .failure(.unsupported)
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(sessionKey: sKey, url: url, languageID: lspLangID, content: content, connection: conn)
         do {
-            let edits = try await conn.rangeFormatting(url: url, range: range, tabSize: tabSize, insertSpaces: insertSpaces)
+            let edits = try await ctx.connection.rangeFormatting(url: url, range: range, tabSize: tabSize, insertSpaces: insertSpaces)
             return edits.isEmpty ? .empty : .success(edits)
         } catch {
             return .failure(Self.classifyError(error))
@@ -903,25 +1075,20 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> LSPRequestOutcome<LSPPrepareRenameResult> {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.capabilities.renameProvider }
+        ) else {
             return .failure(.unsupported)
         }
-        guard conn.capabilities.renameProvider else {
-            return .failure(.unsupported)
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(sessionKey: sKey, url: url, languageID: lspLangID, content: content, connection: conn)
-        guard conn.capabilities.renamePrepareProvider else {
+        guard ctx.connection.capabilities.renamePrepareProvider else {
             return .empty
         }
         do {
-            if let prep = try await conn.prepareRename(url: url, line: line, character: character) {
+            if let prep = try await ctx.connection.prepareRename(url: url, line: line, character: character) {
                 return .success(prep)
             }
             return .failure(.serverError(L10n("lsp.rename.cannotRenameHere")))
@@ -939,22 +1106,17 @@ final class LSPManager: ObservableObject {
         newName: String,
         workspaceRoot: URL
     ) async -> LSPRequestOutcome<LSPWorkspaceEdit> {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.capabilities.renameProvider }
+        ) else {
             return .failure(.unsupported)
         }
-        guard conn.capabilities.renameProvider else {
-            return .failure(.unsupported)
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(sessionKey: sKey, url: url, languageID: lspLangID, content: content, connection: conn)
         do {
-            if let edit = try await conn.rename(url: url, line: line, character: character, newName: newName), !edit.isEmpty {
+            if let edit = try await ctx.connection.rename(url: url, line: line, character: character, newName: newName), !edit.isEmpty {
                 return .success(edit)
             }
             return .empty
@@ -977,64 +1139,6 @@ final class LSPManager: ObservableObject {
         return .serverError(error.localizedDescription)
     }
 
-    func requestCompletions(
-        url: URL,
-        language: CodeLanguage,
-        content: String,
-        line: Int,
-        character: Int,
-        workspaceRoot: URL
-    ) async -> [LSPCompletionItem]? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
-            return nil
-        }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.completion(url: url, line: line, character: character)
-    }
-
-    func requestDefinition(
-        url: URL,
-        language: CodeLanguage,
-        content: String,
-        line: Int,
-        character: Int,
-        workspaceRoot: URL
-    ) async -> [LSPLocation] {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
-            return []
-        }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return (try? await conn.definition(url: url, line: line, character: character)) ?? []
-    }
-
     func requestHover(
         url: URL,
         language: CodeLanguage,
@@ -1043,25 +1147,15 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> LSPHover? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return nil
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.hover(url: url, line: line, character: character)
+        return try? await ctx.connection.hover(url: url, line: line, character: character)
     }
 
     func requestReferences(
@@ -1072,25 +1166,15 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> [LSPLocation] {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return []
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return (try? await conn.references(url: url, line: line, character: character)) ?? []
+        return (try? await ctx.connection.references(url: url, line: line, character: character)) ?? []
     }
 
     func requestFormatting(
@@ -1101,25 +1185,15 @@ final class LSPManager: ObservableObject {
         tabSize: Int = 4,
         insertSpaces: Bool = true
     ) async -> [LSPTextEdit]? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return nil
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.formatting(url: url, tabSize: tabSize, insertSpaces: insertSpaces)
+        return try? await ctx.connection.formatting(url: url, tabSize: tabSize, insertSpaces: insertSpaces)
     }
 
     func requestDocumentSymbols(
@@ -1128,25 +1202,15 @@ final class LSPManager: ObservableObject {
         content: String,
         workspaceRoot: URL
     ) async -> [LSPDocumentSymbol] {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return []
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return (try? await conn.documentSymbols(url: url)) ?? []
+        return (try? await ctx.connection.documentSymbols(url: url)) ?? []
     }
 
     func requestCodeActions(
@@ -1157,54 +1221,15 @@ final class LSPManager: ObservableObject {
         diagnostics: [LSPDiagnostic],
         workspaceRoot: URL
     ) async -> [LSPCodeAction] {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return []
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return (try? await conn.codeAction(url: url, range: range, diagnostics: diagnostics)) ?? []
-    }
-
-    func requestPrepareRename(
-        url: URL,
-        language: CodeLanguage,
-        content: String,
-        line: Int,
-        character: Int,
-        workspaceRoot: URL
-    ) async -> LSPPrepareRenameResult? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
-            return nil
-        }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.prepareRename(url: url, line: line, character: character)
+        return (try? await ctx.connection.codeAction(url: url, range: range, diagnostics: diagnostics)) ?? []
     }
 
     func requestRename(
@@ -1216,25 +1241,15 @@ final class LSPManager: ObservableObject {
         newName: String,
         workspaceRoot: URL
     ) async -> LSPWorkspaceEdit? {
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-
-        await ensureStatusesScanned()
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url),
-              let conn = await connection(for: def, workspaceRoot: workspaceRoot) else {
+        guard case .ready(let ctx) = await prepareAutoStartRequest(
+            url: url,
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
             return nil
         }
-
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        flushPendingChange(
-            sessionKey: sKey,
-            url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.rename(url: url, line: line, character: character, newName: newName)
+        return try? await ctx.connection.rename(url: url, line: line, character: character, newName: newName)
     }
 
     func requestSemanticTokensRange(
@@ -1244,24 +1259,16 @@ final class LSPManager: ObservableObject {
         range: LSPRange,
         workspaceRoot: URL
     ) async -> [LSPSemanticToken] {
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url) else {
-            return []
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        guard let conn = sessions[sKey], conn.isInitialized, conn.supportsSemanticTokensRange else {
-            return []
-        }
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-        flushPendingChange(
-            sessionKey: sKey,
+        guard let ctx = prepareActiveSessionRequest(
             url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return (try? await conn.semanticTokensRange(url: url, range: range)) ?? []
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot,
+            capability: { $0.supportsSemanticTokensRange }
+        ) else {
+            return []
+        }
+        return (try? await ctx.connection.semanticTokensRange(url: url, range: range)) ?? []
     }
 
     func requestSignatureHelp(
@@ -1272,24 +1279,15 @@ final class LSPManager: ObservableObject {
         character: Int,
         workspaceRoot: URL
     ) async -> LSPSignatureHelp? {
-        guard let def = serverDefinition(for: language, url: url),
-              let lspLangID = lspLanguageID(for: language, url: url) else {
-            return nil
-        }
-        let sKey = sessionKey(serverID: def.id, workspaceRoot: workspaceRoot)
-        guard let conn = sessions[sKey], conn.isInitialized else {
-            return nil
-        }
-        let dKey = documentKey(url: url)
-        latestDocumentContents[dKey] = content
-        flushPendingChange(
-            sessionKey: sKey,
+        guard let ctx = prepareActiveSessionRequest(
             url: url,
-            languageID: lspLangID,
-            content: latestDocumentContents[dKey] ?? content,
-            connection: conn
-        )
-        return try? await conn.signatureHelp(url: url, line: line, character: character)
+            language: language,
+            content: content,
+            workspaceRoot: workspaceRoot
+        ) else {
+            return nil
+        }
+        return try? await ctx.connection.signatureHelp(url: url, line: line, character: character)
     }
 
     func requestWorkspaceSymbols(query: String, workspaceRoot: URL) async -> [LSPWorkspaceSymbol] {
@@ -1331,8 +1329,14 @@ final class LSPManager: ObservableObject {
         openDocumentVersionsBySession.removeAll()
         lastSentDocumentContentsBySession.removeAll()
         pendingIncrementalChangesBySession.removeAll()
+        openDocumentMetadataByWorkspace.removeAll()
+        latestDocumentContentsByWorkspace.removeAll()
         latestDocumentContents.removeAll()
+        ownerBufferContents.removeAll()
+        ownerBufferSequence.removeAll()
+        bufferUpdateClock = 0
         openDocumentOwners.removeAll()
+        openDocumentOwnersByWorkspace.removeAll()
         openDocumentManualRefCounts.removeAll()
         activeWorkspaceOwners.removeAll()
         activeServerIDs.removeAll()
@@ -1340,6 +1344,7 @@ final class LSPManager: ObservableObject {
 
     func shutdownWorkspaceSessions(for workspaceRoot: URL) {
         let normalizedRoot = workspaceRoot.standardized
+        let wKey = workspaceKey(normalizedRoot)
         let suffix = "::" + normalizedRoot.path
         let keysToRemove = sessions.keys.filter { $0.hasSuffix(suffix) }
         for key in keysToRemove {
@@ -1356,6 +1361,20 @@ final class LSPManager: ObservableObject {
             clearDiagnostics(forSessionKey: key)
         }
         activeServerIDs = Set(sessions.values.map(\.serverID))
+
+        // Drop per-workspace cached metadata & contents for documents with no remaining owners in this workspace.
+        let trackedDocs = Set(latestDocumentContentsByWorkspace[wKey]?.keys.map { $0 } ?? [])
+            .union(openDocumentMetadataByWorkspace[wKey]?.keys.map { $0 } ?? [])
+        for dKey in trackedDocs where remainingReferenceCount(forDocumentKey: dKey, workspaceKey: wKey) == 0 {
+            latestDocumentContentsByWorkspace[wKey]?.removeValue(forKey: dKey)
+            openDocumentMetadataByWorkspace[wKey]?.removeValue(forKey: dKey)
+        }
+        if latestDocumentContentsByWorkspace[wKey]?.isEmpty == true {
+            latestDocumentContentsByWorkspace.removeValue(forKey: wKey)
+        }
+        if openDocumentMetadataByWorkspace[wKey]?.isEmpty == true {
+            openDocumentMetadataByWorkspace.removeValue(forKey: wKey)
+        }
 
         // Drop cached contents for documents under this workspace that no longer have open references.
         let rootPrefix = normalizedRoot.path.hasSuffix("/") ? normalizedRoot.path : normalizedRoot.path + "/"
@@ -1638,6 +1657,103 @@ final class LSPManager: ObservableObject {
 
     private func documentKey(url: URL) -> String {
         url.standardized.path
+    }
+
+    private func workspaceKey(_ workspaceRoot: URL) -> String {
+        workspaceRoot.standardized.path
+    }
+
+    private func setLatestContent(_ content: String, forDocumentKey dKey: String, workspaceKey wKey: String) {
+        latestDocumentContentsByWorkspace[wKey, default: [:]][dKey] = content
+        latestDocumentContents[dKey] = content
+    }
+
+    private func latestContent(forDocumentKey dKey: String, workspaceKey wKey: String) -> String? {
+        latestDocumentContentsByWorkspace[wKey]?[dKey] ?? latestDocumentContents[dKey]
+    }
+
+    private func removeWorkspaceOwner(_ ownerID: UUID, forDocumentKey dKey: String, preferredWorkspaceKey wKey: String) {
+        if var owners = openDocumentOwnersByWorkspace[wKey]?[dKey], owners.remove(ownerID) != nil {
+            if owners.isEmpty {
+                openDocumentOwnersByWorkspace[wKey]?.removeValue(forKey: dKey)
+                if openDocumentOwnersByWorkspace[wKey]?.isEmpty == true {
+                    openDocumentOwnersByWorkspace.removeValue(forKey: wKey)
+                }
+            } else {
+                openDocumentOwnersByWorkspace[wKey]?[dKey] = owners
+            }
+            return
+        }
+        for otherWKey in Array(openDocumentOwnersByWorkspace.keys) {
+            if var owners = openDocumentOwnersByWorkspace[otherWKey]?[dKey], owners.remove(ownerID) != nil {
+                if owners.isEmpty {
+                    openDocumentOwnersByWorkspace[otherWKey]?.removeValue(forKey: dKey)
+                    if openDocumentOwnersByWorkspace[otherWKey]?.isEmpty == true {
+                        openDocumentOwnersByWorkspace.removeValue(forKey: otherWKey)
+                    }
+                } else {
+                    openDocumentOwnersByWorkspace[otherWKey]?[dKey] = owners
+                }
+            }
+        }
+    }
+
+    private func unscopedOwners(forDocumentKey dKey: String) -> Set<UUID> {
+        guard let allOwners = openDocumentOwners[dKey], !allOwners.isEmpty else { return [] }
+        var scoped = Set<UUID>()
+        for docs in openDocumentOwnersByWorkspace.values {
+            if let wsOwners = docs[dKey] {
+                scoped.formUnion(wsOwners)
+            }
+        }
+        return allOwners.subtracting(scoped)
+    }
+
+    private func remainingReferenceCount(forDocumentKey dKey: String, workspaceKey wKey: String) -> Int {
+        let wsOwners = openDocumentOwnersByWorkspace[wKey]?[dKey]?.count ?? 0
+        let unscoped = unscopedOwners(forDocumentKey: dKey).count
+        let manual = openDocumentManualRefCounts[dKey] ?? 0
+        return wsOwners + unscoped + manual
+    }
+
+    private func bestSurvivingContent(forDocumentKey dKey: String, workspaceKey wKey: String?) -> String? {
+        if let wKey {
+            let candidates = (openDocumentOwnersByWorkspace[wKey]?[dKey] ?? []).union(unscopedOwners(forDocumentKey: dKey))
+            if let map = ownerBufferContents[dKey] {
+                let seqs = ownerBufferSequence[dKey] ?? [:]
+                let bestID = candidates
+                    .filter { map[$0] != nil }
+                    .max { lhs, rhs in
+                        let lSeq = seqs[lhs] ?? 0
+                        let rSeq = seqs[rhs] ?? 0
+                        if lSeq != rSeq { return lSeq < rSeq }
+                        return lhs.uuidString < rhs.uuidString
+                    }
+                if let bestID, let content = map[bestID] {
+                    return content
+                }
+            }
+            return nil
+        }
+
+        if let map = ownerBufferContents[dKey], !map.isEmpty {
+            let seqs = ownerBufferSequence[dKey] ?? [:]
+            if let bestID = map.keys.max(by: { lhs, rhs in
+                let lSeq = seqs[lhs] ?? 0
+                let rSeq = seqs[rhs] ?? 0
+                if lSeq != rSeq { return lSeq < rSeq }
+                return lhs.uuidString < rhs.uuidString
+            }), let content = map[bestID] {
+                return content
+            }
+        }
+
+        for otherWKey in latestDocumentContentsByWorkspace.keys.sorted() {
+            if let content = latestDocumentContentsByWorkspace[otherWKey]?[dKey] {
+                return content
+            }
+        }
+        return nil
     }
 
     // MARK: - Executable Resolution Helpers

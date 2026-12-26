@@ -4,6 +4,140 @@ import XCTest
 @testable import SwiftFlash
 
 final class AutoUpdateTests: XCTestCase {
+    private final class BlockingGate: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var armed: Bool
+        private var entered = false
+        private var released = false
+        private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+
+        init(armed: Bool = true) {
+            self.armed = armed
+        }
+
+        func arm() {
+            condition.lock()
+            armed = true
+            entered = false
+            released = false
+            condition.unlock()
+        }
+
+        func enterAndBlockIfArmed() {
+            condition.lock()
+            guard armed else {
+                condition.unlock()
+                return
+            }
+            armed = false
+            entered = true
+            let waiters = enteredWaiters
+            enteredWaiters.removeAll()
+            condition.unlock()
+
+            for w in waiters {
+                w.resume()
+            }
+
+            condition.lock()
+            while !released {
+                condition.wait()
+            }
+            condition.unlock()
+        }
+
+        func waitUntilEntered() async {
+            let alreadyEntered = condition.withLock { entered }
+            if alreadyEntered { return }
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = condition.withLock {
+                    if entered {
+                        return true
+                    }
+                    enteredWaiters.append(cont)
+                    return false
+                }
+                if shouldResumeImmediately {
+                    cont.resume()
+                }
+            }
+        }
+
+        func release() {
+            condition.lock()
+            released = true
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    private final class AsyncGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var released = false
+        private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+        func enterAndWait() async {
+            let waitersToResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                entered = true
+                let w = enteredWaiters
+                enteredWaiters.removeAll()
+                return w
+            }
+            for w in waitersToResume {
+                w.resume()
+            }
+
+            let alreadyReleased = lock.withLock { released }
+            if alreadyReleased { return }
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = lock.withLock {
+                    if released {
+                        return true
+                    }
+                    releaseWaiters.append(cont)
+                    return false
+                }
+                if shouldResumeImmediately {
+                    cont.resume()
+                }
+            }
+        }
+
+        func waitUntilEntered() async {
+            let alreadyEntered = lock.withLock { entered }
+            if alreadyEntered { return }
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = lock.withLock {
+                    if entered {
+                        return true
+                    }
+                    enteredWaiters.append(cont)
+                    return false
+                }
+                if shouldResumeImmediately {
+                    cont.resume()
+                }
+            }
+        }
+
+        func release() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                released = true
+                let w = releaseWaiters
+                releaseWaiters.removeAll()
+                return w
+            }
+            for w in waiters {
+                w.resume()
+            }
+        }
+    }
+
     private final class MockTransport: AutoUpdateTransport, @unchecked Sendable {
         private let lock = NSLock()
         var fetchResultQueue: [Result<ReleaseFetchResult, Error>] = []
@@ -13,12 +147,22 @@ final class AutoUpdateTests: XCTestCase {
         var downloadCallCount = 0
         var fetchCallCount = 0
         var receivedETags: [String?] = []
+        var fetchGates: [AsyncGate] = []
+        var fetchTextGates: [AsyncGate] = []
+        var downloadGates: [AsyncGate] = []
+        var emitDefaultDownloadProgress = true
+        var capturedProgressCallbacks: [@Sendable (Double?) -> Void] = []
 
         func fetchLatestRelease(url: URL, etag: String?, userAgent: String) async throws -> ReleaseFetchResult {
-            let next: Result<ReleaseFetchResult, Error>? = lock.withLock {
+            let (next, gate): (Result<ReleaseFetchResult, Error>?, AsyncGate?) = lock.withLock {
                 fetchCallCount += 1
                 receivedETags.append(etag)
-                return fetchResultQueue.isEmpty ? nil : fetchResultQueue.removeFirst()
+                let item = fetchResultQueue.isEmpty ? nil : fetchResultQueue.removeFirst()
+                let nextGate = fetchGates.isEmpty ? nil : fetchGates.removeFirst()
+                return (item, nextGate)
+            }
+            if let gate {
+                await gate.enterAndWait()
             }
             guard let next else {
                 throw AutoUpdateError.httpStatus(500)
@@ -27,7 +171,13 @@ final class AutoUpdateTests: XCTestCase {
         }
 
         func fetchText(url: URL, userAgent: String) async throws -> String {
-            let res = lock.withLock { checksumTextResult }
+            let (res, gate): (Result<String, Error>, AsyncGate?) = lock.withLock {
+                let nextGate = fetchTextGates.isEmpty ? nil : fetchTextGates.removeFirst()
+                return (checksumTextResult, nextGate)
+            }
+            if let gate {
+                await gate.enterAndWait()
+            }
             return try res.get()
         }
 
@@ -38,9 +188,17 @@ final class AutoUpdateTests: XCTestCase {
             userAgent: String,
             onProgress: @escaping @Sendable (Double?) -> Void
         ) async throws {
-            let (err, data) = lock.withLock {
+            let (gate, emitDefault): (AsyncGate?, Bool) = lock.withLock {
                 downloadCallCount += 1
-                return (downloadError, downloadData)
+                capturedProgressCallbacks.append(onProgress)
+                let nextGate = downloadGates.isEmpty ? nil : downloadGates.removeFirst()
+                return (nextGate, emitDefaultDownloadProgress)
+            }
+            if let gate {
+                await gate.enterAndWait()
+            }
+            let (err, data): (Error?, Data) = lock.withLock {
+                (downloadError, downloadData)
             }
             if let err { throw err }
             try FileManager.default.createDirectory(
@@ -48,8 +206,10 @@ final class AutoUpdateTests: XCTestCase {
                 withIntermediateDirectories: true
             )
             try data.write(to: destinationURL, options: .atomic)
-            onProgress(0.5)
-            onProgress(1.0)
+            if emitDefault {
+                onProgress(0.5)
+                onProgress(1.0)
+            }
         }
     }
 
@@ -490,5 +650,390 @@ final class AutoUpdateTests: XCTestCase {
                 )
             }
         }
+    }
+
+    // MARK: - 9. Cancellation Cleanup & Stale Callback Guards
+
+    @MainActor
+    func testCancellationDuringReleaseFetchRestoresIdleAndAllowsSubsequentCheck() async throws {
+        let tempRoot = try makeTempDir("swiftflash-cancel-fetch")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let dummyZip = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let releaseJSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(dummyZip.sha256)")
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fetchGate = AsyncGate()
+        let transport = MockTransport()
+        transport.downloadData = dummyZip.data
+        transport.fetchGates = [fetchGate]
+        transport.fetchResultQueue = [
+            .success(.fetched(data: releaseJSON, etag: "\"etag-1\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-2\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in }
+        )
+
+        let cancelledTask = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+
+        await fetchGate.waitUntilEntered()
+        XCTAssertEqual(manager.state, .checking)
+        XCTAssertTrue(manager.isManualCheckActive)
+
+        cancelledTask.cancel()
+        fetchGate.release()
+        await cancelledTask.value
+
+        XCTAssertEqual(manager.state, .idle)
+        XCTAssertFalse(manager.isManualCheckActive)
+
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(transport.fetchCallCount, 2)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+    }
+
+    @MainActor
+    func testCancellationDuringChecksumFetchRestoresPreviousReadyReleaseAndResetsManualFlag() async throws {
+        let tempRoot = try makeTempDir("swiftflash-cancel-checksum")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let zip150 = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let zip160 = try makeDummyZip(version: "1.6.0", in: zipBuildDir)
+        let release150JSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(zip150.sha256)")
+        let release160JSON = makeReleaseJSON(tagName: "v1.6.0", version: "1.6.0", digest: nil, includeSHAAsset: true)
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let checksumGate = AsyncGate()
+        let transport = MockTransport()
+        transport.downloadData = zip150.data
+        transport.checksumTextResult = .success("\(zip160.sha256)  SwiftFlash-v1.6.0.zip\n")
+        transport.fetchResultQueue = [
+            .success(.fetched(data: release150JSON, etag: "\"etag-150\"")),
+            .success(.fetched(data: release160JSON, etag: "\"etag-160\"")),
+            .success(.fetched(data: release160JSON, etag: "\"etag-160-retry\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in }
+        )
+
+        // Stage v1.5.0 first so previousReadyRelease is non-nil.
+        await manager.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+
+        // Next check fetches v1.6.0 and pauses in fetchText for .sha256.
+        transport.downloadData = zip160.data
+        transport.fetchTextGates = [checksumGate]
+
+        let bgTask = Task {
+            await manager.checkForUpdates(userInitiated: false)
+        }
+        await checksumGate.waitUntilEntered()
+        XCTAssertEqual(manager.state, .checking)
+
+        // Escalate the in-flight background check via a manual check call.
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertTrue(manager.isManualCheckActive)
+
+        bgTask.cancel()
+        checksumGate.release()
+        await bgTask.value
+
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+
+        // Subsequent check proceeds and stages v1.6.0.
+        await manager.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(transport.fetchCallCount, 3)
+        XCTAssertEqual(manager.readyRelease?.version, "1.6.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+    }
+
+    @MainActor
+    func testCancellationDuringDownloadRestoresIdleAndAllowsSubsequentCheck() async throws {
+        let tempRoot = try makeTempDir("swiftflash-cancel-download")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let dummyZip = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let releaseJSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(dummyZip.sha256)")
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let downloadGate = AsyncGate()
+        let transport = MockTransport()
+        transport.downloadData = dummyZip.data
+        transport.downloadGates = [downloadGate]
+        transport.fetchResultQueue = [
+            .success(.fetched(data: releaseJSON, etag: "\"etag-1\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-2\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in }
+        )
+
+        let cancelledTask = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+
+        await downloadGate.waitUntilEntered()
+        XCTAssertEqual(manager.state, .downloading(version: "1.5.0", progress: nil))
+        XCTAssertTrue(manager.isManualCheckActive)
+
+        cancelledTask.cancel()
+        downloadGate.release()
+        await cancelledTask.value
+
+        XCTAssertEqual(manager.state, .idle)
+        XCTAssertFalse(manager.isManualCheckActive)
+
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(transport.fetchCallCount, 2)
+        XCTAssertEqual(transport.downloadCallCount, 2)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+    }
+
+    @MainActor
+    func testCancellationDuringDetachedExtractionRestoresState() async throws {
+        let tempRoot = try makeTempDir("swiftflash-cancel-extract")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let dummyZip = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let releaseJSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(dummyZip.sha256)")
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let verifyGate = BlockingGate(armed: true)
+
+        let transport = MockTransport()
+        transport.downloadData = dummyZip.data
+        transport.fetchResultQueue = [
+            .success(.fetched(data: releaseJSON, etag: "\"etag-1\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-2\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in
+                verifyGate.enterAndBlockIfArmed()
+            }
+        )
+
+        let extractTask = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+        await verifyGate.waitUntilEntered()
+        if case .downloading(let version, _) = manager.state {
+            XCTAssertEqual(version, "1.5.0")
+        } else {
+            XCTFail("Expected .downloading during extraction, got \(manager.state)")
+        }
+
+        extractTask.cancel()
+        verifyGate.release()
+        await extractTask.value
+
+        XCTAssertEqual(manager.state, .idle)
+        XCTAssertFalse(manager.isManualCheckActive)
+
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(transport.fetchCallCount, 2)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+    }
+
+    @MainActor
+    func testCancellationDuringDetachedStagedVerificationRestoresState() async throws {
+        let tempRoot = try makeTempDir("swiftflash-cancel-staged-verify")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let dummyZip = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let releaseJSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(dummyZip.sha256)")
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let verifyGate = BlockingGate(armed: false)
+
+        let transport = MockTransport()
+        transport.downloadData = dummyZip.data
+        transport.fetchResultQueue = [
+            .success(.fetched(data: releaseJSON, etag: "\"etag-1\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-2\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-3\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in
+                verifyGate.enterAndBlockIfArmed()
+            }
+        )
+
+        // Stage v1.5.0 on disk first.
+        await manager.checkForUpdates(userInitiated: false)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+
+        // Next check enters Task.detached hasValidStagedUpdate and pauses in bundleVerifier.
+        verifyGate.arm()
+        let stagedVerifyTask = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+        await verifyGate.waitUntilEntered()
+        XCTAssertEqual(manager.state, .checking)
+        XCTAssertTrue(manager.isManualCheckActive)
+
+        stagedVerifyTask.cancel()
+        verifyGate.release()
+        await stagedVerifyTask.value
+
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+
+        await manager.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(transport.fetchCallCount, 3)
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
+    }
+
+    @MainActor
+    func testStaleDownloadProgressFromCancelledTaskDoesNotOverwriteNewerTask() async throws {
+        let tempRoot = try makeTempDir("swiftflash-stale-progress")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let zipBuildDir = tempRoot.appendingPathComponent("zip-build", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipBuildDir, withIntermediateDirectories: true)
+
+        let dummyZip = try makeDummyZip(version: "1.5.0", in: zipBuildDir)
+        let releaseJSON = makeReleaseJSON(tagName: "v1.5.0", version: "1.5.0", digest: "sha256:\(dummyZip.sha256)")
+
+        let suiteName = "AutoUpdateTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let downloadGate1 = AsyncGate()
+        let downloadGate2 = AsyncGate()
+        let transport = MockTransport()
+        transport.downloadData = dummyZip.data
+        transport.emitDefaultDownloadProgress = false
+        transport.downloadGates = [downloadGate1, downloadGate2]
+        transport.fetchResultQueue = [
+            .success(.fetched(data: releaseJSON, etag: "\"etag-1\"")),
+            .success(.fetched(data: releaseJSON, etag: "\"etag-2\""))
+        ]
+
+        let manager = AutoUpdateManager(
+            releaseAPIURL: AutoUpdateManager.officialReleaseAPIURL,
+            userDefaults: defaults,
+            updatesDirectory: updatesDir,
+            currentVersion: SemanticVersion(major: 1, minor: 4, patch: 2),
+            currentAppBundleURL: tempRoot.appendingPathComponent("SwiftFlash.app"),
+            transport: transport,
+            bundleVerifier: { _, _, _, _ in }
+        )
+
+        // Task 1 enters downloadFile and exits via CancellationError (even when transport throws CancellationError).
+        let task1 = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+        await downloadGate1.waitUntilEntered()
+        let staleProgress = transport.capturedProgressCallbacks[0]
+
+        transport.downloadError = CancellationError()
+        task1.cancel()
+        downloadGate1.release()
+        await task1.value
+        XCTAssertEqual(manager.state, .idle)
+        guard manager.state == .idle else { return }
+
+        // Task 2 enters downloadFile for the exact same version.
+        transport.downloadError = nil
+        let task2 = Task {
+            await manager.checkForUpdates(userInitiated: true)
+        }
+        await downloadGate2.waitUntilEntered()
+        let currentProgress = transport.capturedProgressCallbacks[1]
+
+        currentProgress(0.25)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(manager.state, .downloading(version: "1.5.0", progress: 0.25))
+
+        // Late progress callback from cancelled Task 1 must NOT overwrite Task 2's progress.
+        staleProgress(0.95)
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(manager.state, .downloading(version: "1.5.0", progress: 0.25))
+
+        downloadGate2.release()
+        await task2.value
+        XCTAssertEqual(manager.readyRelease?.version, "1.5.0")
+        XCTAssertFalse(manager.isManualCheckActive)
     }
 }

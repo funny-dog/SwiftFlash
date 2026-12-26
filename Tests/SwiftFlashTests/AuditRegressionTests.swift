@@ -52,6 +52,54 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(collected, ["第一行🚀", "第二行中文", "尾行无换行"])
     }
 
+    func testIncrementalLineDecoderMatchesAcrossWholeByteByByteAndAllTwoChunkSplits() {
+        let cases: [(input: String, expected: [String])] = [
+            ("a\r\nb\r\n", ["a", "b"]),
+            ("第一行🚀\r\n\r\n第二行e\u{0301}中文\r\nmid\rinner\n\n尾行无换行", [
+                "第一行🚀",
+                "第二行e\u{0301}中文",
+                "mid\rinner",
+                "尾行无换行"
+            ]),
+            ("alpha\r\nbeta\r", ["alpha", "beta"]),
+            ("\r\n\r", [])
+        ]
+
+        for (caseIdx, testCase) in cases.enumerated() {
+            let raw = Data(testCase.input.utf8)
+
+            // (a) Whole chunk
+            var wholeDecoder = IncrementalLineDecoder()
+            var wholeLines = wholeDecoder.append(raw)
+            wholeLines.append(contentsOf: wholeDecoder.flush())
+            XCTAssertEqual(wholeLines, testCase.expected, "Case \(caseIdx) failed for whole chunk")
+
+            // (b) Byte-by-byte
+            var byteDecoder = IncrementalLineDecoder()
+            var byteLines: [String] = []
+            for i in 0..<raw.count {
+                byteLines.append(contentsOf: byteDecoder.append(raw.subdata(in: i..<(i + 1))))
+            }
+            byteLines.append(contentsOf: byteDecoder.flush())
+            XCTAssertEqual(byteLines, testCase.expected, "Case \(caseIdx) failed for byte-by-byte")
+            XCTAssertEqual(wholeLines, byteLines, "Case \(caseIdx) diverged between whole and byte-by-byte")
+
+            // (c) Every single possible 2-chunk split point (using sliced Data to also verify non-zero startIndex)
+            for split in 0...raw.count {
+                var splitDecoder = IncrementalLineDecoder()
+                var splitLines: [String] = []
+                splitLines.append(contentsOf: splitDecoder.append(raw[raw.startIndex..<(raw.startIndex + split)]))
+                splitLines.append(contentsOf: splitDecoder.append(raw[(raw.startIndex + split)..<raw.endIndex]))
+                splitLines.append(contentsOf: splitDecoder.flush())
+                XCTAssertEqual(
+                    splitLines,
+                    testCase.expected,
+                    "Case \(caseIdx) failed at 2-chunk split \(split)/\(raw.count)"
+                )
+            }
+        }
+    }
+
     // MARK: - 2. ProcessRunner (Large stdout+stderr without deadlock & timeout)
 
     func testProcessRunnerReadsLargeStdoutAndStderrWithoutDeadlock() {

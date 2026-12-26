@@ -116,6 +116,14 @@ struct BottomPanelView: View {
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(Color(nsColor: ZedTheme.function))
                 }
+                if !workspace.isLoadingReferences && workspace.referenceResultSource == .localFastSearch && !workspace.referenceResults.isEmpty {
+                    Text(L10n("navigation.source.localFast"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.typeName).opacity(0.14)))
+                }
                 if workspace.isLoadingReferences {
                     ProgressView()
                         .scaleEffect(0.5)

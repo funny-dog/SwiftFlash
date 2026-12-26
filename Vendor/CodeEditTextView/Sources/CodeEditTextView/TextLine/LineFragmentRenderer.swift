@@ -70,13 +70,15 @@ public final class LineFragmentRenderer {
 
         var currentPosition: CGFloat = 0.0
         var currentLocation = 0
+        let baselineY = lineFragment.fixedBaselineOffset.map { yPos + $0 }
+            ?? (yPos + lineFragment.height - lineFragment.descent + (lineFragment.heightDifference / 2))
         for content in lineFragment.contents {
             context.saveGState()
             switch content.data {
             case .text(let ctLine):
                 context.textPosition = CGPoint(
                     x: currentPosition,
-                    y: yPos + lineFragment.height - lineFragment.descent + (lineFragment.heightDifference/2)
+                    y: baselineY
                 ).pixelAligned
                 CTLineDraw(ctLine, context)
 
@@ -219,9 +221,11 @@ public final class LineFragmentRenderer {
         xOffset: CGFloat,
         lineFragment: LineFragment
     ) -> CGPoint {
+        let baselineY = lineFragment.fixedBaselineOffset.map { basePosition.y + $0 }
+            ?? (basePosition.y + lineFragment.height - lineFragment.descent + (lineFragment.heightDifference / 2))
         return CGPoint(
             x: basePosition.x + xOffset,
-            y: basePosition.y + lineFragment.height - lineFragment.descent + (lineFragment.heightDifference/2)
+            y: baselineY
         )
     }
 

@@ -29,6 +29,10 @@ extension TextView {
         }
 
         // Can't insert an empty string into an empty range. One must be not empty
+        // One keystroke at multiple carets should undo in one step.
+        let group = ranges.count > 1 && !skipUpdateSelection && _undoManager?.isGrouping == false
+        let previous = group ? selectionManager.textSelections.map(\.range) : []
+        if group { _undoManager?.beginUndoGrouping() }
         for range in ranges.sorted(by: { $0.location > $1.location }) where valid(range: range, string: string) {
             delegate?.textView(self, willReplaceContentsIn: range, with: string)
 
@@ -46,6 +50,9 @@ extension TextView {
             delegate?.textView(self, didReplaceContentsIn: range, with: string)
         }
 
+        if group {
+            _undoManager?.endBatchEdit(before: previous, after: selectionManager.textSelections.map(\.range))
+        }
         textStorage.endEditing()
 
         if !skipUpdateSelection {

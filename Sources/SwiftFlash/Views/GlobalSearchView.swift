@@ -2,13 +2,6 @@ import AppKit
 import SwiftUI
 
 struct GlobalSearchView: View {
-    private struct FileSearchGroup: Identifiable {
-        var id: String { url.standardized.path }
-        let url: URL
-        let relativePath: String
-        let matches: [SearchMatch]
-    }
-
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
     @FocusState private var isSearchFocused: Bool
@@ -17,22 +10,8 @@ struct GlobalSearchView: View {
     @State private var collapsedFilePaths: Set<String> = []
     @State private var keyMonitor: Any?
 
-    private var groupedResults: [FileSearchGroup] {
-        var order: [String] = []
-        var map: [String: (url: URL, rel: String, matches: [SearchMatch])] = [:]
-        for match in workspace.searchResults {
-            let key = match.url.standardized.path
-            if map[key] == nil {
-                order.append(key)
-                map[key] = (match.url, match.relativePath, [match])
-            } else {
-                map[key]?.matches.append(match)
-            }
-        }
-        return order.compactMap { key in
-            guard let item = map[key] else { return nil }
-            return FileSearchGroup(url: item.url, relativePath: item.rel, matches: item.matches)
-        }
+    private var groupedResults: [SearchResultFileGroup] {
+        workspace.searchState.groupedResults
     }
 
     private var visibleOrderedMatches: [SearchMatch] {
@@ -281,7 +260,7 @@ struct GlobalSearchView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(groupedResults) { group in
+                        ForEach(searchState.groupedResults) { group in
                             let isCollapsed = collapsedFilePaths.contains(group.id)
                             fileGroupHeader(group: group, isCollapsed: isCollapsed)
 
@@ -434,7 +413,7 @@ struct GlobalSearchView: View {
                             "search.matchesLinesFilesFormat",
                             searchState.totalOccurrenceCount,
                             searchState.searchResults.count,
-                            groupedResults.count
+                            searchState.groupedResults.count
                         ))
                         .font(.system(size: 10.5))
                         .foregroundColor(Color(nsColor: ZedTheme.mutedText))
@@ -453,7 +432,7 @@ struct GlobalSearchView: View {
 
             Spacer()
 
-            if !groupedResults.isEmpty {
+            if !searchState.groupedResults.isEmpty {
                 miniIconButton("chevron.up", help: L10n("search.prevResult")) {
                     workspace.selectPreviousSearchResult()
                 }
@@ -464,7 +443,7 @@ struct GlobalSearchView: View {
                     collapsedFilePaths.removeAll()
                 }
                 miniIconButton("arrow.down.right.and.arrow.up.left", help: L10n("search.collapseAll")) {
-                    collapsedFilePaths = Set(groupedResults.map(\.id))
+                    collapsedFilePaths = Set(searchState.groupedResults.map(\.id))
                 }
             }
         }
@@ -550,7 +529,7 @@ struct GlobalSearchView: View {
         .frame(width: 260)
     }
 
-    private func fileGroupHeader(group: FileSearchGroup, isCollapsed: Bool) -> some View {
+    private func fileGroupHeader(group: SearchResultFileGroup, isCollapsed: Bool) -> some View {
         let lang = CodeLanguage.detect(from: group.url)
         return HStack(spacing: 5) {
             Button {

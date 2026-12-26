@@ -201,18 +201,51 @@ public final class EmphasisManager {
 
     private func makeShapePath(forStyle emphasisStyle: EmphasisStyle, range: NSRange) -> NSBezierPath? {
         switch emphasisStyle {
-        case .standard, .outline:
+        case .standard:
             return textView?.layoutManager.roundedPathForRange(range, cornerRadius: emphasisStyle.shapeRadius)
+        case .outline:
+            guard let layoutManager = textView?.layoutManager else {
+                return nil
+            }
+            let rects = layoutManager.rectsFor(range: range)
+            guard !rects.isEmpty else { return nil }
+            let verticalInset: CGFloat
+            if let metrics = layoutManager.currentUniformLineMetrics(), metrics.lineHeight > metrics.glyphHeight + 3 {
+                verticalInset = min(2.0, floor((metrics.lineHeight - metrics.glyphHeight) * 0.28))
+            } else {
+                verticalInset = 0
+            }
+            let path = NSBezierPath()
+            let radius = emphasisStyle.shapeRadius
+            for rawRect in rects {
+                let insetRect = NSRect(
+                    x: rawRect.minX - 0.5,
+                    y: rawRect.minY + verticalInset,
+                    width: rawRect.width + 1.0,
+                    height: max(4, rawRect.height - verticalInset * 2.0)
+                )
+                path.appendRoundedRect(insetRect, xRadius: radius, yRadius: radius)
+            }
+            return path
         case .underline:
             guard let layoutManager = textView?.layoutManager else {
                 return nil
             }
-            let lineHeight = layoutManager.estimateLineHeight()
-            let lineBottomPadding = (lineHeight - (lineHeight / layoutManager.lineHeightMultiplier)) / 4
             let path = NSBezierPath()
-            for rect in layoutManager.rectsFor(range: range) {
-                path.move(to: NSPoint(x: rect.minX, y: rect.maxY - lineBottomPadding))
-                path.line(to: NSPoint(x: rect.maxX, y: rect.maxY - lineBottomPadding))
+            if let metrics = layoutManager.currentUniformLineMetrics() {
+                let underlineOffset = min(metrics.lineHeight - 1.5, metrics.baselineOffset + 3.0)
+                for rect in layoutManager.rectsFor(range: range) {
+                    let y = rect.minY + underlineOffset
+                    path.move(to: NSPoint(x: rect.minX, y: y))
+                    path.line(to: NSPoint(x: rect.maxX, y: y))
+                }
+            } else {
+                let lineHeight = layoutManager.estimateLineHeight()
+                let lineBottomPadding = (lineHeight - (lineHeight / layoutManager.lineHeightMultiplier)) / 4
+                for rect in layoutManager.rectsFor(range: range) {
+                    path.move(to: NSPoint(x: rect.minX, y: rect.maxY - lineBottomPadding))
+                    path.line(to: NSPoint(x: rect.maxX, y: rect.maxY - lineBottomPadding))
+                }
             }
             return path
         }
@@ -237,14 +270,13 @@ public final class EmphasisManager {
             layer.strokeColor = color.cgColor
             layer.fillColor = nil
             layer.opacity = emphasis.flash ? 0.0 : 1.0
-            layer.zPosition = 1
+            layer.zPosition = -1
         case let .outline(color, shouldFill):
-            layer.cornerRadius = 2.5
-            layer.borderColor = color.cgColor
-            layer.borderWidth = 0.5
+            layer.strokeColor = shouldFill ? nil : color.cgColor
+            layer.lineWidth = shouldFill ? 0.0 : 1.0
             layer.fillColor = shouldFill ? color.cgColor : nil
             layer.opacity = emphasis.flash ? 0.0 : 1.0
-            layer.zPosition = 1
+            layer.zPosition = -1
         }
 
         if shapePath.isEmpty {

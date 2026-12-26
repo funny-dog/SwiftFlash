@@ -146,30 +146,125 @@ enum LexicalBlockState: UInt8, Equatable, Sendable {
     case backtickString = 4
 }
 
+struct LexicalEntryLookup: Equatable, Sendable {
+    let state: LexicalBlockState
+    /// `false` when computed from a bounded lookback window far past the last exact checkpoint.
+    let isExact: Bool
+}
+
 struct LexicalCheckpointTable: Sendable {
     static let strideLines = 128
+    static let approximateLookbackLines = 96
+    static let defaultInitialLines = 2048
+    static let defaultBatchLines = 2048
 
     /// Entry state at line `index * strideLines`.
     private(set) var states: [LexicalBlockState] = [.normal]
     /// UTF-16 offset of line `index * strideLines`.
     private(set) var lineStarts: [Int] = [0]
+    /// Exact scanning frontier (UTF-16 offset & 0-based line count processed so far).
+    private(set) var exactEndOffset: Int = 0
+    private(set) var exactLineEnd: Int = 0
+    private(set) var isComplete: Bool = true
+    private var frontierState: LexicalBlockState = .normal
 
     static func build(for nsText: NSString, language: CodeLanguage) -> LexicalCheckpointTable {
         var table = LexicalCheckpointTable()
-        table.rebuild(fromCheckpointIndex: 0, in: nsText, language: language)
+        table.rebuild(fromCheckpointIndex: 0, in: nsText, language: language, maxLines: nil)
         return table
+    }
+
+    /// Builds only the first `maxInitialLines` checkpoints synchronously so large files open immediately.
+    static func initialPartial(
+        for nsText: NSString,
+        language: CodeLanguage,
+        maxInitialLines: Int = defaultInitialLines
+    ) -> LexicalCheckpointTable {
+        var table = LexicalCheckpointTable()
+        table.rebuild(fromCheckpointIndex: 0, in: nsText, language: language, maxLines: max(strideLines, maxInitialLines))
+        return table
+    }
+
+    /// Advances the exact checkpoint frontier by up to `batchLines` lines.
+    /// Returns the newly exact UTF-16 offset range if work was done, or `nil` when already complete.
+    mutating func advanceCheckpoints(
+        batchLines: Int = defaultBatchLines,
+        in nsText: NSString,
+        language: CodeLanguage
+    ) -> Range<Int>? {
+        let totalLen = nsText.length
+        guard !isComplete, totalLen > 0 else {
+            isComplete = true
+            exactEndOffset = totalLen
+            return nil
+        }
+        guard language != .plainText, language != .markdown, language != .json, language != .diff else {
+            let start = exactEndOffset
+            isComplete = true
+            exactEndOffset = totalLen
+            return start..<totalLen
+        }
+
+        let startOffset = min(exactEndOffset, totalLen)
+        var offset = startOffset
+        var lineIndex = exactLineEnd
+        var currentState = frontierState
+        var processedLines = 0
+        let limit = max(Self.strideLines, batchLines)
+
+        while offset < totalLen && processedLines < limit {
+            let nextLineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+            let lineEnd = nextLineRange.location + nextLineRange.length
+            currentState = SyntaxHighlighter.advanceLexicalState(
+                in: nsText,
+                range: NSRange(location: offset, length: max(0, lineEnd - offset)),
+                initialState: currentState,
+                language: language
+            )
+            offset = lineEnd
+            lineIndex += 1
+            processedLines += 1
+            if lineIndex % Self.strideLines == 0 && offset < totalLen {
+                states.append(currentState)
+                lineStarts.append(offset)
+            }
+            if lineEnd <= nextLineRange.location {
+                break
+            }
+        }
+
+        exactEndOffset = offset
+        exactLineEnd = lineIndex
+        frontierState = currentState
+        isComplete = (offset >= totalLen)
+        return offset > startOffset ? startOffset..<offset : nil
     }
 
     mutating func update(fromLine editedLine: Int, in nsText: NSString, language: CodeLanguage) {
         let targetIdx = max(0, editedLine / Self.strideLines)
         if targetIdx >= states.count || targetIdx >= lineStarts.count {
-            rebuild(fromCheckpointIndex: 0, in: nsText, language: language)
+            if isComplete {
+                rebuild(fromCheckpointIndex: 0, in: nsText, language: language, maxLines: nil)
+            } else {
+                // Keep partial table intact; wait for background convergence to reach this line.
+                exactEndOffset = min(exactEndOffset, nsText.length)
+            }
             return
         }
-        rebuild(fromCheckpointIndex: targetIdx, in: nsText, language: language)
+        rebuild(
+            fromCheckpointIndex: targetIdx,
+            in: nsText,
+            language: language,
+            maxLines: isComplete ? nil : Self.defaultInitialLines
+        )
     }
 
-    private mutating func rebuild(fromCheckpointIndex startIdx: Int, in nsText: NSString, language: CodeLanguage) {
+    private mutating func rebuild(
+        fromCheckpointIndex startIdx: Int,
+        in nsText: NSString,
+        language: CodeLanguage,
+        maxLines: Int?
+    ) {
         let totalLen = nsText.length
         if startIdx == 0 || states.isEmpty || lineStarts.isEmpty {
             states = [.normal]
@@ -181,6 +276,10 @@ struct LexicalCheckpointTable: Sendable {
         }
 
         guard totalLen > 0, language != .plainText, language != .markdown, language != .json, language != .diff else {
+            exactEndOffset = totalLen
+            exactLineEnd = 0
+            frontierState = .normal
+            isComplete = true
             return
         }
 
@@ -188,8 +287,12 @@ struct LexicalCheckpointTable: Sendable {
         var offset = min(lineStarts[startCheckpoint], totalLen)
         var currentState = states[startCheckpoint]
         var lineIndex = startCheckpoint * Self.strideLines
+        var processedLines = 0
 
         while offset < totalLen {
+            if let maxLines, processedLines >= maxLines {
+                break
+            }
             let nextLineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
             let lineEnd = nextLineRange.location + nextLineRange.length
             currentState = SyntaxHighlighter.advanceLexicalState(
@@ -200,6 +303,7 @@ struct LexicalCheckpointTable: Sendable {
             )
             offset = lineEnd
             lineIndex += 1
+            processedLines += 1
             if lineIndex % Self.strideLines == 0 && offset < totalLen {
                 states.append(currentState)
                 lineStarts.append(offset)
@@ -208,6 +312,58 @@ struct LexicalCheckpointTable: Sendable {
                 break
             }
         }
+
+        exactEndOffset = offset
+        exactLineEnd = lineIndex
+        frontierState = currentState
+        isComplete = (offset >= totalLen)
+    }
+
+    /// Fast lexical state lookup that never blocks the main thread on far jumps:
+    /// when `targetOffset` lies far past the exact checkpoint frontier, scans only a bounded
+    /// `approximateLookbackLines` window before `targetOffset` and reports `isExact: false`.
+    func lookupEntryState(
+        atUTF16Offset targetOffset: Int,
+        in nsText: NSString,
+        language: CodeLanguage,
+        approximateLookbackLines: Int = LexicalCheckpointTable.approximateLookbackLines
+    ) -> LexicalEntryLookup {
+        let clamped = max(0, min(targetOffset, nsText.length))
+        guard clamped > 0, !lineStarts.isEmpty, states.count == lineStarts.count else {
+            return LexicalEntryLookup(state: .normal, isExact: true)
+        }
+        guard language != .plainText, language != .markdown, language != .json, language != .diff else {
+            return LexicalEntryLookup(state: .normal, isExact: true)
+        }
+
+        // Exact path when covered by the built checkpoint frontier.
+        if isComplete || clamped <= exactEndOffset {
+            return LexicalEntryLookup(
+                state: exactEntryState(atUTF16Offset: clamped, in: nsText, language: language),
+                isExact: true
+            )
+        }
+
+        // Far jump past exact frontier: compute immediate bounded-window approximate state.
+        let lookbackStart = Self.lookbackLineStartOffset(
+            from: clamped,
+            linesBack: max(1, approximateLookbackLines),
+            in: nsText
+        )
+        // If lookback actually reaches back into our exact frontier, upgrade to exact!
+        if lookbackStart <= exactEndOffset {
+            return LexicalEntryLookup(
+                state: exactEntryState(atUTF16Offset: clamped, in: nsText, language: language),
+                isExact: true
+            )
+        }
+        let approxState = SyntaxHighlighter.advanceLexicalState(
+            in: nsText,
+            range: NSRange(location: lookbackStart, length: clamped - lookbackStart),
+            initialState: .normal,
+            language: language
+        )
+        return LexicalEntryLookup(state: approxState, isExact: false)
     }
 
     func entryState(atUTF16Offset targetOffset: Int, in nsText: NSString, language: CodeLanguage) -> LexicalBlockState {
@@ -215,6 +371,10 @@ struct LexicalCheckpointTable: Sendable {
         guard clamped > 0, !lineStarts.isEmpty, states.count == lineStarts.count else {
             return .normal
         }
+        return exactEntryState(atUTF16Offset: clamped, in: nsText, language: language)
+    }
+
+    private func exactEntryState(atUTF16Offset clamped: Int, in nsText: NSString, language: CodeLanguage) -> LexicalBlockState {
         // Binary search for the nearest checkpoint with lineStarts[idx] <= clamped
         var lo = 0
         var hi = lineStarts.count - 1
@@ -237,6 +397,18 @@ struct LexicalCheckpointTable: Sendable {
             initialState: startState,
             language: language
         )
+    }
+
+    static func lookbackLineStartOffset(from offset: Int, linesBack: Int, in nsText: NSString) -> Int {
+        var pos = max(0, min(offset, nsText.length))
+        pos = nsText.lineRange(for: NSRange(location: pos, length: 0)).location
+        var remaining = linesBack
+        while remaining > 0 && pos > 0 {
+            let prevRange = nsText.lineRange(for: NSRange(location: pos - 1, length: 0))
+            pos = prevRange.location
+            remaining -= 1
+        }
+        return pos
     }
 }
 

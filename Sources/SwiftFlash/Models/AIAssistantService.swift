@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 
 // MARK: - AI assistant settings (inline completion etc.)
@@ -95,6 +96,18 @@ struct AIBalanceInfo: Equatable, Sendable {
     }
 }
 
+struct AIChatResponse: Equatable, Sendable {
+    let content: String
+    let finishReason: String?
+
+    var isTruncatedByLength: Bool {
+        guard let reason = finishReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return reason == "length" || reason == "max_tokens"
+    }
+}
+
 // MARK: - Chat client
 
 enum AIChatClient {
@@ -130,32 +143,78 @@ enum AIChatClient {
         )
     }
 
-    /// Multi-turn OpenAI-compatible chat completion. Cancellable via task cancellation.
-    static func chat(
+    /// Canonical provider+endpoint signature used to prevent auto-forwarding history across endpoints.
+    static func endpointSignature(for config: CommitMessageAIConfig) -> String {
+        let normalizedEndpoint = CommitMessageGenerator.completionsEndpointURL(from: config.apiURL)?
+            .absoluteString.lowercased()
+            ?? config.apiURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let provider = config.providerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(provider)|\(normalizedEndpoint)"
+    }
+
+    /// Canonical metadata cache signature (endpoint + provider + source + key env var) so cached models/balance
+    /// never leak across account or endpoint switches.
+    static func metadataSignature(for config: CommitMessageAIConfig) -> String {
+        let endpointSig = endpointSignature(for: config)
+        let source = config.sourceLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let envVar = config.apiKeyEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(endpointSig)|\(source)|\(envVar)"
+    }
+
+    private static func makeNoRedirectSession(
+        for url: URL,
+        timeout: TimeInterval,
+        sessionConfiguration: URLSessionConfiguration?
+    ) -> URLSession {
+        let sessionConfig = (sessionConfiguration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = timeout
+        sessionConfig.timeoutIntervalForResource = timeout
+        if CommitMessageGenerator.isLoopbackHost(url.host) {
+            sessionConfig.connectionProxyDictionary = [:]
+        }
+        return URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }
+
+    /// Parses an OpenAI-compatible chat completion JSON payload, preserving `finish_reason`.
+    static func parseChatResponse(from data: Data) throws -> AIChatResponse {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let message = first["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw CommitMessageGeneratorError.emptyResponse
+        }
+        let finishReason = first["finish_reason"] as? String
+        return AIChatResponse(content: content, finishReason: finishReason)
+    }
+
+    /// Multi-turn OpenAI-compatible chat completion returning content and finish metadata.
+    static func chatDetailed(
         config: CommitMessageAIConfig,
         messages: [[String: String]],
         maxTokens: Int,
         temperature: Double = 0,
-        timeout: TimeInterval = 15
-    ) async throws -> String {
+        timeout: TimeInterval = 15,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        maxResponseBytes: Int = AIChatClient.maxResponseBytes,
+        apiKeyOverride: String? = nil
+    ) async throws -> AIChatResponse {
         guard let endpointURL = CommitMessageGenerator.completionsEndpointURL(from: config.apiURL) else {
             throw CommitMessageGeneratorError.invalidEndpointURL
         }
 
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = timeout
-        sessionConfig.timeoutIntervalForResource = timeout
-        if CommitMessageGenerator.isLoopbackHost(endpointURL.host) {
-            sessionConfig.connectionProxyDictionary = [:]
-        }
-        let session = URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let session = makeNoRedirectSession(
+            for: endpointURL,
+            timeout: timeout,
+            sessionConfiguration: sessionConfiguration
+        )
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let apiKey = CommitMessageGenerator.resolveAPIKey(config: config), !apiKey.isEmpty {
+        if let apiKey = apiKeyOverride ?? CommitMessageGenerator.resolveAPIKey(config: config), !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
@@ -167,11 +226,11 @@ enum AIChatClient {
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: request)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse, data.count <= maxResponseBytes else {
-            throw CommitMessageGeneratorError.invalidHTTPResponse
-        }
+        let (data, http) = try await CommitMessageGenerator.readBoundedHTTPResponse(
+            session: session,
+            request: request,
+            maxBytes: maxResponseBytes
+        )
         guard (200..<300).contains(http.statusCode) else {
             var message = ""
             if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -184,13 +243,24 @@ enum AIChatClient {
                 message: CommitMessageGenerator.redactSecrets(in: message)
             )
         }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let content = message["content"] as? String else {
-            throw CommitMessageGeneratorError.emptyResponse
-        }
-        return content
+        return try parseChatResponse(from: data)
+    }
+
+    /// Multi-turn OpenAI-compatible chat completion. Cancellable via task cancellation.
+    static func chat(
+        config: CommitMessageAIConfig,
+        messages: [[String: String]],
+        maxTokens: Int,
+        temperature: Double = 0,
+        timeout: TimeInterval = 15
+    ) async throws -> String {
+        try await chatDetailed(
+            config: config,
+            messages: messages,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            timeout: timeout
+        ).content
     }
 
     /// Derives the OpenAI-compatible `/models` endpoint URL from `apiURL`.
@@ -211,32 +281,34 @@ enum AIChatClient {
     /// Fetches available models from an OpenAI-compatible `/models` endpoint.
     static func fetchModels(
         config: CommitMessageAIConfig,
-        timeout: TimeInterval = 8
+        timeout: TimeInterval = 8,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        maxResponseBytes: Int = AIChatClient.maxResponseBytes,
+        apiKeyOverride: String? = nil
     ) async throws -> [AIModelInfo] {
         guard let endpointURL = modelsEndpointURL(from: config.apiURL) else {
             throw CommitMessageGeneratorError.invalidEndpointURL
         }
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = timeout
-        sessionConfig.timeoutIntervalForResource = timeout
-        if CommitMessageGenerator.isLoopbackHost(endpointURL.host) {
-            sessionConfig.connectionProxyDictionary = [:]
-        }
-        let session = URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let session = makeNoRedirectSession(
+            for: endpointURL,
+            timeout: timeout,
+            sessionConfiguration: sessionConfiguration
+        )
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
-        if let apiKey = CommitMessageGenerator.resolveAPIKey(config: config), !apiKey.isEmpty {
+        if let apiKey = apiKeyOverride ?? CommitMessageGenerator.resolveAPIKey(config: config), !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              data.count <= maxResponseBytes,
+        let (data, http) = try await CommitMessageGenerator.readBoundedHTTPResponse(
+            session: session,
+            request: request,
+            maxBytes: maxResponseBytes
+        )
+        guard (200..<300).contains(http.statusCode),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let list = json["data"] as? [[String: Any]] else {
             throw CommitMessageGeneratorError.invalidHTTPResponse
@@ -257,11 +329,15 @@ enum AIChatClient {
     /// For local loopback gateways, tries `<apiURL>/credits` first for detailed groups, then falls back to `/status`.
     static func fetchBalance(
         config: CommitMessageAIConfig,
-        timeout: TimeInterval = 8
+        timeout: TimeInterval = 8,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        maxResponseBytes: Int = AIChatClient.maxResponseBytes,
+        apiKeyOverride: String? = nil
     ) async -> AIBalanceInfo? {
-        guard let baseURL = URL(string: config.apiURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+        guard !Task.isCancelled,
+              let baseURL = URL(string: config.apiURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let host = baseURL.host?.lowercased(),
-              let apiKey = CommitMessageGenerator.resolveAPIKey(config: config),
+              let apiKey = apiKeyOverride ?? CommitMessageGenerator.resolveAPIKey(config: config),
               !apiKey.isEmpty else {
             return nil
         }
@@ -273,7 +349,9 @@ enum AIChatClient {
                 baseURL: baseURL,
                 providerKey: providerKey,
                 apiKey: apiKey,
-                timeout: timeout
+                timeout: timeout,
+                sessionConfiguration: sessionConfiguration,
+                maxResponseBytes: maxResponseBytes
             )
         }
 
@@ -310,10 +388,11 @@ enum AIChatClient {
         }
 
         guard let url = endpointURL else { return nil }
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = timeout
-        sessionConfig.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let session = makeNoRedirectSession(
+            for: url,
+            timeout: timeout,
+            sessionConfiguration: sessionConfiguration
+        )
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: url)
@@ -321,11 +400,13 @@ enum AIChatClient {
         request.timeoutInterval = timeout
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, http) = try? await CommitMessageGenerator.readBoundedHTTPResponse(
+            session: session,
+            request: request,
+            maxBytes: maxResponseBytes
+        ),
               !Task.isCancelled,
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              data.count <= maxResponseBytes else {
+              (200..<300).contains(http.statusCode) else {
             return nil
         }
         return parser(data)
@@ -335,13 +416,15 @@ enum AIChatClient {
         baseURL: URL,
         providerKey: String?,
         apiKey: String,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        sessionConfiguration: URLSessionConfiguration?,
+        maxResponseBytes: Int
     ) async -> AIBalanceInfo? {
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = timeout
-        sessionConfig.timeoutIntervalForResource = timeout
-        sessionConfig.connectionProxyDictionary = [:]
-        let session = URLSession(configuration: sessionConfig, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        let session = makeNoRedirectSession(
+            for: baseURL,
+            timeout: timeout,
+            sessionConfiguration: sessionConfiguration
+        )
         defer { session.invalidateAndCancel() }
 
         // 1. Prefer detailed `<apiURL>/credits` endpoint if exposed by the proxy.
@@ -352,15 +435,19 @@ enum AIChatClient {
             req.httpMethod = "GET"
             req.timeoutInterval = timeout
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            if let (data, response) = try? await session.data(for: req),
+            if let (data, http) = try? await CommitMessageGenerator.readBoundedHTTPResponse(
+                session: session,
+                request: req,
+                maxBytes: maxResponseBytes
+            ),
                !Task.isCancelled,
-               let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
-               data.count <= maxResponseBytes,
                let parsed = parseLocalProxyCreditsDetail(data) {
                 return parsed
             }
         }
+
+        guard !Task.isCancelled else { return nil }
 
         // 2. Fallback to `<origin>/status` -> `providers.<providerKey>.credits`.
         guard let providerKey, !providerKey.isEmpty,
@@ -376,11 +463,13 @@ enum AIChatClient {
         statusReq.httpMethod = "GET"
         statusReq.timeoutInterval = timeout
         statusReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await session.data(for: statusReq),
+        guard let (data, http) = try? await CommitMessageGenerator.readBoundedHTTPResponse(
+            session: session,
+            request: statusReq,
+            maxBytes: maxResponseBytes
+        ),
               !Task.isCancelled,
-              let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              data.count <= maxResponseBytes,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let providers = json["providers"] as? [String: Any] else {
             return nil
@@ -517,14 +606,8 @@ enum InlineCompletionEngine {
 
     /// Cleans raw model output into insertable text. Returns nil when nothing useful remains.
     static func sanitize(_ raw: String, prefix: String, suffix: String) -> String? {
-        var text = raw
-
         // Drop reasoning blocks.
-        if let regex = try? NSRegularExpression(pattern: #"<think\b[^>]*>[\s\S]*?(</think>|$)"#, options: [.caseInsensitive]) {
-            text = regex.stringByReplacingMatches(
-                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: ""
-            )
-        }
+        var text = AICodeText.stripThinking(raw)
 
         // Strip a wrapping code fence if the model added one.
         let trimmedLead = text.drop(while: { $0 == "\n" || $0 == " " })
@@ -560,9 +643,355 @@ enum InlineCompletionEngine {
         return text
     }
 
-    /// Paths whose contents must never be sent to a model.
+    /// Paths whose contents must never be auto-attached to a model.
+    /// Applies sensitive-path rules to the raw path, symlink destinations, and resolved symlink targets.
+    /// Fails closed when an absolute path or symlink cannot be safely resolved.
     static func isSensitive(path: String?) -> Bool {
         guard let path else { return false }
-        return CommitMessageGenerator.isSensitiveUntrackedPath(path)
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("/") {
+            return isSensitiveAbsoluteFilePath(trimmed)
+        }
+        return isSensitivePathString(trimmed)
+    }
+
+    static func isSensitive(url: URL?, path: String? = nil, fileName: String? = nil) -> Bool {
+        if let fileName, isSensitivePathString(fileName) {
+            return true
+        }
+        if let path, isSensitive(path: path) {
+            return true
+        }
+        if let url {
+            if !url.isFileURL {
+                return true
+            }
+            if isSensitiveAbsoluteFilePath(url.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isSensitivePathString(_ raw: String) -> Bool {
+        if raw.contains("\0") { return true }
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.count > 1 && cleaned.hasSuffix("/") {
+            cleaned.removeLast()
+        }
+        guard !cleaned.isEmpty else { return false }
+        if CommitMessageGenerator.isSensitiveUntrackedPath(cleaned) {
+            return true
+        }
+        let components = cleaned.split(separator: "/").map(String.init)
+        for component in components {
+            let lower = component.lowercased()
+            if lower == ".env" || lower.hasPrefix(".env.") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isSensitiveAbsoluteFilePath(_ path: String) -> Bool {
+        if path.contains("\0") { return true }
+        if isSensitivePathString(path) { return true }
+
+        let url = URL(fileURLWithPath: path)
+        let urlResolved = url.resolvingSymlinksInPath().path
+        if isSensitivePathString(urlResolved) { return true }
+
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            let isSymlink = (st.st_mode & S_IFMT) == S_IFLNK
+            if isSymlink {
+                guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
+                    return true
+                }
+                if isSensitivePathString(dest) { return true }
+                guard let real = resolvedRealPath(path) else {
+                    // Broken symlink, symlink loop, or unreadable target: fail closed.
+                    return true
+                }
+                return isSensitivePathString(real)
+            }
+            guard let real = resolvedRealPath(path) else {
+                // Existing path failed canonical resolution: fail closed.
+                return true
+            }
+            return isSensitivePathString(real)
+        }
+
+        let err = errno
+        if err != ENOENT {
+            // Permission denied, ELOOP, ENOTDIR, ENAMETOOLONG, etc.: fail closed.
+            return true
+        }
+
+        // Target does not exist on disk (e.g. unsaved buffer or synthetic test path).
+        // Walk up existing ancestors to ensure no ancestor is a broken/looping/sensitive symlink.
+        var current = url.deletingLastPathComponent()
+        var trailingComponents: [String] = [url.lastPathComponent]
+        while current.path != "/" && !current.path.isEmpty {
+            var ancestorStat = stat()
+            if lstat(current.path, &ancestorStat) == 0 {
+                let isSymlink = (ancestorStat.st_mode & S_IFMT) == S_IFLNK
+                if isSymlink {
+                    guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path) else {
+                        return true
+                    }
+                    if isSensitivePathString(dest) { return true }
+                }
+                guard let realAncestor = resolvedRealPath(current.path) else {
+                    return true
+                }
+                var combined = URL(fileURLWithPath: realAncestor)
+                for comp in trailingComponents.reversed() {
+                    combined.appendPathComponent(comp)
+                }
+                return isSensitivePathString(combined.path)
+            }
+            let ancestorErr = errno
+            if ancestorErr != ENOENT {
+                return true
+            }
+            trailingComponents.append(current.lastPathComponent)
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+
+        return false
+    }
+
+    private static func resolvedRealPath(_ path: String) -> String? {
+        guard let ptr = realpath(path, nil) else { return nil }
+        defer { free(ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Extracts old/new paths from unified diff / git diff headers.
+    /// Flags `hasUnparseableHeader` when a header cannot be safely parsed so callers can fail closed.
+    static func extractDiffPaths(from rawDiff: String) -> (paths: [String], hasUnparseableHeader: Bool) {
+        var paths: [String] = []
+        var hasUnparseableHeader = false
+        let lines = rawDiff.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+
+        for line in lines {
+            if line.hasPrefix("diff --git ") {
+                let rest = String(line.dropFirst("diff --git ".count))
+                if let pair = parseGitDiffHeaderPair(rest) {
+                    paths.append(pair.0)
+                    paths.append(pair.1)
+                } else {
+                    hasUnparseableHeader = true
+                }
+            } else if line.hasPrefix("--- ") || line.hasPrefix("+++ ") {
+                let rest = String(line.dropFirst(4))
+                let rawField = rest.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rest
+                guard let decoded = decodeDiffPathToken(rawField) else {
+                    hasUnparseableHeader = true
+                    continue
+                }
+                if decoded != "/dev/null" {
+                    paths.append(stripGitDiffPrefix(decoded))
+                }
+            } else if line.hasPrefix("rename from ") {
+                let rest = String(line.dropFirst("rename from ".count))
+                if let decoded = decodeDiffPathToken(rest) {
+                    paths.append(decoded)
+                } else {
+                    hasUnparseableHeader = true
+                }
+            } else if line.hasPrefix("rename to ") {
+                let rest = String(line.dropFirst("rename to ".count))
+                if let decoded = decodeDiffPathToken(rest) {
+                    paths.append(decoded)
+                } else {
+                    hasUnparseableHeader = true
+                }
+            } else if line.hasPrefix("copy from ") {
+                let rest = String(line.dropFirst("copy from ".count))
+                if let decoded = decodeDiffPathToken(rest) {
+                    paths.append(decoded)
+                } else {
+                    hasUnparseableHeader = true
+                }
+            } else if line.hasPrefix("copy to ") {
+                let rest = String(line.dropFirst("copy to ".count))
+                if let decoded = decodeDiffPathToken(rest) {
+                    paths.append(decoded)
+                } else {
+                    hasUnparseableHeader = true
+                }
+            } else if line.hasPrefix("Binary files "), line.hasSuffix(" differ") {
+                let middle = String(line.dropFirst("Binary files ".count).dropLast(" differ".count))
+                if let range = middle.range(of: " and ") {
+                    let left = String(middle[..<range.lowerBound])
+                    let right = String(middle[range.upperBound...])
+                    if let dLeft = decodeDiffPathToken(left), let dRight = decodeDiffPathToken(right) {
+                        if dLeft != "/dev/null" { paths.append(stripGitDiffPrefix(dLeft)) }
+                        if dRight != "/dev/null" { paths.append(stripGitDiffPrefix(dRight)) }
+                    } else {
+                        hasUnparseableHeader = true
+                    }
+                } else {
+                    hasUnparseableHeader = true
+                }
+            }
+        }
+
+        return (paths, hasUnparseableHeader)
+    }
+
+    /// Evaluates whether unified diff text contains any sensitive file (including renames, symlinks, or unparseable headers).
+    static func isSensitiveDiffText(_ rawDiff: String, repoRoot: URL?) -> Bool {
+        let trimmed = rawDiff.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "# No diff output" {
+            return false
+        }
+        let extracted = extractDiffPaths(from: rawDiff)
+        if extracted.hasUnparseableHeader {
+            return true
+        }
+        if extracted.paths.isEmpty {
+            // Non-empty diff content without identifiable file headers: fail closed.
+            return true
+        }
+        for candidate in extracted.paths {
+            if isSensitivePathString(candidate) {
+                return true
+            }
+            if candidate.hasPrefix("/") {
+                if isSensitiveAbsoluteFilePath(candidate) { return true }
+            } else if let repoRoot {
+                let joined = repoRoot.appendingPathComponent(candidate).path
+                if isSensitiveAbsoluteFilePath(joined) { return true }
+            }
+        }
+        return false
+    }
+
+    private static func stripGitDiffPrefix(_ path: String) -> String {
+        if path.hasPrefix("a/") || path.hasPrefix("b/") {
+            return String(path.dropFirst(2))
+        }
+        return path
+    }
+
+    private static func parseGitDiffHeaderPair(_ rest: String) -> (String, String)? {
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Handle quoted tokens (either or both sides quoted by git core.quotePath).
+        if trimmed.contains("\"") {
+            var tokens: [String] = []
+            var idx = trimmed.startIndex
+            while idx < trimmed.endIndex {
+                while idx < trimmed.endIndex && trimmed[idx] == " " {
+                    idx = trimmed.index(after: idx)
+                }
+                guard idx < trimmed.endIndex else { break }
+                if trimmed[idx] == "\"" {
+                    let start = idx
+                    idx = trimmed.index(after: idx)
+                    var escaped = false
+                    var closed = false
+                    while idx < trimmed.endIndex {
+                        let ch = trimmed[idx]
+                        if escaped {
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "\"" {
+                            idx = trimmed.index(after: idx)
+                            closed = true
+                            break
+                        }
+                        idx = trimmed.index(after: idx)
+                    }
+                    guard closed else { return nil }
+                    tokens.append(String(trimmed[start..<idx]))
+                } else {
+                    let start = idx
+                    while idx < trimmed.endIndex && trimmed[idx] != " " {
+                        idx = trimmed.index(after: idx)
+                    }
+                    tokens.append(String(trimmed[start..<idx]))
+                }
+            }
+            guard tokens.count == 2,
+                  let left = decodeDiffPathToken(tokens[0]),
+                  let right = decodeDiffPathToken(tokens[1]) else {
+                return nil
+            }
+            return (stripGitDiffPrefix(left), stripGitDiffPrefix(right))
+        }
+
+        // Unquoted `a/<old> b/<new>`: find split boundaries on " b/".
+        guard trimmed.hasPrefix("a/") else { return nil }
+        var splitOffsets: [String.Index] = []
+        var searchStart = trimmed.index(trimmed.startIndex, offsetBy: 2)
+        while let range = trimmed.range(of: " b/", range: searchStart..<trimmed.endIndex) {
+            splitOffsets.append(range.lowerBound)
+            searchStart = range.upperBound
+        }
+        guard !splitOffsets.isEmpty else { return nil }
+        if splitOffsets.count == 1 {
+            let split = splitOffsets[0]
+            let left = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<split])
+            let rightStart = trimmed.index(split, offsetBy: 3)
+            let right = String(trimmed[rightStart...])
+            return (!left.isEmpty && !right.isEmpty) ? (left, right) : nil
+        }
+        // Multiple " b/" occurrences (filename contains " b/"): accept only if symmetric match exists.
+        for split in splitOffsets {
+            let left = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<split])
+            let right = String(trimmed[trimmed.index(split, offsetBy: 3)...])
+            if left == right && !left.isEmpty {
+                return (left, right)
+            }
+        }
+        return nil
+    }
+
+    private static func decodeDiffPathToken(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.hasPrefix("\"") else {
+            return trimmed.contains("\"") ? nil : trimmed
+        }
+        guard trimmed.count >= 2, trimmed.hasSuffix("\"") else { return nil }
+        let inner = trimmed.dropFirst().dropLast()
+        var bytes: [UInt8] = []
+        var idx = inner.startIndex
+        while idx < inner.endIndex {
+            let ch = inner[idx]
+            if ch == "\\" {
+                let next = inner.index(after: idx)
+                guard next < inner.endIndex else { return nil }
+                let esc = inner[next]
+                switch esc {
+                case "\\": bytes.append(0x5C); idx = inner.index(after: next)
+                case "\"": bytes.append(0x22); idx = inner.index(after: next)
+                case "n": bytes.append(0x0A); idx = inner.index(after: next)
+                case "r": bytes.append(0x0D); idx = inner.index(after: next)
+                case "t": bytes.append(0x09); idx = inner.index(after: next)
+                case "0"..."7":
+                    guard let end = inner.index(next, offsetBy: 3, limitedBy: inner.endIndex) else { return nil }
+                    let octStr = String(inner[next..<end])
+                    guard let val = UInt8(octStr, radix: 8) else { return nil }
+                    bytes.append(val)
+                    idx = end
+                default:
+                    return nil
+                }
+            } else {
+                bytes.append(contentsOf: String(ch).utf8)
+                idx = inner.index(after: idx)
+            }
+        }
+        return String(bytes: bytes, encoding: .utf8)
     }
 }

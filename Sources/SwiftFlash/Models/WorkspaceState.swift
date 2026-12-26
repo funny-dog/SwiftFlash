@@ -16,11 +16,29 @@ struct CompletedGlobalSearchSignature: Equatable, Sendable {
     let matchingFileCount: Int
 }
 
+struct SearchResultFileGroup: Identifiable, Sendable {
+    var id: String { url.standardized.path }
+    let url: URL
+    let relativePath: String
+    var matches: [SearchMatch]
+}
+
 @MainActor
 @Observable
 final class GlobalSearchState {
     var searchQuery: String = ""
-    var searchResults: [SearchMatch] = []
+    var searchResults: [SearchMatch] = [] {
+        didSet {
+            guard !suppressResultsRebuild else { return }
+            rebuildResultCache()
+        }
+    }
+    private(set) var groupedResults: [SearchResultFileGroup] = []
+    private(set) var totalOccurrenceCount: Int = 0
+    @ObservationIgnored private var groupIndexByPath: [String: Int] = [:]
+    @ObservationIgnored private var suppressResultsRebuild = false
+    @ObservationIgnored private(set) var groupBuildCount: Int = 0
+
     var isSearching: Bool = false
     var searchFocusNonce: Int = 0
     var searchCaseSensitive: Bool = false
@@ -47,8 +65,60 @@ final class GlobalSearchState {
     var isReplacePreviewVisible: Bool = false
     var lastReplaceReport: ReplaceExecutionReport? = nil
 
-    var totalOccurrenceCount: Int {
-        searchResults.reduce(0) { $0 + max(1, $1.matchCount) }
+    func appendSearchResults<S: Sequence>(_ chunk: S) where S.Element == SearchMatch {
+        var added: [SearchMatch] = []
+        for match in chunk {
+            added.append(match)
+        }
+        guard !added.isEmpty else { return }
+        var groups = groupedResults
+        var indexMap = groupIndexByPath
+        var occ = totalOccurrenceCount
+        for match in added {
+            occ += max(1, match.matchCount)
+            let key = match.url.standardized.path
+            if let existingIndex = indexMap[key] {
+                groups[existingIndex].matches.append(match)
+            } else {
+                indexMap[key] = groups.count
+                groups.append(SearchResultFileGroup(
+                    url: match.url,
+                    relativePath: match.relativePath,
+                    matches: [match]
+                ))
+            }
+        }
+        suppressResultsRebuild = true
+        searchResults.append(contentsOf: added)
+        suppressResultsRebuild = false
+        groupIndexByPath = indexMap
+        groupedResults = groups
+        totalOccurrenceCount = occ
+        groupBuildCount += 1
+    }
+
+    private func rebuildResultCache() {
+        var groups: [SearchResultFileGroup] = []
+        var indexMap: [String: Int] = [:]
+        var occ = 0
+        for match in searchResults {
+            occ += max(1, match.matchCount)
+            let key = match.url.standardized.path
+            if let existingIndex = indexMap[key] {
+                groups[existingIndex].matches.append(match)
+            } else {
+                indexMap[key] = groups.count
+                groups.append(SearchResultFileGroup(
+                    url: match.url,
+                    relativePath: match.relativePath,
+                    matches: [match]
+                ))
+            }
+        }
+        groupIndexByPath = indexMap
+        groupedResults = groups
+        totalOccurrenceCount = occ
+        groupBuildCount += 1
     }
 }
 
@@ -79,6 +149,7 @@ struct EditorPaneHandlers {
     var findMatchesChanged: (() -> Void)?
     var highlightRange: ((NSRange) -> Void)?
     var replaceText: ((NSRange, String) -> Void)?
+    var applyVerifiedTextReplacement: ((UUID, UInt64, NSRange, String, String) -> Bool)?
     var replaceAllText: ((String) -> Void)?
     var diagnosticsUpdated: (() -> Void)?
     var selectNextOccurrence: (() -> Void)?
@@ -120,6 +191,10 @@ final class WorkspaceState: ObservableObject {
     var unsavedChangesPromptHandler: ((_ title: String, _ message: String) -> UnsavedPromptDecision)?
     /// Injectable external-conflict overwrite prompt hook for unit tests; returns `true` to overwrite/recreate.
     var externalConflictPromptHandler: ((_ title: String, _ message: String, _ isDeleted: Bool) -> Bool)?
+    /// Injectable confirmation hook when applying sidebar AI code over a selection exceeding `AICodeText.maxContextChars`.
+    var aiOverlongApplyConfirmationHandler: ((_ selectedChars: Int, _ maxChars: Int) -> Bool)?
+    /// Per-window, per-project AI sidebar chat store (isolated across windows and projects).
+    let aiChatStore = AIChatStore()
 
     @Published var rootURL: URL
     @Published var hasWorkspaceOpen: Bool
@@ -133,7 +208,27 @@ final class WorkspaceState: ObservableObject {
     var onOpenTerminalAt: ((URL) -> Void)?
     var onRunCommandInTerminal: ((String, URL) -> Void)?
     @Published var rootItems: [FileItem] = []
-    @Published var allWorkspaceFiles: [URL] = []
+    @Published var allWorkspaceFiles: [URL] = [] {
+        didSet {
+            cachedQuickOpenFiles = nil
+            cachedQuickOpenRootPath = ""
+        }
+    }
+    private var cachedQuickOpenFiles: [QuickOpenIndexedFile]? = nil
+    private var cachedQuickOpenRootPath: String = ""
+
+    /// Returns precomputed relative-path entries for `allWorkspaceFiles`, rebuilding only when
+    /// `allWorkspaceFiles` or `rootURL.path` actually changes.
+    func quickOpenIndexedWorkspaceFiles() -> [QuickOpenIndexedFile] {
+        let rootPath = rootURL.path
+        if let cached = cachedQuickOpenFiles, cachedQuickOpenRootPath == rootPath {
+            return cached
+        }
+        let indexed = QuickOpenMatcher.buildIndex(urls: allWorkspaceFiles, rootPath: rootPath)
+        cachedQuickOpenFiles = indexed
+        cachedQuickOpenRootPath = rootPath
+        return indexed
+    }
     let recovery = DraftRecovery()
     var fileHistory: LocalFileHistory?
     @Published var historyTab: HistoryTarget?
@@ -287,6 +382,10 @@ final class WorkspaceState: ObservableObject {
     // Non-published per-tab scroll/selection cache (0 redraws while scrolling or moving caret)
     var configCache = EditorConfigCache()
     var projectSettingsCache = ProjectSettingsCache()
+    var fileTagsCache = ProjectFileTagsCache()
+    @Published var fileTags = ProjectFileTags()
+    @Published var fileTagFilter: FileTagFilter = .all
+    @Published var isFileTagLabelsEditorPresented: Bool = false
     var onQuerySidebarWidth: (() -> Double?)?
     var onApplySidebarWidth: ((Double) -> Void)?
     var onQueryBottomPanelHeight: (() -> Double?)?
@@ -322,6 +421,7 @@ final class WorkspaceState: ObservableObject {
     // LSP References, Document Symbols & Phase 4 Refactor/Navigation Sheets
     @Published var referenceResults: [WorkspaceReferenceEntry] = []
     @Published var referenceTargetTitle: String = ""
+    @Published var referenceResultSource: NavigationResultSource = .lsp
     @Published var isLoadingReferences: Bool = false
     @Published var activeDocumentSymbols: [LSPDocumentSymbol] = []
     @Published var currentBreadcrumbSymbol: LSPDocumentSymbol?
@@ -331,6 +431,7 @@ final class WorkspaceState: ObservableObject {
 
     // Split-aware Editor Pane Handlers
     private var paneHandlers: [EditorPane: EditorPaneHandlers] = [:]
+    var onTabClosed: ((UUID) -> Void)?
 
     // Direct callbacks (backward compatible & split-routed)
     var onToggleCommentRequested: (() -> Void)? {
@@ -397,6 +498,10 @@ final class WorkspaceState: ObservableObject {
     var onReplaceTextInActiveEditor: ((NSRange, String) -> Void)? {
         get { activePaneHandlers?.replaceText }
         set { setLegacyHandler(\.replaceText, newValue) }
+    }
+    var onApplyVerifiedTextReplacementInActiveEditor: ((UUID, UInt64, NSRange, String, String) -> Bool)? {
+        get { activePaneHandlers?.applyVerifiedTextReplacement }
+        set { setLegacyHandler(\.applyVerifiedTextReplacement, newValue) }
     }
     var onOpenInlineAIRequested: ((String?, Bool) -> Void)? {
         get { activePaneHandlers?.openInlineAI }
@@ -573,10 +678,25 @@ final class WorkspaceState: ObservableObject {
     init(
         initialURL: URL? = nil,
         userDefaults: UserDefaults = .standard,
-        restoreLastProjectIfNil: Bool = true
+        restoreLastProjectIfNil: Bool = true,
+        fileTagsStorageDirectory: URL? = nil
     ) {
         self.userDefaults = userDefaults
         self.fileHistory = userDefaults === UserDefaults.standard ? .shared : nil
+        if let fileTagsStorageDirectory {
+            self.fileTagsCache = ProjectFileTagsCache(storageDirectory: fileTagsStorageDirectory)
+        } else if userDefaults === UserDefaults.standard {
+            self.fileTagsCache = ProjectFileTagsCache(storageDirectory: ProjectFileTagsLoader.defaultStorageDirectory)
+        } else {
+            let key = "swiftflash.testFileTagsStorageDir"
+            let path = userDefaults.string(forKey: key) ?? {
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("SwiftFlashFileTagsStore-\(UUID().uuidString)", isDirectory: true)
+                userDefaults.set(dir.path, forKey: key)
+                return dir.path
+            }()
+            self.fileTagsCache = ProjectFileTagsCache(storageDirectory: URL(fileURLWithPath: path, isDirectory: true))
+        }
 
         let startURL: URL?
         if let initialURL, Self.isExistingDirectory(initialURL) {
@@ -595,6 +715,7 @@ final class WorkspaceState: ObservableObject {
             self.hasWorkspaceOpen = true
             self.windowProjects = [startURL]
             loadRecentProjects(currentURL: startURL)
+            reloadFileTags(resetFilter: true)
             reloadWorkspace()
             if !restorePersistedSessionIfAvailable(for: startURL) {
                 openInitialFiles()
@@ -608,6 +729,7 @@ final class WorkspaceState: ObservableObject {
             self.rootItems = []
             self.allWorkspaceFiles = []
         }
+        self.aiChatStore.switchProject(to: self.aiProjectScopeKey)
 
         if isProductionDefaults {
             ThemeManager.shared.$editing.removeDuplicates().scan((preferences, preferences)) { ($0.1, $1) }
@@ -733,6 +855,7 @@ final class WorkspaceState: ObservableObject {
         symbolsTask?.cancel()
         cancelAllAutoSaves()
         taskRunner.resetProject()
+        aiChatStore.cancel()
         lspCancellables.removeAll()
     }
 
@@ -781,6 +904,9 @@ final class WorkspaceState: ObservableObject {
             reloadProjectSettings()
             if !batch.structureChanged { reloadWorkspace(refreshGit: false) }
         }
+        if batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/file-tags.json") }) || (batch.structureChanged && fileTagsCache.hasDiskChange(for: rootURL)) {
+            reloadFileTags()
+        }
         if !batch.structureChanged && batch.modifiedFilePaths.contains(where: { $0.hasSuffix("/.swiftflash/tasks.json") || $0 == rootURL.appendingPathComponent("Package.swift").path }) {
             refreshTasksForCurrentContext()
         }
@@ -803,8 +929,10 @@ final class WorkspaceState: ObservableObject {
                 ? nil
                 : Set(batch.modifiedFilePaths.map { URL(fileURLWithPath: $0).standardized.path })
             // Also keep detached Markdown preview tabs fresh if their source file changed on disk after closing.
-            for idx in openTabs.indices where openTabs[idx].isMarkdownPreview {
-                let previewID = openTabs[idx].id
+            var updatedTabs = openTabs
+            var anyPreviewMutated = false
+            for idx in updatedTabs.indices where updatedTabs[idx].isMarkdownPreview {
+                let previewID = updatedTabs[idx].id
                 guard let source = markdownPreviewSources[previewID],
                       let sourceURL = source.sourceURL else { continue }
                 let sourcePath = sourceURL.standardized.path
@@ -813,7 +941,7 @@ final class WorkspaceState: ObservableObject {
                    !modifiedSet.contains(sourcePath) && !modifiedSet.contains(resolvedPath) {
                     continue
                 }
-                let hasDirtySourceTab = openTabs.contains {
+                let hasDirtySourceTab = updatedTabs.contains {
                     !$0.isMarkdownPreview && $0.isDirty && $0.url?.standardized.path == sourcePath
                 }
                 guard !hasDirtySourceTab,
@@ -821,21 +949,82 @@ final class WorkspaceState: ObservableObject {
                       Self.isWithinEditableFileSizeLimit(sourceURL),
                       let data = try? Data(contentsOf: sourceURL),
                       let decoded = Self.decodeTextFileWithEncoding(data),
-                      openTabs[idx].content != decoded.text else { continue }
-                openTabs[idx].replaceBufferAndMarkSaved(decoded.text)
-                openTabs[idx].externalReloadRevision += 1
+                      !DocumentPolicy.identical(updatedTabs[idx].content, decoded.text) else { continue }
+                updatedTabs[idx].replaceBufferAndMarkSaved(decoded.text)
+                updatedTabs[idx].externalReloadRevision += 1
+                anyPreviewMutated = true
+            }
+            if anyPreviewMutated {
+                openTabs = updatedTabs
             }
         }
     }
 
-    func recheckOpenTabsDiskState(onlyPaths: Set<String>? = nil, dirtyOnly: Bool = false) {
-        let fm = FileManager.default
-        var anyFocusedChanged = false
+    enum DiskRecheckProbeResult: Equatable, Sendable {
+        case missingOnDisk
+        case skippedLargeUnchanged(isReadOnly: Bool)
+        case unreadable(isReadOnly: Bool)
+        case loaded(
+            isReadOnly: Bool,
+            snapshot: FileDiskSnapshot?,
+            text: String,
+            encoding: String.Encoding,
+            hasUTF8BOM: Bool,
+            hash: Data
+        )
+    }
 
-        for idx in openTabs.indices {
-            guard openTabs[idx].virtualKey == nil,
-                  let tabURL = openTabs[idx].url else { continue }
-            if dirtyOnly && !openTabs[idx].isDirty { continue }
+    /// Pure disk probe for `recheckOpenTabsDiskState`: reads filesystem state, preserves same-size/same-mtime
+    /// byte-hash detection for files <= 1 MB, and keeps > 1 MB unchanged-metadata fast-skip.
+    nonisolated static func probeDiskStateForRecheck(
+        url: URL,
+        onlyPaths: Set<String>?,
+        wasDeleted: Bool,
+        baselineSnapshot: FileDiskSnapshot?,
+        hasExternalConflict: Bool
+    ) -> DiskRecheckProbeResult {
+        let fm = FileManager.default
+        let tabPath = url.standardized.path
+        guard fm.fileExists(atPath: tabPath) else {
+            return .missingOnDisk
+        }
+        let isReadOnly = !fm.isWritableFile(atPath: url.path)
+        let currentMeta = FileDiskSnapshot.capture(at: url)
+        if onlyPaths == nil, !wasDeleted,
+           let baseline = baselineSnapshot,
+           let currentMeta,
+           currentMeta == baseline,
+           !hasExternalConflict,
+           (currentMeta.fileSize ?? 0) > 1_048_576 {
+            return .skippedLargeUnchanged(isReadOnly: isReadOnly)
+        }
+        guard Self.isWithinEditableFileSizeLimit(url),
+              let data = try? Data(contentsOf: url),
+              let decoded = SafeTextFileIO.decode(data, mode: .allowLatin1Fallback) else {
+            return .unreadable(isReadOnly: isReadOnly)
+        }
+        let diskHash = Self.sha256Digest(of: data)
+        let hasBOM = data.starts(with: SafeTextFileIO.utf8BOM)
+        return .loaded(
+            isReadOnly: isReadOnly,
+            snapshot: currentMeta,
+            text: decoded.text,
+            encoding: decoded.encoding,
+            hasUTF8BOM: hasBOM,
+            hash: diskHash
+        )
+    }
+
+    func recheckOpenTabsDiskState(onlyPaths: Set<String>? = nil, dirtyOnly: Bool = false) {
+        var updatedTabs = openTabs
+        var anyTabsMutated = false
+        var anyFocusedChanged = false
+        var previewSyncs: [(url: URL, content: String)] = []
+
+        for idx in updatedTabs.indices {
+            guard updatedTabs[idx].virtualKey == nil,
+                  let tabURL = updatedTabs[idx].url else { continue }
+            if dirtyOnly && !updatedTabs[idx].isDirty { continue }
 
             let tabPath = tabURL.standardized.path
             let resolvedTabPath = tabURL.resolvingSymlinksInPath().standardized.path
@@ -844,91 +1033,123 @@ final class WorkspaceState: ObservableObject {
                 continue
             }
 
-            guard fm.fileExists(atPath: tabPath) else {
-                if !openTabs[idx].isDeletedOnDisk {
-                    openTabs[idx].isDeletedOnDisk = true
-                    cancelAutoSave(for: openTabs[idx].id)
-                    statusMessage = L10n("status.externalFileDeletedFormat", openTabs[idx].title)
+            var tab = updatedTabs[idx]
+            var tabMutated = false
+            let wasDeleted = tab.isDeletedOnDisk
+
+            let probe = Self.probeDiskStateForRecheck(
+                url: tabURL,
+                onlyPaths: onlyPaths,
+                wasDeleted: wasDeleted,
+                baselineSnapshot: tab.savedDiskSnapshot,
+                hasExternalConflict: tab.hasExternalConflict
+            )
+
+            switch probe {
+            case .missingOnDisk:
+                if !tab.isDeletedOnDisk {
+                    tab.isDeletedOnDisk = true
+                    tabMutated = true
+                    cancelAutoSave(for: tab.id)
+                    statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
                 }
-                continue
-            }
 
-            var checked = openTabs[idx]
-            checked.refreshWriteAccess()
-            if checked.isReadOnlyOnDisk != openTabs[idx].isReadOnlyOnDisk { openTabs[idx] = checked }
-            let wasDeleted = openTabs[idx].isDeletedOnDisk
-            let currentMeta = FileDiskSnapshot.capture(at: tabURL)
-            if onlyPaths == nil, !wasDeleted,
-               let baseline = openTabs[idx].savedDiskSnapshot,
-               let currentMeta,
-               currentMeta == baseline,
-               !openTabs[idx].hasExternalConflict,
-               (currentMeta.fileSize ?? 0) > 1_048_576 {
-                continue
-            }
+            case .skippedLargeUnchanged(let isReadOnly), .unreadable(let isReadOnly):
+                if tab.isReadOnlyOnDisk != isReadOnly {
+                    tab.isReadOnlyOnDisk = isReadOnly
+                    tabMutated = true
+                }
 
-            guard Self.isWithinEditableFileSizeLimit(tabURL),
-                  let data = try? Data(contentsOf: tabURL),
-                  let decoded = Self.decodeTextFileWithEncoding(data) else {
-                continue
-            }
-            let diskText = decoded.text
-            let diskHash = Self.sha256Digest(of: data)
+            case .loaded(let isReadOnly, let currentMeta, let diskText, let diskEncoding, let hasBOM, let diskHash):
+                if tab.isReadOnlyOnDisk != isReadOnly {
+                    tab.isReadOnlyOnDisk = isReadOnly
+                    tabMutated = true
+                }
 
-            if !openTabs[idx].isDirty {
-                let textChanged = !DocumentPolicy.identical(openTabs[idx].content, diskText)
-                let hasBOM = data.starts(with: SafeTextFileIO.utf8BOM)
-                let encodingChanged = openTabs[idx].encoding != decoded.encoding || openTabs[idx].hadUTF8BOM != hasBOM
-                if textChanged || encodingChanged || wasDeleted || openTabs[idx].hasExternalConflict {
-                    openTabs[idx].hadUTF8BOM = hasBOM
-                    openTabs[idx].encoding = decoded.encoding
-                    openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
-                    openTabs[idx].replaceBufferAndMarkSaved(
-                        diskText,
-                        diskSnapshot: currentMeta,
-                        diskContentHash: diskHash,
-                        isDeletedOnDisk: false
-                    )
-                    openTabs[idx].externalReloadRevision += 1
-                    syncMarkdownPreviewIfOpen(forSourceURL: tabURL, content: diskText)
-                    if isProductionDefaults && !openTabs[idx].isLargeFileMode {
-                        LSPManager.shared.recordOwnerBufferContent(url: tabURL, ownerID: openTabs[idx].id, content: diskText)
-                        LSPManager.shared.notifyDocumentChanged(
-                            url: tabURL,
-                            language: openTabs[idx].language,
-                            content: diskText,
-                            workspaceRoot: rootURL
+                if !tab.isDirty {
+                    let textChanged = !DocumentPolicy.identical(tab.content, diskText)
+                    let encodingChanged = tab.encoding != diskEncoding || tab.hadUTF8BOM != hasBOM
+                    if textChanged || encodingChanged || wasDeleted || tab.hasExternalConflict {
+                        tab.hadUTF8BOM = hasBOM
+                        tab.encoding = diskEncoding
+                        tab.lineEnding = LineEnding.detect(in: diskText)
+                        tab.replaceBufferAndMarkSaved(
+                            diskText,
+                            diskSnapshot: currentMeta,
+                            diskContentHash: diskHash,
+                            isDeletedOnDisk: false
                         )
-                    }
-                    if openTabs[idx].id == focusedTabID {
-                        anyFocusedChanged = true
+                        tab.externalReloadRevision += 1
+                        tabMutated = true
+                        previewSyncs.append((tabURL, diskText))
+                        if isProductionDefaults && !tab.isLargeFileMode {
+                            LSPManager.shared.recordOwnerBufferContent(url: tabURL, ownerID: tab.id, content: diskText)
+                            LSPManager.shared.notifyDocumentChanged(
+                                url: tabURL,
+                                language: tab.language,
+                                content: diskText,
+                                workspaceRoot: rootURL
+                            )
+                        }
+                        if tab.id == focusedTabID {
+                            anyFocusedChanged = true
+                        }
+                    } else {
+                        if tab.savedDiskSnapshot != currentMeta {
+                            tab.savedDiskSnapshot = currentMeta
+                            tabMutated = true
+                        }
+                        if tab.savedDiskContentHash != diskHash {
+                            tab.savedDiskContentHash = diskHash
+                            tabMutated = true
+                        }
                     }
                 } else {
-                    openTabs[idx].savedDiskSnapshot = currentMeta
-                    openTabs[idx].savedDiskContentHash = diskHash
-                }
-            } else {
-                if wasDeleted {
-                    openTabs[idx].isDeletedOnDisk = false
-                }
-                let baselineMatches: Bool
-                if let baselineHash = openTabs[idx].savedDiskContentHash {
-                    baselineMatches = (diskHash == baselineHash)
-                } else {
-                    baselineMatches = (DocumentPolicy.identical(diskText, openTabs[idx].savedContent) && decoded.encoding == openTabs[idx].encoding)
-                }
-                if baselineMatches {
-                    openTabs[idx].savedDiskSnapshot = currentMeta
-                    continue
-                }
-                if !DocumentPolicy.identical(diskText, openTabs[idx].content) || decoded.encoding != openTabs[idx].encoding || wasDeleted {
-                    if !openTabs[idx].hasExternalConflict {
-                        openTabs[idx].hasExternalConflict = true
-                        cancelAutoSave(for: openTabs[idx].id)
-                        statusMessage = L10n("status.externalFileChangedFormat", openTabs[idx].title)
+                    if wasDeleted {
+                        tab.isDeletedOnDisk = false
+                        tabMutated = true
+                    }
+                    let baselineMatches: Bool
+                    if let baselineHash = tab.savedDiskContentHash {
+                        baselineMatches = (diskHash == baselineHash)
+                    } else {
+                        baselineMatches = (DocumentPolicy.identical(diskText, tab.savedContent) && diskEncoding == tab.encoding)
+                    }
+                    if baselineMatches {
+                        if tab.savedDiskSnapshot != currentMeta {
+                            tab.savedDiskSnapshot = currentMeta
+                            tabMutated = true
+                        }
+                    } else if !DocumentPolicy.identical(diskText, tab.content) || diskEncoding != tab.encoding || wasDeleted {
+                        if !tab.hasExternalConflict {
+                            tab.hasExternalConflict = true
+                            tabMutated = true
+                            cancelAutoSave(for: tab.id)
+                            statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                        }
                     }
                 }
             }
+
+            if tabMutated {
+                updatedTabs[idx] = tab
+                anyTabsMutated = true
+            }
+        }
+
+        // Coalesce any Markdown preview updates into the same single openTabs assignment.
+        for sync in previewSyncs {
+            let key = EditorTab.markdownPreviewKeyPrefix + sync.url.standardized.path
+            if let previewIdx = updatedTabs.firstIndex(where: { $0.virtualKey == key }),
+               !DocumentPolicy.identical(updatedTabs[previewIdx].content, sync.content) {
+                updatedTabs[previewIdx].replaceBufferAndMarkSaved(sync.content)
+                updatedTabs[previewIdx].externalReloadRevision += 1
+                anyTabsMutated = true
+            }
+        }
+
+        if anyTabsMutated {
+            openTabs = updatedTabs
         }
 
         if anyFocusedChanged {
@@ -952,20 +1173,23 @@ final class WorkspaceState: ObservableObject {
         let diskMeta = FileDiskSnapshot.capture(at: url)
         let diskHash = Self.sha256Digest(of: data)
         cancelAutoSave(for: id)
-        openTabs[idx].hadUTF8BOM = data.starts(with: SafeTextFileIO.utf8BOM)
-        openTabs[idx].encoding = decoded.encoding
-        openTabs[idx].lineEnding = LineEnding.detect(in: diskText)
-        openTabs[idx].replaceBufferAndMarkSaved(
+        var updated = openTabs[idx]
+        updated.hadUTF8BOM = data.starts(with: SafeTextFileIO.utf8BOM)
+        updated.encoding = decoded.encoding
+        updated.lineEnding = LineEnding.detect(in: diskText)
+        updated.replaceBufferAndMarkSaved(
             diskText,
             diskSnapshot: diskMeta,
             diskContentHash: diskHash,
             isDeletedOnDisk: false
         )
-        openTabs[idx].externalReloadRevision += 1
+        updated.externalReloadRevision += 1
+        openTabs[idx] = updated
         refreshEditingRules()
         syncMarkdownPreviewIfOpen(forSourceURL: url, content: diskText)
-        statusMessage = L10n("status.reloadedFromDiskFormat", openTabs[idx].title)
+        statusMessage = L10n("status.reloadedFromDiskFormat", updated.title)
         if isProductionDefaults {
+            LSPManager.shared.recordOwnerBufferContent(url: url, ownerID: openTabs[idx].id, content: diskText)
             LSPManager.shared.notifyDocumentChanged(
                 url: url,
                 language: openTabs[idx].language,
@@ -1219,9 +1443,11 @@ final class WorkspaceState: ObservableObject {
     func syncMarkdownPreviewIfOpen(forSourceURL url: URL, content: String) {
         let key = EditorTab.markdownPreviewKeyPrefix + url.standardized.path
         guard let previewIdx = openTabs.firstIndex(where: { $0.virtualKey == key }) else { return }
-        if openTabs[previewIdx].content != content {
-            openTabs[previewIdx].replaceBufferAndMarkSaved(content)
-            openTabs[previewIdx].externalReloadRevision += 1
+        if !DocumentPolicy.identical(openTabs[previewIdx].content, content) {
+            var updated = openTabs[previewIdx]
+            updated.replaceBufferAndMarkSaved(content)
+            updated.externalReloadRevision += 1
+            openTabs[previewIdx] = updated
         }
     }
 
@@ -1234,7 +1460,7 @@ final class WorkspaceState: ObservableObject {
 
         let previewID: UUID
         if let existingIdx = openTabs.firstIndex(where: { $0.virtualKey == virtualKey }) {
-            if openTabs[existingIdx].content != sourceTab.content {
+            if !DocumentPolicy.identical(openTabs[existingIdx].content, sourceTab.content) {
                 openTabs[existingIdx].replaceBufferAndMarkSaved(sourceTab.content)
                 openTabs[existingIdx].externalReloadRevision += 1
             }
@@ -1715,6 +1941,7 @@ final class WorkspaceState: ObservableObject {
             latestDiagnosticSessionByFile.removeAll()
             referenceResults.removeAll()
             referenceTargetTitle = ""
+            referenceResultSource = .lsp
             activeDocumentSymbols = []
             currentBreadcrumbSymbol = nil
             navigationHistory.clear()
@@ -1768,11 +1995,12 @@ final class WorkspaceState: ObservableObject {
             configCache = EditorConfigCache()
             projectSettingsCache.invalidate()
             rootURL = target
+            hasWorkspaceOpen = true
+            reloadFileTags(resetFilter: true)
+            aiChatStore.switchProject(to: target.path)
             if isProductionDefaults {
                 LSPManager.shared.registerWorkspaceOwner(target, ownerID: workspaceID)
             }
-
-            hasWorkspaceOpen = true
             if let snapshot = projectSessions[target.path] {
                 openTabs = snapshot.openTabs
                 activeTabID = snapshot.activeTabID
@@ -1781,6 +2009,8 @@ final class WorkspaceState: ObservableObject {
                 focusedEditorPane = .primary
                 tabViewStates = snapshot.tabViewStates
                 pendingRestore = snapshot.pendingRestore
+                let restoredVirtualKeys = Set(snapshot.openTabs.compactMap(\.virtualKey))
+                gitWorkflow.diffSessionsByKey = snapshot.diffSessionsByKey.filter { restoredVirtualKeys.contains($0.key) }
                 resumePendingRestore()
                 if let layout = SessionPersistence.loadSession(for: target, userDefaults: userDefaults) {
                     applySavedLayout(layout)
@@ -1820,13 +2050,16 @@ final class WorkspaceState: ObservableObject {
     }
 
     private func saveProjectSessionSnapshot(forKey key: String) {
+        let activeVirtualKeys = Set(openTabs.compactMap(\.virtualKey))
+        let preservedDiffSessions = gitWorkflow.diffSessionsByKey.filter { activeVirtualKeys.contains($0.key) }
         projectSessions[key] = ProjectSessionSnapshot(
             openTabs: openTabs,
             activeTabID: activeTabID,
             secondaryTabID: secondaryTabID,
             isSplitEditorActive: isSplitEditorActive,
             tabViewStates: tabViewStates,
-            pendingRestore: pendingRestore
+            pendingRestore: pendingRestore,
+            diffSessionsByKey: preservedDiffSessions
         )
         projectSessionOrder.removeAll { $0 == key }
         projectSessionOrder.append(key)
@@ -2200,7 +2433,10 @@ final class WorkspaceState: ObservableObject {
         captureClosingHistory([closedTab])
         recovery.clear(id)
         modeChecks.removeValue(forKey: id)?.cancel()
-        if let key = closedTab.virtualKey { gitWorkflow.diffSessionsByKey[key] = nil }
+        if let key = closedTab.virtualKey {
+            gitWorkflow.cancelAndInvalidateDiffLoad(forKey: key)
+            gitWorkflow.diffSessionsByKey[key] = nil
+        }
         rememberClosed(closedTab, at: currentIndex)
 
         if let tabURL = closedTab.url, isProductionDefaults {
@@ -2215,6 +2451,7 @@ final class WorkspaceState: ObservableObject {
         markdownPreviewSources.removeValue(forKey: id)
         cancelAutoSave(for: id)
         openTabs.remove(at: currentIndex)
+        onTabClosed?(id)
 
         if activeTabID == id {
             if openTabs.isEmpty {
@@ -2352,6 +2589,7 @@ final class WorkspaceState: ObservableObject {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
 
         var tab = openTabs[idx]
+        guard !DocumentPolicy.identical(tab.content, newContent) else { return }
         let previousVersion = tab.contentVersion
         let changed = tab.updateBufferContent(newContent, deferModeCheck: true, history: fileHistory)
         guard previousVersion != tab.contentVersion else { return }
@@ -2611,29 +2849,25 @@ final class WorkspaceState: ObservableObject {
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                guard let scoped else {
-                    self.statusMessage = L10n("lsp.error.noServer")
-                    return
-                }
-                switch scoped.outcome {
-                case .empty:
-                    self.statusMessage = L10n("lsp.definition.notFound")
-                case .failure(let reason):
-                    switch reason {
-                    case .unsupported:
-                        self.statusMessage = L10n("lsp.navigation.unsupported", kind.rawValue)
-                    case .timedOut:
-                        self.statusMessage = L10n("lsp.error.timeout")
-                    case .cancelled:
-                        break
-                    case .serverExited:
-                        self.statusMessage = L10n("lsp.error.serverExited")
-                    case .serverError(let detail):
-                        self.statusMessage = detail
+                let shouldFallbackToLocal: Bool
+                var lspLocations: [LSPLocation] = []
+                if let scoped {
+                    switch scoped.outcome {
+                    case .success(let locations) where !locations.isEmpty:
+                        lspLocations = locations
+                        shouldFallbackToLocal = false
+                    case .failure(.cancelled):
+                        return
+                    case .empty, .failure, .success:
+                        shouldFallbackToLocal = (kind == .definition || kind == .declaration || kind == .typeDefinition || kind == .implementation)
                     }
-                case .success(let locations):
-                    if locations.count == 1 && !isPeek,
-                       let first = locations.first,
+                } else {
+                    shouldFallbackToLocal = true
+                }
+
+                if !shouldFallbackToLocal {
+                    if lspLocations.count == 1 && !isPeek,
+                       let first = lspLocations.first,
                        let targetURL = LSPTextUtilities.fileURL(fromURI: first.uri) {
                         self.openFile(
                             url: targetURL,
@@ -2645,7 +2879,7 @@ final class WorkspaceState: ObservableObject {
                         return
                     }
                     let items = Self.buildNavigationPreviewItems(
-                        from: locations,
+                        from: lspLocations,
                         workspaceRoot: root,
                         openBuffersByPath: bufferSnapshot
                     )
@@ -2668,8 +2902,82 @@ final class WorkspaceState: ObservableObject {
                         originatingURL: fileURL,
                         originatingLine: originLine,
                         originatingColumn: originCol,
-                        isPeekMode: isPeek
+                        isPeekMode: isPeek,
+                        source: .lsp
                     )
+                    return
+                }
+
+                guard let symbol = LightweightNavigationService.identifierAt(
+                    line: line,
+                    character: character,
+                    in: content,
+                    language: language
+                ) else {
+                    self.statusMessage = scoped == nil ? L10n("lsp.error.noServer") : L10n("lsp.definition.notFound")
+                    return
+                }
+
+                Task.detached(priority: .userInitiated) {
+                    let hits = LightweightNavigationService.findDefinitions(
+                        symbol: symbol,
+                        inFileURL: fileURL,
+                        content: content,
+                        cursorLine: line,
+                        language: language,
+                        workspaceRoot: root,
+                        openBuffersByPath: bufferSnapshot
+                    )
+                    let fallbackLocations = hits.map { hit in
+                        LSPLocation(
+                            uri: LSPTextUtilities.uriString(for: hit.fileURL),
+                            range: LSPRange(
+                                start: LSPPosition(line: max(0, hit.line - 1), character: max(0, hit.column - 1)),
+                                end: LSPPosition(line: max(0, hit.line - 1), character: max(0, hit.column - 1) + symbol.utf16.count)
+                            )
+                        )
+                    }
+                    let items = Self.buildNavigationPreviewItems(
+                        from: fallbackLocations,
+                        workspaceRoot: root,
+                        openBuffersByPath: bufferSnapshot
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        guard !items.isEmpty else {
+                            self.statusMessage = L10n("lsp.definition.notFound")
+                            return
+                        }
+                        if items.count == 1 && !isPeek, let only = items.first {
+                            self.openFile(
+                                url: only.fileURL,
+                                atLine: only.line,
+                                atColumn: only.column,
+                                recordHistory: true,
+                                targetPane: originatingPane
+                            )
+                            self.statusMessage = L10n("navigation.localFallback.definitionFormat")
+                            return
+                        }
+                        let titleKey: String
+                        switch kind {
+                        case .definition: titleKey = isPeek ? "lsp.navigation.peekDefinition" : "menu.edit.goToDefinition"
+                        case .declaration: titleKey = "menu.go.declaration"
+                        case .typeDefinition: titleKey = "menu.go.typeDefinition"
+                        case .implementation: titleKey = "menu.go.implementation"
+                        }
+                        self.activeLocationPicker = MultiLocationPickerState(
+                            title: L10n(titleKey),
+                            kind: kind,
+                            items: items,
+                            originatingPane: originatingPane,
+                            originatingURL: fileURL,
+                            originatingLine: originLine,
+                            originatingColumn: originCol,
+                            isPeekMode: isPeek,
+                            source: .localFastSearch
+                        )
+                    }
                 }
             }
         }
@@ -2764,12 +3072,12 @@ final class WorkspaceState: ObservableObject {
                 switch outcome {
                 case .success(let edits):
                     guard let current = self.openTabs.first(where: { $0.id == tabID }),
-                          current.content == originalContent else {
+                          DocumentPolicy.identical(current.content, originalContent) else {
                         self.statusMessage = L10n("lsp.format.staleRejected")
                         return
                     }
                     let formatted = LSPPayloadParser.applyTextEdits(edits, to: originalContent)
-                    if formatted != originalContent {
+                    if !DocumentPolicy.identical(formatted, originalContent) {
                         self.applyFormattedText(formatted, toTabID: tabID)
                         self.statusMessage = L10n("status.formattedFormat", current.title)
                     } else {
@@ -2848,6 +3156,7 @@ final class WorkspaceState: ObservableObject {
 
         referenceTargetTitle = symbolName.isEmpty ? fileURL.lastPathComponent : symbolName
         referenceResults = []
+        referenceResultSource = .lsp
         isLoadingReferences = true
         showBottomPanel(.references)
 
@@ -2871,22 +3180,56 @@ final class WorkspaceState: ObservableObject {
                 character: character,
                 workspaceRoot: root
             )
-            let entries = await Task.detached(priority: .userInitiated) {
-                Self.buildReferenceEntries(
-                    from: locations,
+            let resolvedSymbol = symbolName.isEmpty
+                ? (LightweightNavigationService.identifierAt(line: line, character: character, in: content, language: language) ?? "")
+                : symbolName
+
+            let resolved: (entries: [WorkspaceReferenceEntry], source: NavigationResultSource) = await Task.detached(priority: .userInitiated) {
+                if !locations.isEmpty {
+                    let entries = Self.buildReferenceEntries(
+                        from: locations,
+                        workspaceRoot: root,
+                        openBuffersByPath: bufferSnapshot
+                    )
+                    if !entries.isEmpty {
+                        return (entries, .lsp)
+                    }
+                }
+                guard !resolvedSymbol.isEmpty else {
+                    return ([], .lsp)
+                }
+                let hits = LightweightNavigationService.findReferences(
+                    symbol: resolvedSymbol,
+                    inFileURL: fileURL,
+                    content: content,
+                    cursorLine: line,
+                    language: language,
                     workspaceRoot: root,
                     openBuffersByPath: bufferSnapshot
                 )
+                let fallbackEntries = hits.map { hit in
+                    WorkspaceReferenceEntry(
+                        fileURL: hit.fileURL,
+                        relativePath: hit.relativePath,
+                        line: hit.line,
+                        column: hit.column,
+                        preview: hit.preview
+                    )
+                }
+                return (fallbackEntries, fallbackEntries.isEmpty ? .lsp : .localFastSearch)
             }.value
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isLoadingReferences = false
-                self.referenceResults = entries
-                if entries.isEmpty {
+                self.referenceResults = resolved.entries
+                self.referenceResultSource = resolved.source
+                if resolved.entries.isEmpty {
                     self.statusMessage = L10n("lsp.references.notFound")
+                } else if resolved.source == .localFastSearch {
+                    self.statusMessage = L10n("navigation.localFallback.referencesFormat", resolved.entries.count)
                 } else {
-                    self.statusMessage = L10n("lsp.references.foundCountFormat", entries.count)
+                    self.statusMessage = L10n("lsp.references.foundCountFormat", resolved.entries.count)
                 }
             }
         }

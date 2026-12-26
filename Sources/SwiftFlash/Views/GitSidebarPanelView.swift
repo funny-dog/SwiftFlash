@@ -1193,7 +1193,10 @@ struct ZedGitPanelView: View {
         return VStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 CommitMessageEditorView(
-                    text: $gitDraft.commitMessage,
+                    text: Binding(
+                        get: { gitDraft.commitMessage },
+                        set: { workspace.updateCommitMessageDraft($0) }
+                    ),
                     font: commitNSFont,
                     textColor: ZedTheme.primaryText,
                     cursorColor: ZedTheme.cursor,

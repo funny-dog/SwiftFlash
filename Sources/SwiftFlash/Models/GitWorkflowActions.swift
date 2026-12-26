@@ -372,64 +372,225 @@ extension WorkspaceState {
 
     // MARK: - B4: Structured Unified / Side-by-Side Diff Tabs
 
+    @discardableResult
     func openStructuredDiffTab(
         key: String,
         title: String,
         source: GitDiffSessionContext.Source,
         ignoreWhitespace: Bool = false,
-        preferredMode: GitDiffDisplayMode? = nil
-    ) {
+        preferredMode: GitDiffDisplayMode? = nil,
+        reloading: Bool = false
+    ) -> Task<Void, Never>? {
         guard let repoDir = verifiedGitRepoTopLevel() else {
             statusMessage = L10n("status.gitNotReady")
-            return
+            return nil
         }
+
+        let existingTabIdx = openTabs.firstIndex(where: { $0.virtualKey == key })
+        if reloading && existingTabIdx == nil {
+            gitWorkflow.cancelAndInvalidateDiffLoad(forKey: key)
+            return nil
+        }
+
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
         let hasHead = !lastCommitShortHash.isEmpty
-        let mode = preferredMode ?? gitWorkflow.diffSessionsByKey[key]?.displayMode ?? .unified
+        let existingSession = gitWorkflow.diffSessionsByKey[key]
+        let mode = preferredMode ?? existingSession?.displayMode ?? .unified
+        let fetcherOverride = gitWorkflow.diffFetcherOverride
 
-        Task.detached(priority: .userInitiated) {
-            let raw = GitService.fetchDiffOutput(
-                source: source,
-                ignoreWhitespace: ignoreWhitespace,
-                hasHead: hasHead,
-                in: repoDir
-            )
-            let relPath: String? = {
-                switch source {
-                case .uncommittedFile(let p, _): return p
-                case .commit(_, _, let p): return p
-                default: return nil
+        gitWorkflow.nextDiffRequestToken &+= 1
+        let requestToken = gitWorkflow.nextDiffRequestToken
+        gitWorkflow.diffRequestTokensByKey[key] = requestToken
+        gitWorkflow.diffLoadTasksByKey.removeValue(forKey: key)?.cancel()
+
+        let relPath: String? = {
+            switch source {
+            case .uncommittedFile(let p, _): return p
+            case .commit(_, _, let p): return p
+            default: return nil
+            }
+        }()
+
+        let targetTabID: UUID
+        if let idx = existingTabIdx {
+            targetTabID = openTabs[idx].id
+            if var current = gitWorkflow.diffSessionsByKey[key] {
+                current.ignoreWhitespace = ignoreWhitespace
+                current.displayMode = mode
+                if case .failed = current.loadState {
+                    current.loadState = .loading
+                } else if case .timedOut = current.loadState {
+                    current.loadState = .loading
                 }
-            }()
-            let parsed = GitService.parseSideBySideDiff(raw, relativePath: relPath)
-            await MainActor.run { [weak self] in
-                guard let self,
-                      self.rootURL.standardized.path == expectedRoot,
-                      self.gitContextID == expectedContext else { return }
-                let ctx = GitDiffSessionContext(
+                gitWorkflow.diffSessionsByKey[key] = current
+            } else {
+                gitWorkflow.diffSessionsByKey[key] = GitDiffSessionContext(
                     key: key,
                     title: title,
                     origin: .git(source),
                     displayMode: mode,
                     ignoreWhitespace: ignoreWhitespace,
+                    parsed: GitService.parseSideBySideDiff("", relativePath: relPath),
+                    currentHunkIndex: 0,
+                    loadState: .loading
+                )
+            }
+            if !reloading {
+                openVirtualDiffTab(key: key, title: title, content: openTabs[idx].content)
+            }
+        } else {
+            gitWorkflow.diffSessionsByKey[key] = GitDiffSessionContext(
+                key: key,
+                title: title,
+                origin: .git(source),
+                displayMode: mode,
+                ignoreWhitespace: ignoreWhitespace,
+                parsed: GitService.parseSideBySideDiff("", relativePath: relPath),
+                currentHunkIndex: 0,
+                loadState: .loading
+            )
+            openVirtualDiffTab(key: key, title: title, content: "# \(L10n("git.diff.loading"))\n")
+            guard let createdID = openTabs.first(where: { $0.virtualKey == key })?.id else { return nil }
+            targetTabID = createdID
+        }
+
+        let task = Task.detached(priority: .userInitiated) {
+            let outcome: GitDiffFetchOutcome
+            if let fetcherOverride {
+                outcome = await fetcherOverride(source, ignoreWhitespace, hasHead, repoDir)
+            } else {
+                outcome = GitService.fetchDiffResult(
+                    source: source,
+                    ignoreWhitespace: ignoreWhitespace,
+                    hasHead: hasHead,
+                    in: repoDir
+                )
+            }
+
+            let parsed: GitParsedDiffDocument
+            switch outcome {
+            case .diff(let raw, let isTruncated):
+                parsed = GitService.parseSideBySideDiff(raw, relativePath: relPath, isOutputTruncated: isTruncated)
+            case .noDiff, .timedOut, .error:
+                parsed = GitService.parseSideBySideDiff("", relativePath: relPath)
+            }
+
+            let mappableHistoricalPaths: Set<String>?
+            switch (source, outcome) {
+            case (.commit(let hash, _, _), .diff):
+                if let differing = GitService.fetchDifferingWorktreePaths(againstRef: hash, in: repoDir) {
+                    var mappable = Set<String>()
+                    for section in parsed.fileSections where !section.isDeleted && !section.isBinary {
+                        if let path = section.navigablePath, !differing.contains(path) {
+                            mappable.insert(path)
+                        }
+                    }
+                    if parsed.fileSections.isEmpty, let fallbackPath = parsed.relativePath, !differing.contains(fallbackPath) {
+                        mappable.insert(fallbackPath)
+                    }
+                    mappableHistoricalPaths = mappable
+                } else {
+                    mappableHistoricalPaths = []
+                }
+            case (.stash(let refName, let hash), .diff):
+                let stashRef = hash.isEmpty ? refName : hash
+                if let differing = GitService.fetchDifferingWorktreePaths(againstRef: stashRef, in: repoDir) {
+                    var mappable = Set<String>()
+                    for section in parsed.fileSections where !section.isDeleted && !section.isBinary {
+                        if let path = section.navigablePath, !differing.contains(path) {
+                            mappable.insert(path)
+                        }
+                    }
+                    if parsed.fileSections.isEmpty, let fallbackPath = parsed.relativePath, !differing.contains(fallbackPath) {
+                        mappable.insert(fallbackPath)
+                    }
+                    mappableHistoricalPaths = mappable
+                } else {
+                    mappableHistoricalPaths = []
+                }
+            default:
+                mappableHistoricalPaths = nil
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
+                guard self.rootURL.standardized.path == expectedRoot,
+                      self.gitContextID == expectedContext else { return }
+                guard self.gitWorkflow.diffRequestTokensByKey[key] == requestToken else { return }
+                guard let tabIdx = self.openTabs.firstIndex(where: { $0.id == targetTabID && $0.virtualKey == key }) else {
+                    self.gitWorkflow.diffLoadTasksByKey[key] = nil
+                    self.gitWorkflow.diffSessionsByKey[key] = nil
+                    return
+                }
+                self.gitWorkflow.diffLoadTasksByKey[key] = nil
+
+                let latestDisplayMode = self.gitWorkflow.diffSessionsByKey[key]?.displayMode ?? mode
+                let loadState: GitDiffLoadState
+                let displayContent: String
+                switch outcome {
+                case .diff(let raw, _):
+                    loadState = .ready
+                    displayContent = raw.isEmpty ? "# \(L10n("compare.equal"))\n" : raw
+                case .noDiff:
+                    loadState = .ready
+                    displayContent = "# \(L10n("compare.equal"))\n"
+                case .timedOut(let detail):
+                    let message = outcome.localizedErrorMessage(fallbackKey: "git.diff.failed")
+                    loadState = .timedOut(message: message)
+                    displayContent = "# \(message)\n"
+                    self.statusMessage = message
+                    self.gitWorkflow.lastGitError = message
+                    self.gitWorkflow.lastGitErrorCategory = .timeout
+                    self.gitWorkflow.lastGitErrorDetail = detail.isEmpty ? nil : detail
+                case .error(_, let category, let detail):
+                    let message = outcome.localizedErrorMessage(fallbackKey: "git.diff.failed")
+                    loadState = .failed(message: message, detail: detail.isEmpty ? nil : detail, category: category)
+                    displayContent = "# \(message)\n"
+                    self.statusMessage = message
+                    self.gitWorkflow.lastGitError = message
+                    self.gitWorkflow.lastGitErrorCategory = category
+                    self.gitWorkflow.lastGitErrorDetail = detail.isEmpty ? nil : detail
+                }
+
+                let ctx = GitDiffSessionContext(
+                    key: key,
+                    title: title,
+                    origin: .git(source),
+                    displayMode: latestDisplayMode,
+                    ignoreWhitespace: ignoreWhitespace,
                     parsed: parsed,
-                    currentHunkIndex: 0
+                    currentHunkIndex: 0,
+                    loadState: loadState,
+                    mappableHistoricalPaths: mappableHistoricalPaths
                 )
                 self.gitWorkflow.diffSessionsByKey[key] = ctx
-                self.openVirtualDiffTab(key: key, title: title, content: raw.isEmpty ? "# No diff output\n" : raw)
+                self.openTabs[tabIdx].title = title
+                self.openTabs[tabIdx].replaceBufferAndMarkSaved(displayContent)
+                self.openTabs[tabIdx].language = .diff
+                self.openTabs[tabIdx].externalReloadRevision += 1
             }
         }
+        gitWorkflow.diffLoadTasksByKey[key] = task
+        return task
     }
 
-    func reloadDiffSession(key: String, ignoreWhitespace: Bool) {
-        guard let existing = gitWorkflow.diffSessionsByKey[key] else { return }
+    @discardableResult
+    func reloadDiffSession(key: String, ignoreWhitespace: Bool) -> Task<Void, Never>? {
+        guard let existing = gitWorkflow.diffSessionsByKey[key],
+              openTabs.contains(where: { $0.virtualKey == key }) else { return nil }
         switch existing.origin {
         case .git(let source):
-            openStructuredDiffTab(key: key, title: existing.title, source: source,
-                                  ignoreWhitespace: ignoreWhitespace, preferredMode: existing.displayMode)
+            return openStructuredDiffTab(
+                key: key,
+                title: existing.title,
+                source: source,
+                ignoreWhitespace: ignoreWhitespace,
+                preferredMode: existing.displayMode,
+                reloading: true
+            )
         case .files(let left, let right):
-            compareFiles(left, right, ignoreWhitespace: ignoreWhitespace, reloading: true)
+            return compareFiles(left, right, ignoreWhitespace: ignoreWhitespace, reloading: true)
         }
     }
 
@@ -439,34 +600,142 @@ extension WorkspaceState {
         gitWorkflow.diffSessionsByKey[key] = existing
     }
 
-    func jumpToSourceFromDiffRow(_ row: GitSideBySideRow, in context: GitDiffSessionContext, left: Bool) {
-        if case .files(let before, let after) = context.origin {
-            guard let line = left ? row.oldLineNumber : row.newLineNumber else { return }
-            openFile(url: left ? before : after, atLine: line)
-            return
+    private func validatedRepoFileURL(relativePath: String, in repoDir: URL) -> URL? {
+        guard !relativePath.isEmpty else { return nil }
+        let repoStd = repoDir.resolvingSymlinksInPath().standardized
+        let candidate = repoDir.appendingPathComponent(relativePath).standardized
+        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardized
+        let repoPrefix = repoStd.path == "/" ? "/" : repoStd.path + "/"
+        guard resolvedCandidate.path.hasPrefix(repoPrefix) else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return nil
         }
-        guard let repoDir = verifiedGitRepoTopLevel(),
-              let rel = context.parsed.relativePath else { return }
-        let fileURL = repoDir.appendingPathComponent(rel).standardized
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        let targetLine = row.newLineNumber ?? row.oldLineNumber ?? 1
-        openFile(url: fileURL, atLine: max(1, targetLine), recordHistory: true)
+        return candidate
+    }
+
+    func resolvedDiffJumpTarget(
+        for row: GitSideBySideRow,
+        in context: GitDiffSessionContext,
+        left: Bool
+    ) -> (url: URL, line: Int)? {
+        guard row.oldKind != .header || row.newKind != .header else { return nil }
+        switch context.origin {
+        case .files(let before, let after):
+            let url = left ? before : after
+            guard let line = left ? row.oldLineNumber : row.newLineNumber else { return nil }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  !isDirectory.boolValue else { return nil }
+            return (url, max(1, line))
+
+        case .git(let source):
+            guard let repoDir = verifiedGitRepoTopLevel() else { return nil }
+            let rel: String
+            if !context.parsed.fileSections.isEmpty {
+                guard let section = context.parsed.fileSection(for: row),
+                      !section.isDeleted,
+                      !section.isBinary,
+                      let path = section.navigablePath else {
+                    return nil
+                }
+                rel = path
+            } else {
+                guard !context.parsed.isBinary,
+                      let path = context.parsed.relativePath,
+                      !path.isEmpty else {
+                    return nil
+                }
+                rel = path
+            }
+
+            guard let fileURL = validatedRepoFileURL(relativePath: rel, in: repoDir) else {
+                return nil
+            }
+
+            switch source {
+            case .uncommittedAll, .uncommittedFile:
+                let targetLine = row.newLineNumber ?? row.oldLineNumber ?? 1
+                return (fileURL, max(1, targetLine))
+            case .commit, .stash:
+                guard let newLine = row.newLineNumber else { return nil }
+                guard let mappable = context.mappableHistoricalPaths, mappable.contains(rel) else {
+                    return nil
+                }
+                return (fileURL, max(1, newLine))
+            }
+        }
+    }
+
+    func resolvedDiffOpenSourceURL(in context: GitDiffSessionContext, activeHunkIndex: Int) -> URL? {
+        guard case .git(let source) = context.origin,
+              let repoDir = verifiedGitRepoTopLevel() else { return nil }
+        let rel: String
+        if !context.parsed.fileSections.isEmpty {
+            let section = context.parsed.fileSection(forHunkIndex: activeHunkIndex)
+                ?? (context.parsed.fileSections.count == 1 ? context.parsed.fileSections[0] : nil)
+            guard let section,
+                  !section.isDeleted,
+                  let path = section.navigablePath else {
+                return nil
+            }
+            rel = path
+        } else {
+            guard let path = context.parsed.relativePath, !path.isEmpty else { return nil }
+            rel = path
+        }
+
+        switch source {
+        case .uncommittedAll, .uncommittedFile:
+            break
+        case .commit, .stash:
+            guard let mappable = context.mappableHistoricalPaths, mappable.contains(rel) else {
+                return nil
+            }
+        }
+        return validatedRepoFileURL(relativePath: rel, in: repoDir)
+    }
+
+    func jumpToSourceFromDiffRow(_ row: GitSideBySideRow, in context: GitDiffSessionContext, left: Bool) {
+        guard let target = resolvedDiffJumpTarget(for: row, in: context, left: left) else { return }
+        openFile(url: target.url, atLine: target.line, recordHistory: true)
     }
 
     // MARK: - B5: Undoable Merge Conflict Resolution
 
+    @discardableResult
     func resolveMergeConflict(
         inTabID tabID: UUID,
         block: GitMergeConflictBlock,
         strategy: MergeConflictResolution,
-        pane: EditorPane
-    ) {
+        pane: EditorPane,
+        expectedContentVersion: UInt64? = nil
+    ) -> Bool {
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }),
-              openTabs[idx].virtualKey == nil else { return }
+              openTabs[idx].virtualKey == nil else { return false }
+        let currentVersion = openTabs[idx].contentVersion
+        if let expectedContentVersion, currentVersion != expectedContentVersion {
+            gitWorkflow.mergeConflictRefreshRevision &+= 1
+            objectWillChange.send()
+            statusMessage = L10n("git.conflict.staleRefreshed")
+            return false
+        }
         let currentContent = openTabs[idx].content
-        guard let updated = GitMergeConflictParser.resolve(block: block, strategy: strategy, in: currentContent) else {
+        let updated: String
+        switch GitMergeConflictParser.resolveDetailed(block: block, strategy: strategy, in: currentContent) {
+        case .resolved(let nextContent):
+            updated = nextContent
+        case .stale:
+            gitWorkflow.mergeConflictRefreshRevision &+= 1
+            objectWillChange.send()
+            statusMessage = L10n("git.conflict.staleRefreshed")
+            return false
+        case .malformed:
+            gitWorkflow.mergeConflictRefreshRevision &+= 1
+            objectWillChange.send()
             statusMessage = L10n("git.conflict.malformed")
-            return
+            return false
         }
         // Apply through mounted editor whenever possible so Cmd+Z undoes cleanly!
         if let replaceAll = handlers(for: pane)?.replaceAllText, tabID == (pane == .secondary ? secondaryTabID : activeTabID) {
@@ -477,10 +746,13 @@ extension WorkspaceState {
             _ = openTabs[idx].updateBufferContent(updated)
             openTabs[idx].externalReloadRevision += 1
         }
+        gitWorkflow.mergeConflictRefreshRevision &+= 1
+        objectWillChange.send()
         let stillHasConflicts = GitMergeConflictParser.hasUnresolvedConflicts(in: updated)
         statusMessage = stillHasConflicts
             ? L10n("git.conflict.resolvedOneRemaining")
             : L10n("git.conflict.allResolved")
+        return true
     }
 
     func jumpToAdjacentMergeConflict(next: Bool) {

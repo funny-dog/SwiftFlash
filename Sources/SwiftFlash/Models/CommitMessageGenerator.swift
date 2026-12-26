@@ -781,8 +781,517 @@ enum CommitMessageGenerator {
         return false
     }
 
+    struct RawDiffEntry: Equatable, Sendable {
+        let oldMode: String
+        let newMode: String
+        let oldOID: String
+        let newOID: String
+        let status: String
+        let oldPath: String
+        let newPath: String?
+
+        var allPaths: [String] {
+            if let newPath {
+                return [oldPath, newPath]
+            }
+            return [oldPath]
+        }
+
+        var isSymlinkMode: Bool {
+            oldMode == "120000" || newMode == "120000"
+        }
+    }
+
+    private static let maxAllowedDiffPaths = 200
+    private static let maxSymlinkResolutionHops = 16
+
+    private static func isPath(_ candidatePath: String, insideRoot rootPath: String) -> Bool {
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        return candidatePath == rootPath || candidatePath.hasPrefix(prefix)
+    }
+
+    private static func isAllZeroOID(_ oid: String) -> Bool {
+        !oid.isEmpty && oid.allSatisfy { $0 == "0" }
+    }
+
+    /// Reusable sensitive-path + symlink classifier for both repo-relative and absolute paths.
+    /// Fails closed (returns `true`) for empty/invalid paths, symlink loops, broken/unresolvable symlinks,
+    /// symlinks pointing to sensitive paths, or paths escaping `repoDir`.
+    static func isSensitivePath(_ path: String, in repoDir: URL? = nil) -> Bool {
+        guard !path.isEmpty, !path.contains("\0") else {
+            return true
+        }
+        if isSensitiveUntrackedPath(path) {
+            return true
+        }
+
+        let isAbsolute = path.hasPrefix("/")
+        if let repoDir {
+            let repoRootURL = repoDir.resolvingSymlinksInPath().standardizedFileURL
+            let repoRootPath = repoRootURL.path
+
+            let componentsToWalk: [String]
+            var currentURL: URL
+            if isAbsolute {
+                let rawURL = URL(fileURLWithPath: path)
+                if isSensitiveUntrackedPath(rawURL.standardizedFileURL.path) {
+                    return true
+                }
+                let resolvedRaw = rawURL.resolvingSymlinksInPath().standardizedFileURL
+                if isSensitiveUntrackedPath(resolvedRaw.path) {
+                    return true
+                }
+                guard isPath(resolvedRaw.path, insideRoot: repoRootPath) else {
+                    return true
+                }
+                let relPath = resolvedRaw.path == repoRootPath
+                    ? ""
+                    : String(resolvedRaw.path.dropFirst((repoRootPath == "/" ? "/" : repoRootPath + "/").count))
+                componentsToWalk = relPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                currentURL = repoRootURL
+                if checkDirectSymlinkChain(at: rawURL, withinRootPath: repoRootPath) {
+                    return true
+                }
+            } else {
+                let lexicalURL = repoRootURL.appendingPathComponent(path).standardizedFileURL
+                if isSensitiveUntrackedPath(lexicalURL.path) {
+                    return true
+                }
+                guard isPath(lexicalURL.path, insideRoot: repoRootPath) else {
+                    return true
+                }
+                componentsToWalk = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                currentURL = repoRootURL
+            }
+
+            var hopBudget = maxSymlinkResolutionHops
+            for component in componentsToWalk {
+                if component == "." { continue }
+                if component == ".." {
+                    currentURL = currentURL.deletingLastPathComponent().standardizedFileURL
+                    guard isPath(currentURL.path, insideRoot: repoRootPath) else {
+                        return true
+                    }
+                    continue
+                }
+                currentURL.appendPathComponent(component)
+                if isSensitiveUntrackedPath(currentURL.path) {
+                    return true
+                }
+                guard let resolvedStep = inspectPathComponent(
+                    at: currentURL,
+                    withinRootPath: repoRootPath,
+                    remainingHops: &hopBudget
+                ) else {
+                    return true
+                }
+                if resolvedStep.exists {
+                    currentURL = resolvedStep.resolvedURL
+                } else {
+                    // Path does not exist on disk (e.g. deleted tracked file); remaining lexical checks already passed.
+                    break
+                }
+            }
+
+            let finalResolved = currentURL.resolvingSymlinksInPath().standardizedFileURL
+            if isSensitiveUntrackedPath(finalResolved.path) {
+                return true
+            }
+            guard isPath(finalResolved.path, insideRoot: repoRootPath) else {
+                return true
+            }
+            return false
+        }
+
+        if isAbsolute {
+            let rawURL = URL(fileURLWithPath: path)
+            if isSensitiveUntrackedPath(rawURL.standardizedFileURL.path) {
+                return true
+            }
+            if checkDirectSymlinkChain(at: rawURL, withinRootPath: nil) {
+                return true
+            }
+            let resolved = rawURL.resolvingSymlinksInPath().standardizedFileURL
+            if isSensitiveUntrackedPath(resolved.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private struct PathStepResult {
+        let exists: Bool
+        let resolvedURL: URL
+    }
+
+    /// Inspects a single path step with `lstat`, resolving any symlink chain safely.
+    /// Returns `nil` when sensitive, broken/dangling, looping, unreadable, or escaping `rootPath`.
+    private static func inspectPathComponent(
+        at initialURL: URL,
+        withinRootPath rootPath: String?,
+        remainingHops: inout Int
+    ) -> PathStepResult? {
+        var current = initialURL
+        while true {
+            var st = stat()
+            let rc = lstat(current.path, &st)
+            if rc != 0 {
+                if errno == ENOENT {
+                    return PathStepResult(exists: false, resolvedURL: current)
+                }
+                return nil
+            }
+            let fileType = st.st_mode & S_IFMT
+            if fileType != S_IFLNK {
+                let resolved = current.resolvingSymlinksInPath().standardizedFileURL
+                if isSensitiveUntrackedPath(resolved.path) {
+                    return nil
+                }
+                if let rootPath, !isPath(resolved.path, insideRoot: rootPath) {
+                    return nil
+                }
+                return PathStepResult(exists: true, resolvedURL: resolved)
+            }
+
+            guard remainingHops > 0 else {
+                return nil
+            }
+            remainingHops -= 1
+
+            guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path),
+                  !destination.isEmpty,
+                  !destination.contains("\0") else {
+                return nil
+            }
+            if isSensitiveUntrackedPath(destination) {
+                return nil
+            }
+
+            let targetURL: URL
+            if destination.hasPrefix("/") {
+                targetURL = URL(fileURLWithPath: destination).standardizedFileURL
+            } else {
+                targetURL = current.deletingLastPathComponent().appendingPathComponent(destination).standardizedFileURL
+            }
+            if isSensitiveUntrackedPath(targetURL.path) {
+                return nil
+            }
+
+            let parentResolved = targetURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            let normalizedTarget = parentResolved.appendingPathComponent(targetURL.lastPathComponent).standardizedFileURL
+            if isSensitiveUntrackedPath(normalizedTarget.path) {
+                return nil
+            }
+            if let rootPath, !isPath(normalizedTarget.path, insideRoot: rootPath) {
+                return nil
+            }
+
+            // A dangling/broken symlink fails closed.
+            var targetStat = stat()
+            if lstat(normalizedTarget.path, &targetStat) != 0 {
+                return nil
+            }
+            current = normalizedTarget
+        }
+    }
+
+    private static func checkDirectSymlinkChain(at url: URL, withinRootPath rootPath: String?) -> Bool {
+        var hopBudget = maxSymlinkResolutionHops
+        return inspectPathComponent(at: url, withinRootPath: rootPath, remainingHops: &hopBudget) == nil
+    }
+
+    /// Evaluates a Git symlink target string (from a `120000` blob) relative to `linkRelativePath` in `repoDir`.
+    /// Fails closed if the target is empty, sensitive, escapes `repoDir`, or resolves to a sensitive/unresolvable target.
+    static func isSensitiveGitSymlinkTarget(
+        _ rawTarget: String,
+        relativeTo linkRelativePath: String,
+        in repoDir: URL
+    ) -> Bool {
+        let target = rawTarget.trimmingCharacters(in: CharacterSet(charactersIn: "\n\r"))
+        guard !target.isEmpty, !target.contains("\0") else {
+            return true
+        }
+        if isSensitiveUntrackedPath(target) {
+            return true
+        }
+        let repoRootURL = repoDir.resolvingSymlinksInPath().standardizedFileURL
+        let repoRootPath = repoRootURL.path
+
+        let targetURL: URL
+        if target.hasPrefix("/") {
+            targetURL = URL(fileURLWithPath: target).standardizedFileURL
+        } else {
+            let linkParent = repoRootURL.appendingPathComponent(linkRelativePath).deletingLastPathComponent()
+            targetURL = linkParent.appendingPathComponent(target).standardizedFileURL
+        }
+        if isSensitiveUntrackedPath(targetURL.path) {
+            return true
+        }
+        guard isPath(targetURL.path, insideRoot: repoRootPath) else {
+            return true
+        }
+        let relTarget = targetURL.path == repoRootPath
+            ? ""
+            : String(targetURL.path.dropFirst((repoRootPath == "/" ? "/" : repoRootPath + "/").count))
+        return isSensitivePath(relTarget, in: repoDir)
+    }
+
+    /// Strictly parses `git diff --raw --no-abbrev -z -M -C` output.
+    /// Returns `nil` (fail closed) on malformed, truncated, or ambiguous records.
+    static func parseRawDiffEntries(fromZOutput output: String) -> [RawDiffEntry]? {
+        if output.isEmpty {
+            return []
+        }
+        guard output.hasSuffix("\0") else {
+            return nil
+        }
+        let rawTokens = output.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+        guard rawTokens.last == "" else {
+            return nil
+        }
+        let tokens = Array(rawTokens.dropLast())
+        var entries: [RawDiffEntry] = []
+        var index = 0
+
+        while index < tokens.count {
+            let header = tokens[index]
+            guard header.hasPrefix(":"), !header.hasPrefix("::") else {
+                return nil
+            }
+            let fields = String(header.dropFirst()).split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+            guard fields.count == 5 else {
+                return nil
+            }
+            let oldMode = fields[0]
+            let newMode = fields[1]
+            let oldOID = fields[2]
+            let newOID = fields[3]
+            let status = fields[4]
+
+            let isValidMode: (String) -> Bool = { mode in
+                mode.count == 6 && mode.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x37 }
+            }
+            let isValidOID: (String) -> Bool = { oid in
+                !oid.isEmpty && oid.unicodeScalars.allSatisfy { scalar in
+                    (scalar.value >= 0x30 && scalar.value <= 0x39)
+                        || (scalar.value >= 0x41 && scalar.value <= 0x46)
+                        || (scalar.value >= 0x61 && scalar.value <= 0x66)
+                }
+            }
+            guard isValidMode(oldMode),
+                  isValidMode(newMode),
+                  isValidOID(oldOID),
+                  isValidOID(newOID),
+                  let statusCode = status.first else {
+                return nil
+            }
+
+            switch statusCode {
+            case "R", "C":
+                guard index + 2 < tokens.count else { return nil }
+                let oldPath = tokens[index + 1]
+                let newPath = tokens[index + 2]
+                guard !oldPath.isEmpty, !newPath.isEmpty else { return nil }
+                entries.append(RawDiffEntry(
+                    oldMode: oldMode,
+                    newMode: newMode,
+                    oldOID: oldOID,
+                    newOID: newOID,
+                    status: status,
+                    oldPath: oldPath,
+                    newPath: newPath
+                ))
+                index += 3
+            case "A", "M", "D", "T", "U", "B":
+                guard index + 1 < tokens.count else { return nil }
+                let path = tokens[index + 1]
+                guard !path.isEmpty else { return nil }
+                entries.append(RawDiffEntry(
+                    oldMode: oldMode,
+                    newMode: newMode,
+                    oldOID: oldOID,
+                    newOID: newOID,
+                    status: status,
+                    oldPath: path,
+                    newPath: nil
+                ))
+                index += 2
+            default:
+                return nil
+            }
+        }
+
+        return entries
+    }
+
+    private static func readGitBlobSymlinkTarget(oid: String, in repoDir: URL) -> String? {
+        guard !isAllZeroOID(oid) else { return nil }
+        let res = GitService.runGit(
+            ["--no-optional-locks", "cat-file", "-p", oid],
+            in: repoDir,
+            maxStdoutBytes: 8 * 1024,
+            timeoutSeconds: 5
+        )
+        guard res.exitCode == 0, !res.timedOut else {
+            return nil
+        }
+        return res.stdout
+    }
+
+    private static func resolvedRelativeTargetIfSymlink(
+        _ relativePath: String,
+        in repoDir: URL
+    ) -> String? {
+        let repoRootURL = repoDir.resolvingSymlinksInPath().standardizedFileURL
+        let repoRootPath = repoRootURL.path
+        let url = repoRootURL.appendingPathComponent(relativePath)
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK else {
+            return nil
+        }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard isPath(resolved, insideRoot: repoRootPath) else {
+            return nil
+        }
+        let prefix = repoRootPath == "/" ? "/" : repoRootPath + "/"
+        guard resolved.hasPrefix(prefix) else { return nil }
+        return String(resolved.dropFirst(prefix.count))
+    }
+
+    /// Determines the non-sensitive allowed file paths for `git diff` BEFORE generating any diff patch.
+    /// Returns `nil` on git/parsing errors so callers fail closed and skip questionable diff content.
+    static func allowedDiffPaths(in repoDir: URL, stagedOnly: Bool) -> [String]? {
+        let diffArgsPrefix = stagedOnly ? ["diff", "--cached"] : ["diff"]
+        let rawRes = GitService.runGit(
+            ["--no-optional-locks", "-c", "core.quotepath=false"] + diffArgsPrefix + ["--raw", "--no-abbrev", "-z", "-M30%", "-C30%"],
+            in: repoDir,
+            maxStdoutBytes: 512 * 1024,
+            timeoutSeconds: 10
+        )
+        guard rawRes.exitCode == 0, !rawRes.timedOut else {
+            return nil
+        }
+        guard let entries = parseRawDiffEntries(fromZOutput: rawRes.stdout) else {
+            return nil
+        }
+        guard !entries.isEmpty else {
+            return []
+        }
+
+        var excludedPaths = Set<String>()
+        var symlinkTargetsByPath: [String: Set<String>] = [:]
+
+        for entry in entries {
+            var isEntrySensitive = false
+
+            for candidatePath in entry.allPaths {
+                if isSensitivePath(candidatePath, in: repoDir) {
+                    isEntrySensitive = true
+                    break
+                }
+            }
+
+            if !isEntrySensitive && entry.oldMode == "120000" {
+                if let target = readGitBlobSymlinkTarget(oid: entry.oldOID, in: repoDir) {
+                    if isSensitiveGitSymlinkTarget(target, relativeTo: entry.oldPath, in: repoDir) {
+                        isEntrySensitive = true
+                    } else {
+                        let resolvedRel = resolveRelativeSymlinkTargetPath(target, relativeTo: entry.oldPath, in: repoDir)
+                        if let resolvedRel {
+                            symlinkTargetsByPath[entry.oldPath, default: []].insert(resolvedRel)
+                        }
+                    }
+                } else {
+                    isEntrySensitive = true
+                }
+            }
+
+            if !isEntrySensitive && entry.newMode == "120000" {
+                let targetPathKey = entry.newPath ?? entry.oldPath
+                if !isAllZeroOID(entry.newOID) {
+                    if let target = readGitBlobSymlinkTarget(oid: entry.newOID, in: repoDir) {
+                        if isSensitiveGitSymlinkTarget(target, relativeTo: targetPathKey, in: repoDir) {
+                            isEntrySensitive = true
+                        } else if let resolvedRel = resolveRelativeSymlinkTargetPath(target, relativeTo: targetPathKey, in: repoDir) {
+                            symlinkTargetsByPath[targetPathKey, default: []].insert(resolvedRel)
+                        }
+                    } else {
+                        isEntrySensitive = true
+                    }
+                } else {
+                    // Working-tree symlink (all-zero OID): must exist and resolve safely on disk.
+                    if let resolvedRel = resolvedRelativeTargetIfSymlink(targetPathKey, in: repoDir) {
+                        symlinkTargetsByPath[targetPathKey, default: []].insert(resolvedRel)
+                    } else {
+                        isEntrySensitive = true
+                    }
+                }
+            }
+
+            if isEntrySensitive {
+                for p in entry.allPaths {
+                    excludedPaths.insert(p)
+                }
+            }
+        }
+
+        // Second pass: if a symlink points to another path excluded in pass 1 (e.g., renamed from `.env`), exclude it too.
+        for entry in entries where entry.isSymlinkMode {
+            let paths = entry.allPaths
+            let pointsToExcluded = paths.contains { path in
+                guard let targets = symlinkTargetsByPath[path] else { return false }
+                return !targets.isDisjoint(with: excludedPaths)
+            }
+            if pointsToExcluded {
+                for p in paths {
+                    excludedPaths.insert(p)
+                }
+            }
+        }
+
+        var allowed: [String] = []
+        var seen = Set<String>()
+        for entry in entries {
+            if entry.allPaths.contains(where: { excludedPaths.contains($0) }) {
+                continue
+            }
+            for p in entry.allPaths where seen.insert(p).inserted {
+                allowed.append(p)
+                if allowed.count >= maxAllowedDiffPaths {
+                    return allowed
+                }
+            }
+        }
+        return allowed
+    }
+
+    private static func resolveRelativeSymlinkTargetPath(
+        _ rawTarget: String,
+        relativeTo linkRelativePath: String,
+        in repoDir: URL
+    ) -> String? {
+        let target = rawTarget.trimmingCharacters(in: CharacterSet(charactersIn: "\n\r"))
+        guard !target.isEmpty else { return nil }
+        let repoRootURL = repoDir.resolvingSymlinksInPath().standardizedFileURL
+        let repoRootPath = repoRootURL.path
+        let targetURL: URL
+        if target.hasPrefix("/") {
+            targetURL = URL(fileURLWithPath: target).standardizedFileURL
+        } else {
+            targetURL = repoRootURL
+                .appendingPathComponent(linkRelativePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent(target)
+                .standardizedFileURL
+        }
+        guard isPath(targetURL.path, insideRoot: repoRootPath) else { return nil }
+        let prefix = repoRootPath == "/" ? "/" : repoRootPath + "/"
+        guard targetURL.path.hasPrefix(prefix) else { return nil }
+        return String(targetURL.path.dropFirst(prefix.count))
+    }
+
     static func completionsEndpointURL(from apiURL: String) -> URL? {
-        var trimmed = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
@@ -803,8 +1312,6 @@ enum CommitMessageGenerator {
             path = "\(path)/chat/completions"
         }
         components.path = path
-        trimmed = ""
-        _ = trimmed
         return components.url
     }
 
@@ -851,46 +1358,53 @@ enum CommitMessageGenerator {
         }
 
         let diffArgsPrefix = stagedOnly ? ["diff", "--cached"] : ["diff"]
-        let statRes = GitService.runGit(
-            ["--no-optional-locks", "-c", "core.quotepath=false"] + diffArgsPrefix + ["--stat"],
-            in: repoDir,
-            timeoutSeconds: 10
-        )
-        if statRes.exitCode == 0 {
-            let stat = statRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stat.isEmpty {
-                sections.append("Diff stat:\n\(stat)")
+        if let allowedPaths = allowedDiffPaths(in: repoDir, stagedOnly: stagedOnly),
+           !allowedPaths.isEmpty {
+            let statRes = GitService.runGit(
+                ["--no-optional-locks", "-c", "core.quotepath=false"] + diffArgsPrefix + ["-M", "-C", "--stat", "--"] + allowedPaths,
+                in: repoDir,
+                literalPathspecs: true,
+                timeoutSeconds: 10
+            )
+            if statRes.exitCode == 0 {
+                let stat = statRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stat.isEmpty {
+                    sections.append("Diff stat:\n\(stat)")
+                }
             }
-        }
 
-        let patchRes = GitService.runGit(
-            ["--no-optional-locks", "-c", "core.quotepath=false"] + diffArgsPrefix + ["--unified=2"],
-            in: repoDir,
-            maxStdoutBytes: 256 * 1024,
-            timeoutSeconds: 12
-        )
-        if patchRes.exitCode == 0 {
-            let patch = patchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !patch.isEmpty {
-                sections.append("Diff patch:\n\(patch)")
+            let patchRes = GitService.runGit(
+                ["--no-optional-locks", "-c", "core.quotepath=false"] + diffArgsPrefix + ["-M", "-C", "--unified=2", "--"] + allowedPaths,
+                in: repoDir,
+                literalPathspecs: true,
+                maxStdoutBytes: 256 * 1024,
+                timeoutSeconds: 12
+            )
+            if patchRes.exitCode == 0 {
+                let patch = patchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !patch.isEmpty {
+                    sections.append("Diff patch:\n\(patch)")
+                }
             }
         }
 
         if !stagedOnly {
             let untrackedRes = GitService.runGit(
-                ["--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+                ["--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "-z", "--others", "--exclude-standard"],
                 in: repoDir,
                 timeoutSeconds: 8
             )
             if untrackedRes.exitCode == 0 {
                 let untrackedPaths = untrackedRes.stdout
-                    .split(separator: "\n", omittingEmptySubsequences: true)
-                    .prefix(5)
+                    .split(separator: "\0", omittingEmptySubsequences: true)
                     .map(String.init)
                 let resolvedRepoRoot = repoDir.resolvingSymlinksInPath().standardizedFileURL.path
                 var snippets: [String] = []
                 for relPath in untrackedPaths {
-                    if isSensitiveUntrackedPath(relPath) {
+                    if snippets.count >= 5 {
+                        break
+                    }
+                    if isSensitivePath(relPath, in: repoDir) {
                         continue
                     }
                     let fileURL = repoDir.appendingPathComponent(relPath).standardizedFileURL
@@ -903,7 +1417,8 @@ enum CommitMessageGenerator {
                         continue
                     }
                     let resolvedFilePath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    guard resolvedFilePath.hasPrefix(resolvedRepoRoot + "/") else {
+                    guard isPath(resolvedFilePath, insideRoot: resolvedRepoRoot),
+                          !isSensitiveUntrackedPath(resolvedFilePath) else {
                         continue
                     }
                     guard let data = try? Data(contentsOf: fileURL),
@@ -1007,32 +1522,23 @@ enum CommitMessageGenerator {
         return defaultSystemPrompt(for: style, preferredLocale: preferredLocale)
     }
 
-    static func generate(
+    static func buildCompletionsRequest(
         config: CommitMessageAIConfig,
         diffContext: String,
         preferredLocale: String,
         style: CommitMessageStyle = .concise,
-        customPrompt: String = ""
-    ) async throws -> String {
+        customPrompt: String = "",
+        apiKey: String? = nil
+    ) throws -> URLRequest {
         guard let endpointURL = completionsEndpointURL(from: config.apiURL) else {
             throw CommitMessageGeneratorError.invalidEndpointURL
         }
-
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = defaultTimeoutSeconds
-        sessionConfig.timeoutIntervalForResource = defaultTimeoutSeconds
-        if isLoopbackHost(endpointURL.host) {
-            sessionConfig.connectionProxyDictionary = [:]
-        }
-        let redirectDelegate = SameOriginRedirectDelegate()
-        let session = URLSession(configuration: sessionConfig, delegate: redirectDelegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: endpointURL)
         request.httpMethod = "POST"
         request.timeoutInterval = defaultTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let apiKey = resolveAPIKey(config: config), !apiKey.isEmpty {
+        if let apiKey, !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
@@ -1052,22 +1558,74 @@ enum CommitMessageGenerator {
             ]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
 
+    /// Streams an HTTP response with an upper byte bound, aborting early via `Content-Length`
+    /// or mid-stream once `maxBytes` is exceeded instead of buffering the entire payload first.
+    static func readBoundedHTTPResponse(
+        session: URLSession,
+        request: URLRequest,
+        maxBytes: Int = maxAPIResponseBytes
+    ) async throws -> (Data, HTTPURLResponse) {
         let (bytes, response) = try await session.bytes(for: request)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw CommitMessageGeneratorError.invalidHTTPResponse
         }
-        if http.expectedContentLength > Int64(maxAPIResponseBytes) {
+        if http.expectedContentLength > Int64(maxBytes) {
             throw CommitMessageGeneratorError.invalidHTTPResponse
         }
         var data = Data()
+        if http.expectedContentLength > 0, http.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        }
         for try await byte in bytes {
             if Task.isCancelled { throw CancellationError() }
             data.append(byte)
-            if data.count > maxAPIResponseBytes {
+            if data.count > maxBytes {
                 throw CommitMessageGeneratorError.invalidHTTPResponse
             }
         }
+        return (data, http)
+    }
+
+    static func generate(
+        config: CommitMessageAIConfig,
+        diffContext: String,
+        preferredLocale: String,
+        style: CommitMessageStyle = .concise,
+        customPrompt: String = "",
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) async throws -> String {
+        guard let endpointURL = completionsEndpointURL(from: config.apiURL) else {
+            throw CommitMessageGeneratorError.invalidEndpointURL
+        }
+
+        let sessionConfig = (sessionConfiguration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = defaultTimeoutSeconds
+        sessionConfig.timeoutIntervalForResource = defaultTimeoutSeconds
+        if isLoopbackHost(endpointURL.host) {
+            sessionConfig.connectionProxyDictionary = [:]
+        }
+        let redirectDelegate = SameOriginRedirectDelegate()
+        let session = URLSession(configuration: sessionConfig, delegate: redirectDelegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        let request = try buildCompletionsRequest(
+            config: config,
+            diffContext: diffContext,
+            preferredLocale: preferredLocale,
+            style: style,
+            customPrompt: customPrompt,
+            apiKey: resolveAPIKey(config: config)
+        )
+
+        let (data, http) = try await readBoundedHTTPResponse(
+            session: session,
+            request: request,
+            maxBytes: maxAPIResponseBytes
+        )
         guard (200..<300).contains(http.statusCode) else {
             let errMessage = extractAPIErrorMessage(from: data)
             throw CommitMessageGeneratorError.httpError(statusCode: http.statusCode, message: errMessage)

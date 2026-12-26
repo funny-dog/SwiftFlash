@@ -8,6 +8,7 @@ final class FlashTextView: TextView {
     var currentLanguage: CodeLanguage = .swift
     var customLineCommentPrefix: String?
     var indentStyle: IndentStyle = .spaces(4)
+    var selectionSequence: EditorSelectionSequence?
     var shouldSuppressCursorRects: (() -> Bool)?
 
     /// Extra context-menu entries (AI actions) supplied by the host editor view.
@@ -54,10 +55,31 @@ final class FlashTextView: TextView {
     private let closingPairs: Set<Character> = [")", "]", "}", "\"", "'"]
 
     func handleSmartTab() {
-        guard isEditable else { return }
+        guard isEditable, !hasMarkedText() else { return }
         let selections = selectionManager.textSelections.map(\.range)
         if selections.contains(where: { $0.length > 0 }) {
             indentSelectedLines(unindent: false)
+        } else if indentStyle.insertSpaces {
+            let text = textStorage.string as NSString
+            let width = indentStyle.tabWidth
+            let edits = selections.map { range in
+                let column = logicalColumn(at: range.location, in: text)
+                return (range, String(repeating: " ", count: width - column % width))
+            }
+            if let unit = edits.first?.1, edits.allSatisfy({ $0.1 == unit }) {
+                replaceCharacters(in: selections, with: unit)
+            } else {
+                _undoManager?.beginUndoGrouping()
+                for (range, unit) in edits.reversed() {
+                    replaceCharacters(in: range, with: unit, skipUpdateSelection: true)
+                }
+                _undoManager?.endUndoGrouping()
+                var delta = 0
+                selectionManager.setSelectedRanges(edits.map { range, unit in
+                    delta += unit.utf16.count
+                    return NSRange(location: range.location + delta, length: 0)
+                })
+            }
         } else {
             replaceCharacters(in: selections, with: indentStyle.indentUnit)
         }
@@ -65,7 +87,7 @@ final class FlashTextView: TextView {
 
     /// Returns the UTF-16 length of a trailing line break (`\r\n` = 2, `\n` or `\r` = 1, none = 0).
     /// Avoids Swift's `Character`-based `hasSuffix("\n")` trap where `"\r\n"` is a single grapheme cluster.
-    static func trailingNewlineUTF16Length(of text: String) -> Int {
+    nonisolated static func trailingNewlineUTF16Length(of text: String) -> Int {
         let ns = text as NSString
         let len = ns.length
         guard len > 0 else { return 0 }
@@ -244,8 +266,22 @@ final class FlashTextView: TextView {
            let sel = selectionManager.textSelections.first?.range,
            sel.length == 0,
            sel.location > 0,
-           sel.location < textStorage.length {
+           sel.location <= textStorage.length {
             let nsString = textStorage.string as NSString
+            if ThemeManager.shared.editing.smartIndent, indentStyle.insertSpaces,
+               nsString.character(at: sel.location - 1) == 32 {
+                let start = nsString.lineRange(for: sel).location
+                let prefix = NSRange(location: start, length: sel.location - start)
+                if nsString.rangeOfCharacter(from: CharacterSet(charactersIn: " ").inverted, range: prefix).location == NSNotFound {
+                    let count = (prefix.length - 1) % indentStyle.tabWidth + 1
+                    replaceCharacters(in: NSRange(location: sel.location - count, length: count), with: "")
+                    return
+                }
+            }
+            guard ThemeManager.shared.editing.autoPairs, sel.location < nsString.length else {
+                super.deleteBackward(sender)
+                return
+            }
             let prev = nsString.substring(with: NSRange(location: sel.location - 1, length: 1))
             let next = nsString.substring(with: NSRange(location: sel.location, length: 1))
             if let prevCh = prev.first, let expected = autoPairs[prevCh], String(expected) == next {
@@ -279,106 +315,28 @@ final class FlashTextView: TextView {
         return merged
     }
 
-    func indentSelectedLines(unindent: Bool) {
-        guard isEditable else { return }
-        let rawSelections = selectionManager.textSelections.map(\.range)
-        guard !rawSelections.isEmpty else { return }
-        if rawSelections.count == 1 {
-            indentLines(in: rawSelections[0], unindent: unindent)
-            return
-        }
-
-        let nsString = textStorage.string as NSString
-        let blocks = mergedLineBlocks(for: rawSelections, in: nsString)
-        var updatedSelections = rawSelections
-        let indentWidth = indentStyle.tabWidth
-        let indentSpaces = String(repeating: " ", count: indentWidth)
-        let indentUnit = indentStyle.indentUnit
-        let indentUnitLen = (indentUnit as NSString).length
-
-        _undoManager?.beginUndoGrouping()
-        for blockRange in blocks.reversed() {
-            let curNS = textStorage.string as NSString
-            guard blockRange.location + blockRange.length <= curNS.length else { continue }
-            let block = curNS.substring(with: blockRange)
-            let trailingLen = Self.trailingNewlineUTF16Length(of: block)
-            let lineEnding: String = if block.contains("\r\n") {
-                "\r\n"
-            } else if trailingLen > 0 {
-                (block as NSString).substring(from: (block as NSString).length - trailingLen)
-            } else {
-                preferredLineEnding()
-            }
-            let lines = block.components(separatedBy: lineEnding)
-            let hadTrailingNewline = trailingLen > 0
-
-            var newLines: [String] = []
-            var firstLineDelta = 0
-            for (idx, line) in lines.enumerated() {
-                if idx == lines.count - 1 && line.isEmpty && hadTrailingNewline {
-                    newLines.append("")
-                    continue
-                }
-                if unindent {
-                    let removed: Int
-                    if line.hasPrefix(indentSpaces) {
-                        removed = indentWidth
-                        newLines.append(String(line.dropFirst(indentWidth)))
-                    } else if line.hasPrefix("\t") {
-                        removed = 1
-                        newLines.append(String(line.dropFirst(1)))
-                    } else {
-                        let leadingSpaces = line.prefix(while: { $0 == " " }).count
-                        removed = min(leadingSpaces, indentWidth)
-                        newLines.append(String(line.dropFirst(removed)))
-                    }
-                    if idx == 0 { firstLineDelta = -removed }
-                } else {
-                    newLines.append(indentUnit + line)
-                    if idx == 0 { firstLineDelta = indentUnitLen }
-                }
-            }
-
-            let replacement = newLines.joined(separator: lineEnding)
-            let totalDelta = (replacement as NSString).length - blockRange.length
-            replaceCharacters(in: blockRange, with: replacement, skipUpdateSelection: true)
-
-            for sIdx in updatedSelections.indices {
-                let s = updatedSelections[sIdx]
-                if s.location >= blockRange.location + blockRange.length {
-                    updatedSelections[sIdx] = NSRange(location: s.location + totalDelta, length: s.length)
-                } else if s.location >= blockRange.location {
-                    if s.length == 0 {
-                        let shifted = max(blockRange.location, s.location + firstLineDelta)
-                        updatedSelections[sIdx] = NSRange(location: shifted, length: 0)
-                    } else {
-                        updatedSelections[sIdx] = NSRange(location: blockRange.location, length: (replacement as NSString).length)
-                    }
-                }
-            }
-        }
-        _undoManager?.endUndoGrouping()
-
-        let maxLen = textStorage.length
-        let clamped = updatedSelections.map { r -> NSRange in
-            let loc = max(0, min(r.location, maxLen))
-            let len = min(r.length, max(0, maxLen - loc))
-            return NSRange(location: loc, length: len)
-        }
-        selectionManager.setSelectedRanges(clamped)
+    struct IndentedBlockResult: Equatable, Sendable {
+        let replacement: String
+        let replacementLengthUTF16: Int
+        let firstLineDelta: Int
+        let totalDelta: Int
     }
 
-    func indentLines(in range: NSRange, unindent: Bool) {
-        let nsString = textStorage.string as NSString
-        let fullLinesRange = nsString.lineRange(for: range)
-        let block = nsString.substring(with: fullLinesRange)
+    /// Pure line-by-line indent/outdent transform shared by single-selection and multi-selection editing.
+    nonisolated static func transformBlockIndentation(
+        _ block: String,
+        indentStyle: IndentStyle,
+        unindent: Bool,
+        fallbackLineEnding: String
+    ) -> IndentedBlockResult {
+        let blockNS = block as NSString
         let trailingLen = Self.trailingNewlineUTF16Length(of: block)
         let lineEnding: String = if block.contains("\r\n") {
             "\r\n"
         } else if trailingLen > 0 {
-            (block as NSString).substring(from: (block as NSString).length - trailingLen)
+            blockNS.substring(from: blockNS.length - trailingLen)
         } else {
-            preferredLineEnding()
+            fallbackLineEnding
         }
         let lines = block.components(separatedBy: lineEnding)
         let hadTrailingNewline = trailingLen > 0
@@ -386,8 +344,10 @@ final class FlashTextView: TextView {
         let indentWidth = indentStyle.tabWidth
         let indentSpaces = String(repeating: " ", count: indentWidth)
         let indentUnit = indentStyle.indentUnit
+        let indentUnitLen = (indentUnit as NSString).length
 
         var newLines: [String] = []
+        newLines.reserveCapacity(lines.count)
         var firstLineDelta = 0
         for (idx, line) in lines.enumerated() {
             if idx == lines.count - 1 && line.isEmpty && hadTrailingNewline {
@@ -410,18 +370,89 @@ final class FlashTextView: TextView {
                 if idx == 0 { firstLineDelta = -removed }
             } else {
                 newLines.append(indentUnit + line)
-                if idx == 0 { firstLineDelta = (indentUnit as NSString).length }
+                if idx == 0 { firstLineDelta = indentUnitLen }
             }
         }
 
         let replacement = newLines.joined(separator: lineEnding)
-        replaceCharacters(in: fullLinesRange, with: replacement, skipUpdateSelection: true)
+        let replacementLengthUTF16 = (replacement as NSString).length
+        return IndentedBlockResult(
+            replacement: replacement,
+            replacementLengthUTF16: replacementLengthUTF16,
+            firstLineDelta: firstLineDelta,
+            totalDelta: replacementLengthUTF16 - blockNS.length
+        )
+    }
+
+    func indentSelectedLines(unindent: Bool) {
+        guard isEditable else { return }
+        let rawSelections = selectionManager.textSelections.map(\.range)
+        guard !rawSelections.isEmpty else { return }
+        if rawSelections.count == 1 {
+            indentLines(in: rawSelections[0], unindent: unindent)
+            return
+        }
+
+        let nsString = textStorage.string as NSString
+        let blocks = mergedLineBlocks(for: rawSelections, in: nsString)
+        var updatedSelections = rawSelections
+        let fallbackEnding = preferredLineEnding()
+
+        _undoManager?.beginUndoGrouping()
+        for blockRange in blocks.reversed() {
+            let curNS = textStorage.string as NSString
+            guard blockRange.location + blockRange.length <= curNS.length else { continue }
+            let block = curNS.substring(with: blockRange)
+            let result = Self.transformBlockIndentation(
+                block,
+                indentStyle: indentStyle,
+                unindent: unindent,
+                fallbackLineEnding: fallbackEnding
+            )
+            replaceCharacters(in: blockRange, with: result.replacement, skipUpdateSelection: true)
+
+            for sIdx in updatedSelections.indices {
+                let s = updatedSelections[sIdx]
+                if s.location >= blockRange.location + blockRange.length {
+                    updatedSelections[sIdx] = NSRange(location: s.location + result.totalDelta, length: s.length)
+                } else if s.location >= blockRange.location {
+                    if s.length == 0 {
+                        let shifted = max(blockRange.location, s.location + result.firstLineDelta)
+                        updatedSelections[sIdx] = NSRange(location: shifted, length: 0)
+                    } else {
+                        updatedSelections[sIdx] = NSRange(location: blockRange.location, length: result.replacementLengthUTF16)
+                    }
+                }
+            }
+        }
+        _undoManager?.endUndoGrouping()
+
+        let maxLen = textStorage.length
+        let clamped = updatedSelections.map { r -> NSRange in
+            let loc = max(0, min(r.location, maxLen))
+            let len = min(r.length, max(0, maxLen - loc))
+            return NSRange(location: loc, length: len)
+        }
+        selectionManager.setSelectedRanges(clamped)
+    }
+
+    func indentLines(in range: NSRange, unindent: Bool) {
+        let nsString = textStorage.string as NSString
+        let fullLinesRange = nsString.lineRange(for: range)
+        let block = nsString.substring(with: fullLinesRange)
+        let result = Self.transformBlockIndentation(
+            block,
+            indentStyle: indentStyle,
+            unindent: unindent,
+            fallbackLineEnding: preferredLineEnding()
+        )
+        replaceCharacters(in: fullLinesRange, with: result.replacement, skipUpdateSelection: true)
 
         if range.length == 0 {
-            let newCursor = max(fullLinesRange.location, min(range.location + firstLineDelta, textStorage.length))
+            let newCursor = max(fullLinesRange.location, min(range.location + result.firstLineDelta, textStorage.length))
             selectionManager.setSelectedRange(NSRange(location: newCursor, length: 0))
         } else {
-            let updatedRange = NSRange(location: fullLinesRange.location, length: (replacement as NSString).length)
+            let updatedRange = NSRange(location: fullLinesRange.location, length: result.replacementLengthUTF16)
             selectionManager.setSelectedRange(updatedRange)
         }
     }
@@ -569,51 +600,6 @@ final class FlashTextView: TextView {
     }
 
     // MARK: - Line Editing & Multi-Cursor (⌘D, ⌥↑/↓, ⌥⇧↑/↓, ⌘⇧K, ⌘↵)
-
-    func selectNextOccurrence() {
-        let nsString = textStorage.string as NSString
-        guard nsString.length > 0 else { return }
-
-        let currentRanges = selectionManager.textSelections.map(\.range).sorted { $0.location < $1.location }
-        guard let firstRange = currentRanges.first else { return }
-
-        // If cursor has no selection, expand to the word under cursor.
-        if currentRanges.count == 1 && firstRange.length == 0 {
-            let wordRange = wordRangeAt(offset: firstRange.location, in: nsString)
-            if wordRange.length > 0 {
-                selectionManager.setSelectedRange(wordRange)
-                scrollToRange(wordRange, center: false)
-            }
-            return
-        }
-
-        let needle = nsString.substring(with: firstRange)
-        guard !needle.isEmpty else { return }
-
-        let lastSelected = currentRanges.last ?? firstRange
-        let searchStart = lastSelected.location + lastSelected.length
-        var found = NSRange(location: NSNotFound, length: 0)
-
-        if searchStart < nsString.length {
-            let tail = NSRange(location: searchStart, length: nsString.length - searchStart)
-            found = nsString.range(of: needle, options: [], range: tail)
-        }
-        // Wrap around to top of document if not found below.
-        if found.location == NSNotFound && firstRange.location > 0 {
-            let head = NSRange(location: 0, length: firstRange.location)
-            found = nsString.range(of: needle, options: [], range: head)
-        }
-
-        guard found.location != NSNotFound else { return }
-        if currentRanges.contains(where: { $0 == found }) {
-            return
-        }
-        var updated = currentRanges
-        updated.append(found)
-        updated.sort { $0.location < $1.location }
-        selectionManager.setSelectedRanges(updated)
-        scrollToRange(found, center: false)
-    }
 
     func moveSelectedLines(up: Bool) {
         guard isEditable else { return }
@@ -812,27 +798,5 @@ final class FlashTextView: TextView {
             selectionManager.setSelectedRange(NSRange(location: cursorLoc, length: 0))
         }
         scrollSelectionToVisible()
-    }
-
-    func wordRangeAt(offset: Int, in nsString: NSString) -> NSRange {
-        let len = nsString.length
-        guard len > 0 else { return NSRange(location: 0, length: 0) }
-        var pos = min(max(0, offset), len)
-        if pos == len || !LocalCompletionProvider.isIdentifierChar(nsString.character(at: pos)) {
-            if pos > 0 && LocalCompletionProvider.isIdentifierChar(nsString.character(at: pos - 1)) {
-                pos -= 1
-            } else {
-                return NSRange(location: offset, length: 0)
-            }
-        }
-        var start = pos
-        while start > 0 && LocalCompletionProvider.isIdentifierChar(nsString.character(at: start - 1)) {
-            start -= 1
-        }
-        var end = pos + 1
-        while end < len && LocalCompletionProvider.isIdentifierChar(nsString.character(at: end)) {
-            end += 1
-        }
-        return NSRange(location: start, length: end - start)
     }
 }

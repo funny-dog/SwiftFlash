@@ -7,6 +7,7 @@ struct SwiftFlashEntry {
     private static var appDelegate: AppDelegate?
 
     static func main() {
+        PerformanceBenchmark.markProcessStart()
         // Prevent SIGPIPE from terminating the app if an LSP/subprocess pipe closes mid-write.
         Darwin.signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared

@@ -372,6 +372,57 @@ final class PluginManager: ObservableObject {
         )
     }
 
+    private nonisolated static func sha256Hex(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Shared post-install enable, reload, and activation step.
+    /// Keeps local-archive theme reloading (`selectInstalledTheme: false`) distinct from
+    /// remote-install auto-selection (`selectInstalledTheme: true`).
+    func finalizeInstalledPlugin(
+        manifest: PluginManifest,
+        wasEnabled: Bool,
+        activateIfLanguage: Bool,
+        selectInstalledTheme: Bool
+    ) {
+        let shouldActivateLanguage = activateIfLanguage && manifest.type == .language
+        pluginErrors.removeValue(forKey: manifest.id)
+        if shouldActivateLanguage && disabledPluginIDs.remove(manifest.id) != nil {
+            userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
+        }
+        reloadInstalledPlugins()
+        if shouldActivateLanguage {
+            LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
+        } else if manifest.type == .theme && wasEnabled {
+            ThemeManager.shared.reloadInstalledThemePlugins()
+            if selectInstalledTheme {
+                ThemeManager.shared.selectPluginTheme(pluginID: manifest.id)
+            }
+        }
+    }
+
+    @discardableResult
+    private func recordInstallError(
+        _ error: Error,
+        forPluginID id: String,
+        updateRegistryError: Bool
+    ) -> PluginError {
+        let normalizedError: PluginError
+        let message: String
+        if let pluginError = error as? PluginError {
+            normalizedError = pluginError
+            message = pluginError.localizedDescription
+        } else {
+            normalizedError = .invalidPluginPackage(error.localizedDescription)
+            message = updateRegistryError ? error.localizedDescription : normalizedError.localizedDescription
+        }
+        if updateRegistryError {
+            registryError = message
+        }
+        pluginErrors[id] = message
+        return normalizedError
+    }
+
     /// Offline/test-friendly local archive install or upgrade with full validation and atomic rollback.
     /// If upgrade fails, the previous installed version and its enabled state remain untouched.
     @discardableResult
@@ -382,16 +433,22 @@ final class PluginManager: ObservableObject {
         activateIfLanguage: Bool = false
     ) -> Result<PluginManifest, PluginError> {
         guard Self.isValidPluginID(expectedID) else {
-            let err = PluginError.invalidPluginPackage("Invalid plugin ID: \(expectedID)")
-            pluginErrors[expectedID] = err.localizedDescription
+            let err = recordInstallError(
+                PluginError.invalidPluginPackage("Invalid plugin ID: \(expectedID)"),
+                forPluginID: expectedID,
+                updateRegistryError: false
+            )
             return .failure(err)
         }
         if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !expected.isEmpty {
-            let actual = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+            let actual = Self.sha256Hex(of: archiveData)
             guard actual == expected else {
-                let err = PluginError.checksumMismatch(expected: expected, actual: actual)
-                pluginErrors[expectedID] = err.localizedDescription
+                let err = recordInstallError(
+                    PluginError.checksumMismatch(expected: expected, actual: actual),
+                    forPluginID: expectedID,
+                    updateRegistryError: false
+                )
                 return .failure(err)
             }
         }
@@ -403,24 +460,15 @@ final class PluginManager: ObservableObject {
                 expectedID: expectedID,
                 pluginsRoot: pluginsRootDirectory
             )
-            let shouldActivateLanguage = activateIfLanguage && manifest.type == .language
-            pluginErrors.removeValue(forKey: expectedID)
-            if shouldActivateLanguage && disabledPluginIDs.remove(expectedID) != nil {
-                userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
-            }
-            reloadInstalledPlugins()
-            if shouldActivateLanguage {
-                LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
-            } else if manifest.type == .theme && wasEnabled {
-                ThemeManager.shared.reloadInstalledThemePlugins()
-            }
+            finalizeInstalledPlugin(
+                manifest: manifest,
+                wasEnabled: wasEnabled,
+                activateIfLanguage: activateIfLanguage,
+                selectInstalledTheme: false
+            )
             return .success(manifest)
-        } catch let err as PluginError {
-            pluginErrors[expectedID] = err.localizedDescription
-            return .failure(err)
         } catch {
-            let err = PluginError.invalidPluginPackage(error.localizedDescription)
-            pluginErrors[expectedID] = err.localizedDescription
+            let err = recordInstallError(error, forPluginID: expectedID, updateRegistryError: false)
             return .failure(err)
         }
     }
@@ -463,7 +511,7 @@ final class PluginManager: ObservableObject {
             }
 
             let archiveData = try await downloadData(from: archiveURL)
-            let actualSHA = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+            let actualSHA = Self.sha256Hex(of: archiveData)
             guard actualSHA == expectedSHA else {
                 throw PluginError.checksumMismatch(expected: expectedSHA, actual: actualSHA)
             }
@@ -474,27 +522,15 @@ final class PluginManager: ObservableObject {
             let manifest = try await Task.detached(priority: .userInitiated) {
                 try Self.stageAndInstallZip(data: archiveData, expectedID: expectedID, pluginsRoot: targetRoot)
             }.value
-            let shouldActivateLanguage = activateIfLanguage && manifest.type == .language
-            pluginErrors.removeValue(forKey: expectedID)
-            if shouldActivateLanguage && disabledPluginIDs.remove(expectedID) != nil {
-                userDefaults.set(Array(disabledPluginIDs).sorted(), forKey: Self.disabledPluginIDsKey)
-            }
-            reloadInstalledPlugins()
-
-            if shouldActivateLanguage {
-                LocalizationManager.shared.selectLanguagePlugin(id: manifest.id)
-            } else if manifest.type == .theme && wasEnabled {
-                ThemeManager.shared.reloadInstalledThemePlugins()
-                ThemeManager.shared.selectPluginTheme(pluginID: manifest.id)
-            }
+            finalizeInstalledPlugin(
+                manifest: manifest,
+                wasEnabled: wasEnabled,
+                activateIfLanguage: activateIfLanguage,
+                selectInstalledTheme: true
+            )
             return true
-        } catch let err as PluginError {
-            registryError = err.localizedDescription
-            pluginErrors[entry.id] = err.localizedDescription
-            return false
         } catch {
-            registryError = error.localizedDescription
-            pluginErrors[entry.id] = error.localizedDescription
+            recordInstallError(error, forPluginID: entry.id, updateRegistryError: true)
             return false
         }
     }

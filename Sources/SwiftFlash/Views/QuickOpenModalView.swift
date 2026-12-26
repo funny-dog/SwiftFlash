@@ -1,19 +1,339 @@
 import AppKit
 import SwiftUI
 
-struct QuickOpenModalView: View {
-    private struct MatchEntry: Identifiable {
-        var id: URL { url }
-        let url: URL
-        let relativePath: String
-        let score: Int
+struct QuickOpenIndexedFile: Equatable, Sendable {
+    let url: URL
+    let path: String
+    let relativePath: String
+}
+
+struct QuickOpenMatchEntry: Identifiable, Equatable, Sendable {
+    var id: URL { url }
+    let url: URL
+    let relativePath: String
+    let score: Int
+}
+
+enum QuickOpenMatcher {
+    nonisolated static func relativePath(forPath path: String, url: URL, rootPrefix: String) -> String {
+        if path.hasPrefix(rootPrefix) {
+            return String(path.dropFirst(rootPrefix.count))
+        }
+        return url.lastPathComponent
     }
 
+    nonisolated static func buildIndex(urls: [URL], rootPath: String) -> [QuickOpenIndexedFile] {
+        let rootPrefix = rootPath + "/"
+        var entries: [QuickOpenIndexedFile] = []
+        entries.reserveCapacity(urls.count)
+        for url in urls {
+            let path = url.path
+            let rel = relativePath(forPath: path, url: url, rootPrefix: rootPrefix)
+            entries.append(QuickOpenIndexedFile(url: url, path: path, relativePath: rel))
+        }
+        return entries
+    }
+
+    /// Selects up to `limit` best matches while preserving exact stable tie-breaking order
+    /// (identical to `mapped.sorted { $0.score > $1.score }.prefix(limit)`) and recent-file priority
+    /// when `query` is empty.
+    nonisolated static func filter(
+        indexedWorkspaceFiles: [QuickOpenIndexedFile],
+        recentFiles: [URL],
+        hasWorkspaceOpen: Bool,
+        query: String,
+        rootPath: String,
+        limit: Int = 40
+    ) -> [QuickOpenMatchEntry] {
+        guard limit > 0 else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates: [QuickOpenIndexedFile] = hasWorkspaceOpen
+            ? indexedWorkspaceFiles
+            : buildIndex(urls: recentFiles, rootPath: rootPath)
+
+        if trimmed.isEmpty {
+            let rootPrefix = rootPath + "/"
+            var results: [QuickOpenMatchEntry] = []
+            results.reserveCapacity(min(limit, candidates.count))
+
+            if hasWorkspaceOpen {
+                var byPath: [String: QuickOpenIndexedFile] = [:]
+                byPath.reserveCapacity(candidates.count)
+                for entry in candidates {
+                    if byPath[entry.path] == nil {
+                        byPath[entry.path] = entry
+                    }
+                }
+                var seen = Set<String>()
+                seen.reserveCapacity(min(limit, recentFiles.count))
+                for recentURL in recentFiles {
+                    let path = recentURL.path
+                    guard let indexedEntry = byPath[path] else { continue }
+                    seen.insert(path)
+                    if results.count < limit {
+                        results.append(QuickOpenMatchEntry(
+                            url: recentURL,
+                            relativePath: indexedEntry.relativePath,
+                            score: 1
+                        ))
+                    }
+                }
+                if results.count < limit {
+                    for entry in candidates where !seen.contains(entry.path) {
+                        results.append(QuickOpenMatchEntry(
+                            url: entry.url,
+                            relativePath: entry.relativePath,
+                            score: 1
+                        ))
+                        if results.count >= limit { break }
+                    }
+                }
+            } else {
+                for url in recentFiles.prefix(limit) {
+                    let path = url.path
+                    results.append(QuickOpenMatchEntry(
+                        url: url,
+                        relativePath: relativePath(forPath: path, url: url, rootPrefix: rootPrefix),
+                        score: 1
+                    ))
+                }
+            }
+            return results
+        }
+
+        let qLower = trimmed.lowercased()
+        let qChars = Array(qLower)
+        guard !qChars.isEmpty else { return [] }
+        let qASCIIBytes: [UInt8]? = qLower.utf8.allSatisfy({ $0 < 0x80 && $0 != 0x0D })
+            ? Array(qLower.utf8)
+            : nil
+
+        // Bounded top-K array maintained in strict (score DESC, originalIndex ASC) order.
+        // Because we scan candidates in index order, a later candidate with score <= top[limit-1].score
+        // can never displace any existing top-K entry, guaranteeing identical stability to Swift's Timsort.
+        var top: [QuickOpenMatchEntry] = []
+        top.reserveCapacity(limit + 1)
+
+        for entry in candidates {
+            guard let score = scorePrepared(
+                qLower: qLower,
+                qChars: qChars,
+                qASCIIBytes: qASCIIBytes,
+                candidate: entry.relativePath
+            ) else {
+                continue
+            }
+            if top.count == limit && score <= top[limit - 1].score {
+                continue
+            }
+            // Binary search for the first element with strictly smaller score (preserves FIFO tie order).
+            var lo = 0
+            var hi = top.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if top[mid].score >= score {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            top.insert(
+                QuickOpenMatchEntry(url: entry.url, relativePath: entry.relativePath, score: score),
+                at: lo
+            )
+            if top.count > limit {
+                top.removeLast()
+            }
+        }
+        return top
+    }
+
+    nonisolated static func fuzzyScore(query: String, candidate: String) -> Int? {
+        let qLower = query.lowercased()
+        let qChars = Array(qLower)
+        guard !qChars.isEmpty else { return 1 }
+        let qASCIIBytes: [UInt8]? = qLower.utf8.allSatisfy({ $0 < 0x80 && $0 != 0x0D })
+            ? Array(qLower.utf8)
+            : nil
+        return scorePrepared(qLower: qLower, qChars: qChars, qASCIIBytes: qASCIIBytes, candidate: candidate)
+    }
+
+    private nonisolated static func scorePrepared(
+        qLower: String,
+        qChars: [Character],
+        qASCIIBytes: [UInt8]?,
+        candidate: String
+    ) -> Int? {
+        if let qBytes = qASCIIBytes,
+           let asciiResult = scoreASCIIFastPath(qLower: qLower, qBytes: qBytes, candidate: candidate) {
+            return asciiResult
+        }
+        return scoreUnicodeFallback(qLower: qLower, qChars: qChars, candidate: candidate)
+    }
+
+    /// Returns `Optional<Int?>` where outer `nil` means "non-ASCII encountered; fall back to Unicode path",
+    /// `.some(nil)` means "ASCII candidate did not match", and `.some(score)` means matched with exact score.
+    private nonisolated static func scoreASCIIFastPath(
+        qLower: String,
+        qBytes: [UInt8],
+        candidate: String
+    ) -> Int?? {
+        let qCount = qBytes.count
+        var qi = 0
+        var score = 0
+        var consecutive = 0
+        var ci = 0
+        var prevByte: UInt8 = 0
+        var lastSlashOffset = -1
+        var lastByte: UInt8 = 0
+
+        for byte in candidate.utf8 {
+            if byte >= 0x80 || byte == 0x0D {
+                return nil
+            }
+            if byte == 0x2F { // '/'
+                lastSlashOffset = ci
+            }
+            lastByte = byte
+
+            let isUpper = byte >= 0x41 && byte <= 0x5A
+            let lowerByte = isUpper ? (byte &+ 32) : byte
+            if qi < qCount && lowerByte == qBytes[qi] {
+                qi += 1
+                consecutive += 1
+                score += 10 + consecutive * 6
+                let isBoundary = ci == 0
+                    || prevByte == 0x2F // '/'
+                    || prevByte == 0x5F // '_'
+                    || prevByte == 0x2D // '-'
+                    || isUpper
+                if isBoundary {
+                    score += 15
+                }
+            } else {
+                consecutive = 0
+            }
+
+            prevByte = byte
+            ci += 1
+        }
+
+        guard qi == qCount else { return .some(nil) }
+
+        if ci > 0 && lastByte != 0x2F {
+            let nameStart = lastSlashOffset + 1
+            if containsASCIICaseInsensitive(candidateUTF8: candidate.utf8, startOffset: nameStart, needleLower: qBytes) {
+                score += 40
+            }
+        } else {
+            let fileName = (candidate as NSString).lastPathComponent.lowercased()
+            if fileName.contains(qLower) {
+                score += 40
+            }
+        }
+        score -= ci / 6
+        return .some(score)
+    }
+
+    private nonisolated static func containsASCIICaseInsensitive(
+        candidateUTF8: String.UTF8View,
+        startOffset: Int,
+        needleLower: [UInt8]
+    ) -> Bool {
+        let needleCount = needleLower.count
+        guard needleCount > 0 else { return true }
+        let startIdx = candidateUTF8.index(candidateUTF8.startIndex, offsetBy: startOffset)
+        let hayCount = candidateUTF8.distance(from: startIdx, to: candidateUTF8.endIndex)
+        guard hayCount >= needleCount else { return false }
+
+        let firstNeedle = needleLower[0]
+        var cur = startIdx
+        let maxStarts = hayCount - needleCount
+        for _ in 0...maxStarts {
+            let b0 = candidateUTF8[cur]
+            let l0 = (b0 >= 0x41 && b0 <= 0x5A) ? (b0 &+ 32) : b0
+            if l0 == firstNeedle {
+                var matched = true
+                var h = candidateUTF8.index(after: cur)
+                var j = 1
+                while j < needleCount {
+                    let b = candidateUTF8[h]
+                    let l = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                    if l != needleLower[j] {
+                        matched = false
+                        break
+                    }
+                    h = candidateUTF8.index(after: h)
+                    j += 1
+                }
+                if matched { return true }
+            }
+            cur = candidateUTF8.index(after: cur)
+        }
+        return false
+    }
+
+    private nonisolated static func scoreUnicodeFallback(
+        qLower: String,
+        qChars: [Character],
+        candidate: String
+    ) -> Int? {
+        let origChars = Array(candidate)
+        var qi = 0
+        var score = 0
+        var consecutive = 0
+
+        for ci in 0..<origChars.count {
+            let origChar = origChars[ci]
+            let loweredSegment = origChar.lowercased()
+            var matched = false
+            if qi < qChars.count {
+                // Handle both 1-to-1 and rare 1-to-N Unicode lowercase expansions safely.
+                let segChars = Array(loweredSegment)
+                if segChars.count == 1 {
+                    if segChars[0] == qChars[qi] {
+                        matched = true
+                        qi += 1
+                    }
+                } else if qi + segChars.count <= qChars.count
+                            && Array(qChars[qi..<(qi + segChars.count)]) == segChars {
+                    matched = true
+                    qi += segChars.count
+                }
+            }
+
+            if matched {
+                consecutive += 1
+                score += 10 + consecutive * 6
+                let isBoundary = ci == 0
+                    || origChars[ci - 1] == "/"
+                    || origChars[ci - 1] == "_"
+                    || origChars[ci - 1] == "-"
+                    || origChar.isUppercase
+                if isBoundary {
+                    score += 15
+                }
+            } else {
+                consecutive = 0
+            }
+        }
+
+        guard qi == qChars.count else { return nil }
+        let fileName = (candidate as NSString).lastPathComponent.lowercased()
+        if fileName.contains(qLower) {
+            score += 40
+        }
+        score -= origChars.count / 6
+        return score
+    }
+}
+
+struct QuickOpenModalView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
-    @State private var cachedResults: [MatchEntry] = []
+    @State private var cachedResults: [QuickOpenMatchEntry] = []
     @State private var countBox = SwitcherCountBox()
     @State private var eventMonitor: Any?
     @FocusState private var isInputFocused: Bool
@@ -152,32 +472,14 @@ struct QuickOpenModalView: View {
     }
 
     private func recomputeFilteredFiles() {
-        let rootPath = workspace.rootURL.path
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let computed: [MatchEntry]
-        let files = workspace.hasWorkspaceOpen ? workspace.allWorkspaceFiles : workspace.recentFiles
-        if trimmed.isEmpty {
-            let indexed = Set(files.map(\.path))
-            let recent = workspace.hasWorkspaceOpen ? workspace.recentFiles.filter { indexed.contains($0.path) } : files
-            let seen = Set(recent.map(\.path))
-            computed = (recent + files.lazy.filter { !seen.contains($0.path) }.prefix(40)).prefix(40).map { url in
-                let rel = url.path.hasPrefix(rootPath + "/")
-                    ? String(url.path.dropFirst(rootPath.count + 1))
-                    : url.lastPathComponent
-                return MatchEntry(url: url, relativePath: rel, score: 1)
-            }
-        } else {
-            let mapped: [MatchEntry] = files.compactMap { url in
-                let rel = url.path.hasPrefix(rootPath + "/")
-                    ? String(url.path.dropFirst(rootPath.count + 1))
-                    : url.lastPathComponent
-                guard let score = Self.fuzzyScore(query: trimmed, candidate: rel) else { return nil }
-                return MatchEntry(url: url, relativePath: rel, score: score)
-            }
-            computed = Array(mapped.sorted { $0.score > $1.score }.prefix(40))
-        }
-
+        let computed = QuickOpenMatcher.filter(
+            indexedWorkspaceFiles: workspace.hasWorkspaceOpen ? workspace.quickOpenIndexedWorkspaceFiles() : [],
+            recentFiles: workspace.recentFiles,
+            hasWorkspaceOpen: workspace.hasWorkspaceOpen,
+            query: query,
+            rootPath: workspace.rootURL.path,
+            limit: 40
+        )
         cachedResults = computed
         countBox.count = computed.count
         selectedIndex = 0
@@ -236,57 +538,6 @@ struct QuickOpenModalView: View {
     /// Unicode-safe fuzzy file matcher operating strictly on original character indices
     /// (never mixes indices from `candidate` and `candidate.lowercased()`).
     nonisolated static func fuzzyScore(query: String, candidate: String) -> Int? {
-        let qLower = query.lowercased()
-        let qChars = Array(qLower)
-        guard !qChars.isEmpty else { return 1 }
-
-        let origChars = Array(candidate)
-        let fileName = (candidate as NSString).lastPathComponent.lowercased()
-
-        var qi = 0
-        var score = 0
-        var consecutive = 0
-
-        for ci in 0..<origChars.count {
-            let origChar = origChars[ci]
-            let loweredSegment = origChar.lowercased()
-            var matched = false
-            if qi < qChars.count {
-                // Handle both 1-to-1 and rare 1-to-N Unicode lowercase expansions safely.
-                let segChars = Array(loweredSegment)
-                if segChars.count == 1 {
-                    if segChars[0] == qChars[qi] {
-                        matched = true
-                        qi += 1
-                    }
-                } else if qi + segChars.count <= qChars.count
-                            && Array(qChars[qi..<(qi + segChars.count)]) == segChars {
-                    matched = true
-                    qi += segChars.count
-                }
-            }
-
-            if matched {
-                consecutive += 1
-                score += 10 + consecutive * 6
-                let isBoundary = ci == 0
-                    || origChars[ci - 1] == "/"
-                    || origChars[ci - 1] == "_"
-                    || origChars[ci - 1] == "-"
-                    || origChar.isUppercase
-                if isBoundary {
-                    score += 15
-                }
-            } else {
-                consecutive = 0
-            }
-        }
-
-        guard qi == qChars.count else { return nil }
-        if fileName.contains(qLower) {
-            score += 40
-        }
-        score -= candidate.count / 6
-        return score
+        QuickOpenMatcher.fuzzyScore(query: query, candidate: candidate)
     }
 }

@@ -509,6 +509,8 @@ final class AutoUpdateManager: ObservableObject {
     private let alertPresenter: (@MainActor (_ title: String, _ message: String, _ releaseURL: URL?, _ revealURL: URL?) -> Void)?
 
     private var pollingTask: Task<Void, Never>?
+    private var nextCheckID: UInt64 = 0
+    private var activeCheckID: UInt64?
     private var lastETag: String?
     private var lastReleasePayload: Data?
     private var dismissedVersion: String?
@@ -667,6 +669,8 @@ final class AutoUpdateManager: ObservableObject {
     // MARK: - Update Check & Download Flow
 
     func checkForUpdates(userInitiated: Bool) async {
+        guard !Task.isCancelled else { return }
+
         switch state {
         case .checking, .downloading:
             if userInitiated {
@@ -685,6 +689,26 @@ final class AutoUpdateManager: ObservableObject {
             dismissedVersion = nil
         }
 
+        nextCheckID &+= 1
+        let checkID = nextCheckID
+        activeCheckID = checkID
+        defer {
+            if activeCheckID == checkID {
+                activeCheckID = nil
+                switch state {
+                case .checking, .downloading:
+                    if let prev = previousReadyRelease {
+                        state = .readyToRestart(prev)
+                    } else {
+                        state = .idle
+                    }
+                    isManualCheckActive = false
+                default:
+                    break
+                }
+            }
+        }
+
         state = .checking
         let transport = self.transport
         let apiURL = self.releaseAPIURL
@@ -697,7 +721,7 @@ final class AutoUpdateManager: ObservableObject {
 
         do {
             let fetchResult = try await transport.fetchLatestRelease(url: apiURL, etag: etag, userAgent: ua)
-            if Task.isCancelled { return }
+            try Task.checkCancellation()
 
             let payload: Data
             switch fetchResult {
@@ -726,7 +750,7 @@ final class AutoUpdateManager: ObservableObject {
                     try await transport.fetchText(url: url, userAgent: ua)
                 }
             )
-            if Task.isCancelled { return }
+            try Task.checkCancellation()
 
             let now = Date()
             lastCheckedAt = now
@@ -755,7 +779,7 @@ final class AutoUpdateManager: ObservableObject {
                     verifyBundle: verifier
                 )
             }.value
-            if Task.isCancelled { return }
+            try Task.checkCancellation()
             if hasValidStaged {
                 if dismissedVersion != release.version {
                     isBannerDismissedForSession = false
@@ -781,14 +805,14 @@ final class AutoUpdateManager: ObservableObject {
                 userAgent: ua,
                 onProgress: { [weak self] fraction in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.activeCheckID == checkID else { return }
                         if case .downloading(let activeVer, _) = self.state, activeVer == releaseVersion {
                             self.state = .downloading(version: releaseVersion, progress: fraction)
                         }
                     }
                 }
             )
-            if Task.isCancelled { return }
+            try Task.checkCancellation()
 
             _ = try await Task.detached(priority: .utility) {
                 try Self.extractAndStageUpdate(
@@ -800,7 +824,7 @@ final class AutoUpdateManager: ObservableObject {
                     verifyBundle: verifier
                 )
             }.value
-            if Task.isCancelled { return }
+            try Task.checkCancellation()
 
             if dismissedVersion != release.version || userInitiated {
                 isBannerDismissedForSession = false

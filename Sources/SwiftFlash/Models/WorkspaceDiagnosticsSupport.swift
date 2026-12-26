@@ -155,4 +155,5 @@ struct MultiLocationPickerState: Identifiable, Equatable, Sendable {
     let originatingLine: Int
     let originatingColumn: Int
     let isPeekMode: Bool
+    var source: NavigationResultSource = .lsp
 }

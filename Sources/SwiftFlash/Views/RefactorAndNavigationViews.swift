@@ -288,6 +288,14 @@ struct MultiLocationPickerSheetView: View {
                 Text(picker.title)
                     .font(themeManager.uiSwiftUIFont(size: 13.5, weight: .semibold))
                     .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                if picker.source == .localFastSearch {
+                    Text(L10n("navigation.source.localFast"))
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(Color(nsColor: ZedTheme.typeName))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: ZedTheme.typeName).opacity(0.14)))
+                }
                 Spacer()
                 Text("\(items.count)")
                     .font(.system(size: 11, design: .monospaced))

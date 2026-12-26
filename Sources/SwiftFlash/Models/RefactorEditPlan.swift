@@ -27,7 +27,6 @@ struct RefactorPlanFile: Identifiable, Equatable, Sendable {
     let hadUTF8BOM: Bool
     let originalPOSIXPermissions: Int?
     let baselineDiskHash: Data?
-    let baselineDiskSnapshot: FileDiskSnapshot?
 
     var originalEncoding: String.Encoding {
         String.Encoding(rawValue: originalEncodingRaw)
@@ -241,7 +240,6 @@ extension WorkspaceState {
             let hadUTF8BOM: Bool
             let perms = SafeTextFileIO.readPOSIXPermissions(at: url)
             let baselineHash: Data?
-            let baselineSnap: FileDiskSnapshot?
             let isOpenBuffer: Bool
             let isDirtyOpenBuffer: Bool
 
@@ -259,11 +257,9 @@ extension WorkspaceState {
                 if let diskData = try? Data(contentsOf: url) {
                     hadUTF8BOM = diskData.starts(with: SafeTextFileIO.utf8BOM)
                     baselineHash = tab.savedDiskContentHash ?? Self.sha256Digest(of: diskData)
-                    baselineSnap = tab.savedDiskSnapshot ?? FileDiskSnapshot.capture(at: url)
                 } else {
                     hadUTF8BOM = false
                     baselineHash = tab.savedDiskContentHash
-                    baselineSnap = tab.savedDiskSnapshot
                 }
                 isOpenBuffer = true
                 isDirtyOpenBuffer = tab.isDirty
@@ -290,7 +286,6 @@ extension WorkspaceState {
                 encoding = decoded.encoding
                 hadUTF8BOM = decoded.hadUTF8BOM
                 baselineHash = Self.sha256Digest(of: data)
-                baselineSnap = FileDiskSnapshot.capture(at: url)
                 isOpenBuffer = false
                 isDirtyOpenBuffer = false
             }
@@ -328,8 +323,7 @@ extension WorkspaceState {
                 originalEncodingRaw: encoding.rawValue,
                 hadUTF8BOM: hadUTF8BOM,
                 originalPOSIXPermissions: perms,
-                baselineDiskHash: baselineHash,
-                baselineDiskSnapshot: baselineSnap
+                baselineDiskHash: baselineHash
             ))
         }
 

@@ -1,18 +1,193 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Shared Stateless AI Chat Presentation Components
+
+struct AIChatPresentationStyle: Equatable, Sendable {
+    let userHorizontalPadding: CGFloat
+    let userVerticalPadding: CGFloat
+    let userCornerRadius: CGFloat
+    let assistantSegmentSpacing: CGFloat
+    let codeHeaderSpacing: CGFloat
+    let codeHorizontalPadding: CGFloat
+    let codeHeaderVerticalPadding: CGFloat
+    let codeBodyBottomPadding: CGFloat
+    let codeCornerRadius: CGFloat
+
+    static let sidebar = AIChatPresentationStyle(
+        userHorizontalPadding: 10,
+        userVerticalPadding: 7,
+        userCornerRadius: 8,
+        assistantSegmentSpacing: 8,
+        codeHeaderSpacing: 10,
+        codeHorizontalPadding: 10,
+        codeHeaderVerticalPadding: 5,
+        codeBodyBottomPadding: 8,
+        codeCornerRadius: 7
+    )
+
+    static let inline = AIChatPresentationStyle(
+        userHorizontalPadding: 8,
+        userVerticalPadding: 5,
+        userCornerRadius: 6,
+        assistantSegmentSpacing: 6,
+        codeHeaderSpacing: 8,
+        codeHorizontalPadding: 8,
+        codeHeaderVerticalPadding: 4,
+        codeBodyBottomPadding: 6,
+        codeCornerRadius: 6
+    )
+}
+
+struct AIChatThinkingRowView: View {
+    @ObservedObject private var themeManager = ThemeManager.shared
+
+    private var metaFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1.5) }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text(L10n("ai.chat.thinking"))
+                .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+        }
+    }
+}
+
+struct AIChatCodeBlockView: View {
+    @ObservedObject private var themeManager = ThemeManager.shared
+    let language: String
+    let code: String
+    let applyDecision: AIApplyDecision
+    let applyButtonTitle: String
+    let applyButtonHelp: String
+    let style: AIChatPresentationStyle
+    let onCopy: () -> Void
+    let onApply: () -> Void
+
+    private var codeFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1) }
+    private var codeHeaderFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 2) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: style.codeHeaderSpacing) {
+                Text(language.isEmpty ? "code" : language)
+                    .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                Spacer()
+                Button(L10n("ai.chat.copy"), action: onCopy)
+                Button(applyButtonTitle, action: onApply)
+                    .disabled(!applyDecision.isAllowed)
+                    .foregroundColor(Color(nsColor: applyDecision.isAllowed ? ZedTheme.function : ZedTheme.mutedText))
+                    .help(applyDecision.localizedReason ?? applyButtonHelp)
+            }
+            .buttonStyle(.plain)
+            .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
+            .foregroundColor(Color(nsColor: ZedTheme.function))
+            .padding(.horizontal, style.codeHorizontalPadding)
+            .padding(.vertical, style.codeHeaderVerticalPadding)
+
+            if let reason = applyDecision.localizedReason {
+                Text(reason)
+                    .font(themeManager.aiChatSwiftUIFont(size: max(9.5, codeHeaderFontSize)))
+                    .foregroundColor(Color.orange.opacity(0.9))
+                    .padding(.horizontal, style.codeHorizontalPadding)
+                    .padding(.bottom, style.codeHeaderVerticalPadding)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(themeManager.editorSwiftUIFont(size: codeFontSize))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, style.codeHorizontalPadding)
+                    .padding(.bottom, style.codeBodyBottomPadding)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: style.codeCornerRadius, style: .continuous)
+                .fill(Color.black.opacity(0.18))
+        )
+    }
+}
+
+struct AIChatMessageRowView: View {
+    @ObservedObject private var themeManager = ThemeManager.shared
+    let message: AIChatMessage
+    let style: AIChatPresentationStyle
+    let applyButtonTitle: String
+    let applyButtonHelp: String
+    let evaluateApply: (_ message: AIChatMessage, _ code: String) -> AIApplyDecision
+    let onApply: (_ code: String, _ message: AIChatMessage) -> Void
+
+    private var bodyFontSize: CGFloat { themeManager.aiChatFontSize }
+    private var metaFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1.5) }
+
+    var body: some View {
+        switch message.role {
+        case .user:
+            Text(message.text)
+                .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
+                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                .textSelection(.enabled)
+                .padding(.horizontal, style.userHorizontalPadding)
+                .padding(.vertical, style.userVerticalPadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: style.userCornerRadius, style: .continuous)
+                        .fill(Color(nsColor: ZedTheme.function).opacity(0.14))
+                )
+        case .error:
+            Text(message.text)
+                .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
+                .foregroundColor(.red.opacity(0.85))
+                .textSelection(.enabled)
+        case .assistant:
+            VStack(alignment: .leading, spacing: style.assistantSegmentSpacing) {
+                ForEach(AICodeText.segments(of: message.text)) { segment in
+                    switch segment {
+                    case .text(_, let text):
+                        Text(AICodeText.inlineMarkdown(text))
+                            .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
+                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    case .code(_, let language, let code):
+                        AIChatCodeBlockView(
+                            language: language,
+                            code: code,
+                            applyDecision: evaluateApply(message, code),
+                            applyButtonTitle: applyButtonTitle,
+                            applyButtonHelp: applyButtonHelp,
+                            style: style,
+                            onCopy: { AICodeText.copyToPasteboard(code) },
+                            onApply: { onApply(code, message) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Sidebar AI Chat View
+
 struct AIChatView: View {
     @ObservedObject var workspace: WorkspaceState
-    @ObservedObject private var store = AIChatStore.shared
+    @ObservedObject private var store: AIChatStore
     @ObservedObject private var themeManager = ThemeManager.shared
     @ObservedObject private var aiSettings = AIAssistantSettings.shared
     @ObservedObject private var commitSettings = CommitMessageSettingsStore.shared
     @FocusState private var inputFocused: Bool
 
+    init(workspace: WorkspaceState) {
+        self.workspace = workspace
+        self._store = ObservedObject(wrappedValue: workspace.aiChatStore)
+    }
+
     private var bodyFontSize: CGFloat { themeManager.aiChatFontSize }
-    private var codeFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1) }
     private var metaFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1.5) }
-    private var codeHeaderFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 2) }
 
     var body: some View {
         let _ = themeManager.activeThemeCacheKey
@@ -187,17 +362,23 @@ struct AIChatView: View {
                             .padding(.top, 6)
                     }
                     ForEach(store.messages) { message in
-                        messageView(message)
-                            .id(message.id)
+                        AIChatMessageRowView(
+                            message: message,
+                            style: .sidebar,
+                            applyButtonTitle: L10n("ai.chat.apply"),
+                            applyButtonHelp: L10n("ai.chat.applyHelp"),
+                            evaluateApply: { msg, code in
+                                AICodeText.evaluateSidebarApply(message: msg, code: code)
+                            },
+                            onApply: { code, msg in
+                                _ = workspace.aiApplyCode(code, from: msg)
+                            }
+                        )
+                        .id(message.id)
                     }
                     if store.isSending {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text(L10n("ai.chat.thinking"))
-                                .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
-                                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                        }
-                        .id("thinking")
+                        AIChatThinkingRowView()
+                            .id("thinking")
                     }
                 }
                 .padding(12)
@@ -211,84 +392,14 @@ struct AIChatView: View {
         }
     }
 
-    @ViewBuilder
-    private func messageView(_ message: AIChatMessage) -> some View {
-        switch message.role {
-        case .user:
-            Text(message.text)
-                .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
-                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                .textSelection(.enabled)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: ZedTheme.function).opacity(0.14))
-                )
-        case .error:
-            Text(message.text)
-                .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
-                .foregroundColor(.red.opacity(0.85))
-                .textSelection(.enabled)
-        case .assistant:
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(AICodeText.segments(of: message.text)) { segment in
-                    switch segment {
-                    case .text(_, let text):
-                        Text(Self.markdown(text))
-                            .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
-                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    case .code(_, let language, let code):
-                        codeBlock(language: language, code: code)
-                    }
-                }
-            }
-        }
-    }
-
-    private func codeBlock(language: String, code: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Text(language.isEmpty ? "code" : language)
-                    .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
-                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                Spacer()
-                Button(L10n("ai.chat.copy")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                }
-                Button(L10n("ai.chat.apply")) {
-                    workspace.aiApplyCode(code)
-                }
-                .help(L10n("ai.chat.applyHelp"))
-            }
-            .buttonStyle(.plain)
-            .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
-            .foregroundColor(Color(nsColor: ZedTheme.function))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(themeManager.editorSwiftUIFont(size: codeFontSize))
-                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-                    .fixedSize(horizontal: true, vertical: true)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.black.opacity(0.18))
-        )
-    }
-
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let notice = store.contextNotice {
+                Text(notice)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color.orange.opacity(0.9))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Toggle(isOn: $store.includeContext) {
                 Text(contextLabel)
                     .font(.system(size: 11))
@@ -331,15 +442,11 @@ struct AIChatView: View {
 
     private var contextLabel: String {
         guard let ctx = workspace.aiEditorContext() else { return L10n("ai.chat.contextNone") }
+        if ctx.isSensitiveContext {
+            return L10n("ai.chat.contextSensitiveFormat", ctx.fileName)
+        }
         return ctx.selection != nil
             ? L10n("ai.chat.contextSelectionFormat", ctx.fileName)
             : L10n("ai.chat.contextFileFormat", ctx.fileName)
-    }
-
-    private static func markdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 }

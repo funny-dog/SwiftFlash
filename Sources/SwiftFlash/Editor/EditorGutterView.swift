@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+@preconcurrency import CodeEditTextView
 
 // MARK: - CoreText Line Number Gutter View
 
@@ -40,11 +41,35 @@ final class EditorGutterView: NSView {
     var onRunTestAtLine: ((Int) -> Void)?
     var onClickGitDiffLine: ((Int, NSPoint) -> Void)?
 
-    var activeLineIndex: Int = 0 {
-        didSet {
-            if oldValue != activeLineIndex {
-                needsDisplay = true
+    var activeLineIndex: Int {
+        guard let textView, let selection = textView.selectionManager.textSelections.first else { return 0 }
+        return textView.layoutManager.textLineForOffset(selection.range.location)?.index ?? 0
+    }
+    private var caretLines: IndexSet = [0]
+    private var selectedLines = IndexSet()
+    private var hoverLine: Int?
+    private var dragAnchor: Int?
+    private var lastDragLine: Int?
+    private weak var anchoredSelection: TextSelectionManager.TextSelection?
+    private var selectionAnchor: (index: Int, range: NSRange)?
+
+    func updateSelection() {
+        guard let textView, let layout = textView.layoutManager else { return }
+        var carets = IndexSet()
+        var lines = IndexSet()
+        for selection in textView.selectionManager.textSelections {
+            let range = selection.range
+            guard let start = layout.textLineForOffset(range.location)?.index else { continue }
+            if range.length == 0 {
+                carets.insert(start)
+            } else if let end = layout.textLineForOffset(NSMaxRange(range) - 1)?.index {
+                lines.insert(integersIn: start...max(start, end))
             }
+        }
+        if carets != caretLines || lines != selectedLines {
+            caretLines = carets
+            selectedLines = lines
+            needsDisplay = true
         }
     }
 
@@ -84,7 +109,9 @@ final class EditorGutterView: NSView {
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: isCurrent ? activeGutterFont : gutterFont,
-            .foregroundColor: isCurrent ? ZedTheme.gutterActiveText : ZedTheme.gutterText
+            .foregroundColor: isCurrent
+                ? ZedTheme.gutterActiveText
+                : ZedTheme.gutterText.blended(withFraction: 0.18, of: ZedTheme.gutterActiveText) ?? ZedTheme.gutterText
         ]
         let attrStr = NSAttributedString(string: "\(lineNumber)", attributes: attrs)
         let ctLine = CTLineCreateWithAttributedString(attrStr)
@@ -108,7 +135,7 @@ final class EditorGutterView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -118,52 +145,107 @@ final class EditorGutterView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isMouseInside = true
+        mouseMoved(with: event)
         needsDisplay = true
     }
 
     override func mouseExited(with event: NSEvent) {
         isMouseInside = false
+        hoverLine = nil
         needsDisplay = true
     }
 
+    private func lineIndex(at point: NSPoint) -> Int? {
+        guard let textView, let layout = textView.layoutManager else { return nil }
+        let y = textView.convert(point, from: self).y
+        guard y >= 0, let line = layout.textLineForPosition(y),
+              y < line.yPos + line.height else { return nil }
+        return line.index
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let line = lineIndex(at: convert(event.locationInWindow, from: nil))
+        if line != hoverLine {
+            hoverLine = line
+            needsDisplay = true
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard let textView, let layoutManager = textView.layoutManager else {
-            super.mouseDown(with: event)
+        dragAnchor = nil
+        let point = convert(event.locationInWindow, from: nil)
+        guard let textView, let index = lineIndex(at: point) else { return }
+        if runnableTestLines.contains(index), lineSeverities[index] == nil, point.x <= 16 {
+            onRunTestAtLine?(index)
             return
         }
-        let pt = convert(event.locationInWindow, from: nil)
-        for linePos in layoutManager.visibleLines() {
-            guard linePos.height > 0 else { continue }
-            let yInGutter = textView.convert(NSPoint(x: 0, y: linePos.yPos), to: self).y
-            if pt.y >= yInGutter && pt.y <= yInGutter + linePos.height {
-                if runnableTestLines.contains(linePos.index), pt.x <= 16 {
-                    onRunTestAtLine?(linePos.index)
-                    return
-                }
-                if gitDiffLines[linePos.index] != nil, pt.x >= bounds.width - 7 {
-                    onClickGitDiffLine?(linePos.index, pt)
-                    return
-                }
-                if foldableLineStarts.contains(linePos.index) || foldedLineStarts.contains(linePos.index) {
-                    if pt.x >= bounds.width - 18 {
-                        onToggleFoldLine?(linePos.index)
-                        return
-                    }
-                }
-                if gitDiffLines[linePos.index] != nil, pt.x >= bounds.width - 18 {
-                    onClickGitDiffLine?(linePos.index, pt)
-                    return
-                }
-                break
+        if gitDiffLines[index] != nil, point.x >= bounds.width - 7 {
+            onClickGitDiffLine?(index, point)
+            return
+        }
+        if point.x >= bounds.width - 20 {
+            if foldableLineStarts.contains(index) || foldedLineStarts.contains(index) {
+                onToggleFoldLine?(index)
+                return
+            }
+            if gitDiffLines[index] != nil {
+                onClickGitDiffLine?(index, point)
+                return
             }
         }
-        super.mouseDown(with: event)
+        guard !textView.hasMarkedText(), textView.isSelectable else { return }
+        window?.makeFirstResponder(textView)
+        var anchor = index
+        if event.modifierFlags.contains(.shift), let range = textView.selectionManager.textSelections.first?.range {
+            if let previous = selectionAnchor, previous.range == range,
+               anchoredSelection === textView.selectionManager.textSelections.first {
+                anchor = previous.index
+            } else {
+                let edge = index < (textView.layoutManager.textLineForOffset(range.location)?.index ?? 0)
+                    ? max(range.location, NSMaxRange(range) - 1) : range.location
+                anchor = textView.layoutManager.textLineForOffset(edge)?.index ?? index
+            }
+        }
+        dragAnchor = anchor
+        selectLines(from: anchor, through: index)
+    }
+
+    func selectLines(from anchor: Int, through index: Int) {
+        guard let textView, let layout = textView.layoutManager,
+              let first = layout.textLineForIndex(min(anchor, index)),
+              let last = layout.textLineForIndex(max(anchor, index)) else { return }
+        let range = NSUnionRange(first.range, last.range)
+        selectionAnchor = (anchor, range)
+        lastDragLine = index
+        textView.selectionManager.setSelectedRange(range)
+        anchoredSelection = textView.selectionManager.textSelections.first
+        textView.needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let anchor = dragAnchor, let scrollView else { return }
+        var point = convert(event.locationInWindow, from: nil)
+        let clip = scrollView.contentView
+        let edge = max(0, convert(clip.bounds, from: clip).maxY - 1)
+        let clampedY = min(max(point.y, 0), edge)
+        if point.y != clampedY {
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: clip.bounds.minY + point.y - clampedY))
+            scrollView.reflectScrolledClipView(clip)
+            point.y = clampedY
+        }
+        guard let layout = textView?.layoutManager else { return }
+        let target = lineIndex(at: point) ?? (point.y < bounds.midY ? 0 : layout.lineCount - 1)
+        if target != lastDragLine { selectLines(from: anchor, through: target) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragAnchor = nil
+        lastDragLine = nil
     }
 
     func updateFontSize(_ editorSize: CGFloat) {
-        let size = max(10, editorSize - 1.0)
-        gutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .regular)
-        activeGutterFont = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium)
+        gutterFont = ThemeManager.shared.gutterFont(editorSize: editorSize, weight: .regular)
+        activeGutterFont = ThemeManager.shared.gutterFont(editorSize: editorSize, weight: .medium)
         invalidateLineNumberCache()
         needsDisplay = true
     }
@@ -175,8 +257,8 @@ final class EditorGutterView: NSView {
         let sample = String(repeating: "8", count: digits)
         let attrs: [NSAttributedString.Key: Any] = [.font: activeGutterFont]
         let textWidth = ceil((sample as NSString).size(withAttributes: attrs).width)
-        // Compact Zed-style spacing: left indicator slot + digits + right fold/git slot
-        return max(48, textWidth + 26)
+        // Spacious Zed-style gutter: left indicator slot + digits + fold chevron + git diff bar
+        return max(54, textWidth + 38)
     }
 
     override var isFlipped: Bool { true }
@@ -193,6 +275,8 @@ final class EditorGutterView: NSView {
         guard let textView, let layoutManager = textView.layoutManager else { return }
         context?.saveGState()
 
+        let uniformMetrics = layoutManager.currentUniformLineMetrics()
+
         // Iterate only visible lines from CodeEditTextView's B-Tree LineStorage (O(log N + visible))
         for linePos in layoutManager.visibleLines() {
             guard linePos.height > 0 else { continue }
@@ -202,14 +286,25 @@ final class EditorGutterView: NSView {
             }
 
             let firstHeight = min(linePos.height, layoutManager.estimateLineHeight())
-            let isCurrent = (linePos.index == activeLineIndex)
-            if isCurrent {
+            let isCaret = caretLines.contains(linePos.index)
+            let isSelected = selectedLines.contains(linePos.index)
+            let hovered = hoverLine == linePos.index
+            let isCurrent = isCaret || isSelected || hovered
+            if isCaret {
                 let rowRect = NSRect(x: 0, y: yInGutter, width: bounds.width, height: linePos.height)
                 ZedTheme.activeLineBackground.setFill()
                 rowRect.fill()
-                ZedTheme.border.withAlphaComponent(0.75).setFill()
-                NSRect(x: 0, y: rowRect.minY, width: bounds.width, height: 1).fill()
-                NSRect(x: 0, y: max(rowRect.minY, rowRect.maxY - 1), width: bounds.width, height: 1).fill()
+            } else if isSelected || hovered {
+                let row = NSRect(x: 0, y: yInGutter, width: bounds.width, height: linePos.height)
+                if isSelected {
+                    ZedTheme.selectionBackground.withAlphaComponent(0.65).setFill()
+                    row.fill()
+                    ZedTheme.cursor.withAlphaComponent(0.75).setFill()
+                    NSRect(x: 0, y: row.minY, width: 2, height: row.height).fill()
+                } else {
+                    ZedTheme.gutterActiveText.withAlphaComponent(0.06).setFill()
+                    row.fill()
+                }
             }
 
             if let sev = lineSeverities[linePos.index] {
@@ -223,9 +318,14 @@ final class EditorGutterView: NSView {
             let glyph = cachedGlyph(forLineNumber: linePos.index + 1, isCurrent: isCurrent)
             if let context {
                 context.saveGState()
-                let baselineY = yInGutter + (firstHeight + glyph.ascent - glyph.descent) / 2.0
+                let baselineY: CGFloat
+                if let uniformMetrics {
+                    baselineY = yInGutter + uniformMetrics.baselineOffset
+                } else {
+                    baselineY = yInGutter + (firstHeight + glyph.ascent - glyph.descent) / 2.0
+                }
                 context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-                context.textPosition = CGPoint(x: bounds.width - 14 - glyph.width, y: baselineY)
+                context.textPosition = CGPoint(x: bounds.width - 21 - glyph.width, y: baselineY)
                 CTLineDraw(glyph.ctLine, context)
                 context.restoreGState()
             }
@@ -234,7 +334,7 @@ final class EditorGutterView: NSView {
             if isFolded || (isMouseInside && foldableLineStarts.contains(linePos.index)) {
                 drawFoldChevron(
                     collapsed: isFolded,
-                    centerX: bounds.width - 10.5,
+                    centerX: bounds.width - 12.5,
                     centerY: yInGutter + firstHeight / 2.0
                 )
             }
@@ -248,19 +348,19 @@ final class EditorGutterView: NSView {
     }
 
     private func drawGitDiffMarker(kind: GitGutterLineKind, yInGutter: CGFloat, lineHeight: CGFloat) {
-        let barX = bounds.width - 4.0
+        let barX = bounds.width - 3.5
         switch kind {
         case .added:
             ZedTheme.string.setFill()
-            NSRect(x: barX, y: yInGutter + 1, width: 2.5, height: max(2, lineHeight - 2)).fill()
+            NSBezierPath(roundedRect: NSRect(x: barX, y: yInGutter + 1, width: 2.0, height: max(2, lineHeight - 2)), xRadius: 1, yRadius: 1).fill()
         case .modified:
             ZedTheme.function.setFill()
-            NSRect(x: barX, y: yInGutter + 1, width: 2.5, height: max(2, lineHeight - 2)).fill()
+            NSBezierPath(roundedRect: NSRect(x: barX, y: yInGutter + 1, width: 2.0, height: max(2, lineHeight - 2)), xRadius: 1, yRadius: 1).fill()
         case .deleted:
             let path = NSBezierPath()
             let baseY = yInGutter + lineHeight - 1
             path.move(to: NSPoint(x: barX - 0.5, y: baseY - 3.5))
-            path.line(to: NSPoint(x: barX + 3.0, y: baseY))
+            path.line(to: NSPoint(x: barX + 2.5, y: baseY))
             path.line(to: NSPoint(x: barX - 0.5, y: baseY + 3.5))
             path.close()
             ZedTheme.attribute.setFill()
@@ -281,7 +381,7 @@ final class EditorGutterView: NSView {
 
     private func drawFoldChevron(collapsed: Bool, centerX: CGFloat, centerY: CGFloat) {
         let path = NSBezierPath()
-        let r: CGFloat = 2.8
+        let r: CGFloat = 3.5
         if collapsed {
             path.move(to: NSPoint(x: centerX - r * 0.6, y: centerY - r))
             path.line(to: NSPoint(x: centerX + r * 0.9, y: centerY))

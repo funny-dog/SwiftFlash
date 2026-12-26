@@ -15,6 +15,19 @@ public class TextLayoutManager: NSObject {
     public weak var delegate: TextLayoutManagerDelegate?
     public var lineHeightMultiplier: CGFloat {
         didSet {
+            _estimateLineHeight = nil
+            _cachedLineMetrics = nil
+            setNeedsLayout()
+        }
+    }
+    /// When enabled, lines share a pixel-aligned uniform line height derived from
+    /// `font.pointSize * lineHeightMultiplier` and a stable baseline derived from the primary font.
+    /// This prevents mixed CJK/ASCII lines from jumping in height (matching Zed's buffer grid).
+    public var useUniformLineHeight: Bool = false {
+        didSet {
+            guard oldValue != useUniformLineHeight else { return }
+            _estimateLineHeight = nil
+            _cachedLineMetrics = nil
             setNeedsLayout()
         }
     }
@@ -180,6 +193,8 @@ public class TextLayoutManager: NSObject {
 
     /// Resets the layout manager to an initial state.
     func reset() {
+        _estimateLineHeight = nil
+        _cachedLineMetrics = nil
         lineStorage.removeAll()
         visibleLineIds.removeAll()
         viewReuseQueue.queuedViews.removeAll()
@@ -191,6 +206,36 @@ public class TextLayoutManager: NSObject {
         setNeedsLayout()
     }
 
+    public struct UniformLineMetrics: Equatable {
+        public let lineHeight: CGFloat
+        public let baselineOffset: CGFloat
+        public let glyphHeight: CGFloat
+    }
+
+    /// Computes uniform line height and optical baseline offset for the current typing font.
+    public func currentUniformLineMetrics() -> UniformLineMetrics? {
+        guard useUniformLineHeight else { return nil }
+        if let _cachedLineMetrics {
+            return _cachedLineMetrics
+        }
+        let attrs = delegate?.layoutManagerTypingAttributes() ?? [:]
+        let font = (attrs[.font] as? NSFont) ?? NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let ctFont = font as CTFont
+        let ascent = CTFontGetAscent(ctFont)
+        let descent = CTFontGetDescent(ctFont)
+        let leading = CTFontGetLeading(ctFont)
+        let glyphHeight = ascent + descent + leading
+        let targetHeight = max(ceil(glyphHeight + 1.0), (font.pointSize * lineHeightMultiplier).rounded())
+        let baselineOffset = ((targetHeight + ascent - descent) / 2.0).rounded()
+        let metrics = UniformLineMetrics(
+            lineHeight: targetHeight,
+            baselineOffset: baselineOffset,
+            glyphHeight: glyphHeight
+        )
+        _cachedLineMetrics = metrics
+        return metrics
+    }
+
     /// Estimates the line height for the current typing attributes.
     /// Takes into account ``TextLayoutManager/lineHeightMultiplier``.
     /// - Returns: The estimated line height.
@@ -200,6 +245,9 @@ public class TextLayoutManager: NSObject {
         } else if let estimate = renderDelegate?.estimatedLineHeight() {
             _estimateLineHeight = estimate
             return estimate
+        } else if let metrics = currentUniformLineMetrics() {
+            _estimateLineHeight = metrics.lineHeight
+            return metrics.lineHeight
         } else {
             let string = NSAttributedString(string: "0", attributes: delegate?.layoutManagerTypingAttributes() ?? [:])
             let typesetter = CTTypesetterCreateWithAttributedString(string)
@@ -216,7 +264,8 @@ public class TextLayoutManager: NSObject {
 
     /// The last known line height estimate. If  set to `nil`, will be recalculated the next time
     /// ``TextLayoutManager/estimateLineHeight()`` is called.
-    private var _estimateLineHeight: CGFloat?
+    internal var _estimateLineHeight: CGFloat?
+    internal var _cachedLineMetrics: UniformLineMetrics?
 
     deinit {
         lineStorage.removeAll()

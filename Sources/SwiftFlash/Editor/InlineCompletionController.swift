@@ -40,8 +40,23 @@ final class InlineCompletionController {
     struct FileContext {
         let fileName: String
         let path: String?
+        let url: URL?
         let language: String
+
+        init(fileName: String, path: String?, url: URL? = nil, language: String) {
+            self.fileName = fileName
+            self.path = path
+            self.url = url
+            self.language = language
+        }
     }
+
+    typealias CompletionTransport = @Sendable (
+        _ config: CommitMessageAIConfig,
+        _ system: String,
+        _ user: String,
+        _ maxTokens: Int
+    ) async throws -> String
 
     private weak var textView: FlashTextView?
     private let ghostView = GhostTextView()
@@ -57,6 +72,15 @@ final class InlineCompletionController {
     var isSuppressed: (() -> Bool)?
     var onError: ((String) -> Void)?
     var debounceMs: Int = 500
+    var configProvider: (() -> CommitMessageAIConfig?)?
+    var completionTransport: CompletionTransport = { config, system, user, maxTokens in
+        try await AIChatClient.complete(
+            config: config,
+            system: system,
+            user: user,
+            maxTokens: maxTokens
+        )
+    }
 
     init(textView: FlashTextView) {
         self.textView = textView
@@ -125,14 +149,14 @@ final class InlineCompletionController {
 
     // MARK: Request
 
-    private func startRequest() {
+    func startRequest(bypassFirstResponderCheck: Bool = false) {
         guard let textView, let storage = textView.textStorage,
-              textView.window?.firstResponder === textView,
+              (bypassFirstResponderCheck || textView.window?.firstResponder === textView),
               !textView.hasMarkedText(),
               isSuppressed?() != true,
               let context = contextProvider?(),
-              !InlineCompletionEngine.isSensitive(path: context.path ?? context.fileName),
-              let config = AIAssistantSettings.shared.resolvedInlineConfig() else { return }
+              !InlineCompletionEngine.isSensitive(url: context.url, path: context.path, fileName: context.fileName),
+              let config = configProvider?() ?? AIAssistantSettings.shared.resolvedInlineConfig() else { return }
 
         let sels = textView.selectionManager.textSelections.map(\.range)
         guard sels.count == 1, sels[0].length == 0 else { return }
@@ -162,15 +186,16 @@ final class InlineCompletionController {
         let myGeneration = generation
         anchorOffset = cursor
         anchorLength = total
+        let transport = completionTransport
 
         requestTask = Task { [weak self] in
             do {
                 let work = Task.detached(priority: .userInitiated) {
-                    try await AIChatClient.complete(
-                        config: config,
-                        system: InlineCompletionEngine.systemPrompt,
-                        user: prompt,
-                        maxTokens: 160
+                    try await transport(
+                        config,
+                        InlineCompletionEngine.systemPrompt,
+                        prompt,
+                        160
                     )
                 }
                 let raw = try await withTaskCancellationHandler {

@@ -202,6 +202,142 @@ struct TerminalSearchMatch: Equatable, Sendable {
     let endCol: Int // inclusive
 }
 
+/// Row-bucketed search-match index with sorted disjoint column spans per row.
+/// Enables O(1) row lookup and amortized O(1) per-cell highlighting during CoreText drawing.
+struct TerminalSearchMatchIndex: Equatable, Sendable {
+    private let spansByRow: [Int: [ClosedRange<Int>]]
+
+    struct RowCursor {
+        private let spans: [ClosedRange<Int>]
+        private var index: Int = 0
+
+        init(spans: [ClosedRange<Int>]) {
+            self.spans = spans
+        }
+
+        var isEmpty: Bool { spans.isEmpty }
+
+        mutating func contains(column col: Int) -> Bool {
+            while index < spans.count && col > spans[index].upperBound {
+                index += 1
+            }
+            return index < spans.count && col >= spans[index].lowerBound
+        }
+
+        mutating func contains(column col: Int, comparisonCount: inout Int) -> Bool {
+            while index < spans.count {
+                comparisonCount += 1
+                if col > spans[index].upperBound {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            guard index < spans.count else { return false }
+            comparisonCount += 1
+            return col >= spans[index].lowerBound
+        }
+    }
+
+    init(matches: [TerminalSearchMatch] = []) {
+        guard !matches.isEmpty else {
+            self.spansByRow = [:]
+            return
+        }
+        var rawByRow: [Int: [ClosedRange<Int>]] = [:]
+        for match in matches {
+            let lo = min(match.startCol, match.endCol)
+            let hi = max(match.startCol, match.endCol)
+            rawByRow[match.combinedRow, default: []].append(lo...hi)
+        }
+        var normalized: [Int: [ClosedRange<Int>]] = [:]
+        normalized.reserveCapacity(rawByRow.count)
+        for (row, spans) in rawByRow {
+            if spans.count <= 1 {
+                normalized[row] = spans
+                continue
+            }
+            // Fast-path check: emulator.search emits sorted non-overlapping spans per row.
+            var needsNormalize = false
+            for i in 1..<spans.count where spans[i].lowerBound <= spans[i - 1].upperBound {
+                needsNormalize = true
+                break
+            }
+            if !needsNormalize {
+                normalized[row] = spans
+                continue
+            }
+            let sorted = spans.sorted {
+                $0.lowerBound == $1.lowerBound ? $0.upperBound < $1.upperBound : $0.lowerBound < $1.lowerBound
+            }
+            var merged: [ClosedRange<Int>] = []
+            merged.reserveCapacity(sorted.count)
+            for span in sorted {
+                if let last = merged.last, span.lowerBound <= last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, span.upperBound)
+                } else {
+                    merged.append(span)
+                }
+            }
+            normalized[row] = merged
+        }
+        self.spansByRow = normalized
+    }
+
+    var isEmpty: Bool { spansByRow.isEmpty }
+
+    func spans(inRow combinedRow: Int) -> [ClosedRange<Int>] {
+        spansByRow[combinedRow] ?? []
+    }
+
+    func makeRowCursor(forRow combinedRow: Int) -> RowCursor {
+        RowCursor(spans: spansByRow[combinedRow] ?? [])
+    }
+}
+
+/// Fixed-capacity ring buffer for terminal scrollback lines with O(1) eviction when full
+/// and 0-based `RandomAccessCollection` indexing preserving combined history row numbers.
+struct TerminalScrollbackBuffer: RandomAccessCollection, Sendable {
+    private var storage: [[TerminalCell]] = []
+    private var head: Int = 0
+    private(set) var count: Int = 0
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = Swift.max(1, capacity)
+    }
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { count }
+
+    subscript(position: Int) -> [TerminalCell] {
+        precondition(position >= 0 && position < count, "Scrollback index out of bounds")
+        return storage[(head + position) % storage.count]
+    }
+
+    mutating func append(_ row: [TerminalCell]) {
+        if storage.count < capacity {
+            storage.append(row)
+            count += 1
+        } else {
+            storage[head] = row
+            head = (head + 1) % capacity
+        }
+    }
+
+    mutating func append<S: Sequence>(contentsOf rows: S) where S.Element == [TerminalCell] {
+        for row in rows {
+            append(row)
+        }
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = false) {
+        storage.removeAll(keepingCapacity: keepingCapacity)
+        head = 0
+        count = 0
+    }
+}
+
 // MARK: - VT100 / xterm Terminal Emulator Buffer
 
 final class VT100TerminalEmulator: @unchecked Sendable {
@@ -217,8 +353,8 @@ final class VT100TerminalEmulator: @unchecked Sendable {
     private(set) var cols: Int
     private(set) var rows: Int
     private(set) var grid: [[TerminalCell]]
-    private(set) var scrollback: [[TerminalCell]] = []
-    private let maxScrollback = 2500
+    private(set) var scrollback = TerminalScrollbackBuffer(capacity: VT100TerminalEmulator.defaultMaxScrollback)
+    static let defaultMaxScrollback = 2500
 
     private var savedMainGrid: [[TerminalCell]]?
     private var savedMainCursor: (row: Int, col: Int) = (0, 0)
@@ -345,9 +481,6 @@ final class VT100TerminalEmulator: @unchecked Sendable {
             let overflow = min(sourceRows.count - clampedRows, newCursorRow - (clampedRows - 1))
             if overflow > 0 {
                 scrollback.append(contentsOf: sourceRows[0..<overflow])
-                if scrollback.count > maxScrollback {
-                    scrollback.removeFirst(scrollback.count - maxScrollback)
-                }
                 sourceRows.removeFirst(overflow)
                 newCursorRow -= overflow
             }
@@ -362,6 +495,9 @@ final class VT100TerminalEmulator: @unchecked Sendable {
                     row.append(contentsOf: Array(repeating: TerminalCell.blank, count: clampedCols - row.count))
                 } else if row.count > clampedCols {
                     row.removeLast(row.count - clampedCols)
+                    if let last = row.last, last.width == 2 {
+                        row[row.count - 1] = TerminalCell.blank
+                    }
                 }
                 resized.append(row)
             } else {
@@ -711,8 +847,10 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         case "X": // ECH
             let n = param(0, default: 1)
             let end = min(cols, cursorCol + n)
+            let blank = blankCellWithBackground()
+            clearIntersectingWideChars(inRow: cursorRow, range: cursorCol..<end, replacement: blank)
             for c in cursorCol..<end {
-                grid[cursorRow][c] = blankCellWithBackground()
+                grid[cursorRow][c] = blank
             }
         case "S": // SU
             scrollUp(lines: param(0, default: 1))
@@ -807,6 +945,9 @@ final class VT100TerminalEmulator: @unchecked Sendable {
                 grid[r].append(contentsOf: Array(repeating: TerminalCell.blank, count: cols - grid[r].count))
             } else if grid[r].count > cols {
                 grid[r].removeLast(grid[r].count - cols)
+                if let last = grid[r].last, last.width == 2 {
+                    grid[r][grid[r].count - 1] = TerminalCell.blank
+                }
             }
         }
     }
@@ -883,6 +1024,27 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         return TerminalCell(char: " ", attrs: attrs, width: 1)
     }
 
+    /// Clears any wide-character partner cell lying just outside `range` when
+    /// `range` cuts into a wide character at its leading or trailing boundary.
+    private func clearIntersectingWideChars(
+        inRow row: Int,
+        range: Range<Int>,
+        replacement: TerminalCell
+    ) {
+        guard row >= 0, row < grid.count else { return }
+        let rowCount = grid[row].count
+        let lo = max(0, min(range.lowerBound, rowCount))
+        let hi = max(lo, min(range.upperBound, rowCount))
+        guard lo < hi else { return }
+
+        if grid[row][lo].width == 0, lo > 0 {
+            grid[row][lo - 1] = replacement
+        }
+        if grid[row][hi - 1].width == 2, hi < rowCount {
+            grid[row][hi] = replacement
+        }
+    }
+
     private func putPrintable(_ ch: Character) {
         let charWidth: Int = Self.isWideCharacter(ch) ? 2 : 1
 
@@ -893,18 +1055,16 @@ final class VT100TerminalEmulator: @unchecked Sendable {
         }
 
         if charWidth == 2 && cursorCol >= cols - 1 {
-            grid[cursorRow][cursorCol] = blankCellWithBackground()
+            let blank = blankCellWithBackground()
+            clearIntersectingWideChars(inRow: cursorRow, range: cursorCol..<(cursorCol + 1), replacement: blank)
+            grid[cursorRow][cursorCol] = blank
             cursorCol = 0
             lineFeed()
         }
 
-        // Clear broken wide-char neighbor if overwriting mid-character.
-        if cursorCol < cols && grid[cursorRow][cursorCol].width == 0 && cursorCol > 0 {
-            grid[cursorRow][cursorCol - 1] = TerminalCell.blank
-        }
-        if cursorCol < cols && grid[cursorRow][cursorCol].width == 2 && cursorCol + 1 < cols {
-            grid[cursorRow][cursorCol + 1] = TerminalCell.blank
-        }
+        // Clear all existing wide characters intersecting the entire target write span.
+        let spanEnd = min(cols, cursorCol + charWidth)
+        clearIntersectingWideChars(inRow: cursorRow, range: cursorCol..<spanEnd, replacement: TerminalCell.blank)
 
         grid[cursorRow][cursorCol] = TerminalCell(char: ch, attrs: currentAttrs, width: UInt8(charWidth))
         if charWidth == 2 && cursorCol + 1 < cols {
@@ -944,9 +1104,6 @@ final class VT100TerminalEmulator: @unchecked Sendable {
             let removed = grid.remove(at: scrollTop)
             if !isUsingAlternateScreen && scrollTop == 0 && scrollBottom == rows - 1 {
                 scrollback.append(removed)
-                if scrollback.count > maxScrollback {
-                    scrollback.removeFirst(scrollback.count - maxScrollback)
-                }
             }
             grid.insert(Self.makeBlankRow(cols: cols), at: scrollBottom)
         }
@@ -982,15 +1139,25 @@ final class VT100TerminalEmulator: @unchecked Sendable {
     private func insertChars(_ count: Int) {
         let n = min(count, cols - cursorCol)
         guard n > 0 else { return }
-        grid[cursorRow].insert(contentsOf: Array(repeating: blankCellWithBackground(), count: n), at: cursorCol)
+        let blank = blankCellWithBackground()
+        if grid[cursorRow][cursorCol].width == 0, cursorCol > 0 {
+            grid[cursorRow][cursorCol - 1] = blank
+            grid[cursorRow][cursorCol] = blank
+        }
+        grid[cursorRow].insert(contentsOf: Array(repeating: blank, count: n), at: cursorCol)
         grid[cursorRow].removeLast(n)
+        if grid[cursorRow][cols - 1].width == 2 {
+            grid[cursorRow][cols - 1] = blank
+        }
     }
 
     private func deleteChars(_ count: Int) {
         let n = min(count, cols - cursorCol)
         guard n > 0 else { return }
+        let blank = blankCellWithBackground()
+        clearIntersectingWideChars(inRow: cursorRow, range: cursorCol..<(cursorCol + n), replacement: blank)
         grid[cursorRow].removeSubrange(cursorCol..<(cursorCol + n))
-        grid[cursorRow].append(contentsOf: Array(repeating: blankCellWithBackground(), count: n))
+        grid[cursorRow].append(contentsOf: Array(repeating: blank, count: n))
     }
 
     private func eraseDisplay(mode: Int) {
@@ -1024,12 +1191,17 @@ final class VT100TerminalEmulator: @unchecked Sendable {
     private func eraseLine(mode: Int) {
         switch mode {
         case 0:
+            let blank = blankCellWithBackground()
+            clearIntersectingWideChars(inRow: cursorRow, range: cursorCol..<cols, replacement: blank)
             for c in cursorCol..<cols {
-                grid[cursorRow][c] = blankCellWithBackground()
+                grid[cursorRow][c] = blank
             }
         case 1:
-            for c in 0...min(cursorCol, cols - 1) {
-                grid[cursorRow][c] = blankCellWithBackground()
+            let end = min(cursorCol, cols - 1) + 1
+            let blank = blankCellWithBackground()
+            clearIntersectingWideChars(inRow: cursorRow, range: 0..<end, replacement: blank)
+            for c in 0..<end {
+                grid[cursorRow][c] = blank
             }
         case 2:
             grid[cursorRow] = Array(repeating: blankCellWithBackground(), count: cols)
@@ -1443,7 +1615,12 @@ final class PTYTerminalTabSession: Identifiable, ObservableObject {
     @Published var isSearchVisible: Bool = false
     @Published var searchQuery: String = ""
     @Published var searchCaseSensitive: Bool = false
-    @Published var searchMatches: [TerminalSearchMatch] = []
+    @Published var searchMatches: [TerminalSearchMatch] = [] {
+        didSet {
+            searchMatchIndex = TerminalSearchMatchIndex(matches: searchMatches)
+        }
+    }
+    private(set) var searchMatchIndex = TerminalSearchMatchIndex()
     @Published var activeSearchIndex: Int = 0
     @Published var searchFocusNonce: Int = 0
     @Published var scrollToBottomNonce: Int = 0
@@ -2531,6 +2708,12 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
         let topCombinedRow = max(0, emulator.scrollback.count - scrollOffsetRows)
         let sel = normalizedSelection()
         let isFocused = (window?.firstResponder === self)
+        let searchVisible = (session?.isSearchVisible == true) && !(session?.searchMatches.isEmpty ?? true)
+        let searchIndex = searchVisible ? session?.searchMatchIndex : nil
+        let activeSearchMatch: TerminalSearchMatch? = {
+            guard searchVisible, let s = session, s.activeSearchIndex < s.searchMatches.count else { return nil }
+            return s.searchMatches[s.activeSearchIndex]
+        }()
 
         for visRow in 0..<emulator.rows {
             let combinedIdx = topCombinedRow + visRow
@@ -2543,20 +2726,14 @@ final class PTYTerminalNSView: NSView, @preconcurrency NSTextInputClient {
             let colCount = min(emulator.cols, rowCells.count)
 
             // 1. Background, Search Highlights & Selection cells
-            let rowSearchMatches: [TerminalSearchMatch] = {
-                guard let s = session, s.isSearchVisible, !s.searchMatches.isEmpty else { return [] }
-                return s.searchMatches.filter { $0.combinedRow == combinedIdx }
-            }()
-            let activeSearchMatch: TerminalSearchMatch? = {
-                guard let s = session, s.isSearchVisible, s.activeSearchIndex < s.searchMatches.count else { return nil }
-                return s.searchMatches[s.activeSearchIndex]
-            }()
+            var rowSearchCursor = searchIndex?.makeRowCursor(forRow: combinedIdx)
+            let rowActiveMatch: TerminalSearchMatch? = (activeSearchMatch?.combinedRow == combinedIdx) ? activeSearchMatch : nil
 
             for col in 0..<colCount {
                 let cell = rowCells[col]
                 let isSelected = Self.isCellSelected(row: combinedIdx, col: col, selection: sel)
-                let matchedActive = activeSearchMatch.map { $0.combinedRow == combinedIdx && col >= $0.startCol && col <= $0.endCol } ?? false
-                let matchedOther = !matchedActive && rowSearchMatches.contains { col >= $0.startCol && col <= $0.endCol }
+                let matchedActive = rowActiveMatch.map { col >= $0.startCol && col <= $0.endCol } ?? false
+                let matchedOther = !matchedActive && (rowSearchCursor?.contains(column: col) ?? false)
                 let cellBg: NSColor
                 if isSelected {
                     cellBg = ZedTheme.selectionBackground

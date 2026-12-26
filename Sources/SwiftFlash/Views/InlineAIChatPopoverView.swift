@@ -2,6 +2,72 @@ import AppKit
 import Combine
 import SwiftUI
 
+// MARK: - Inline AI Selection Identity
+
+struct InlineAISelectionIdentity: Equatable, Sendable {
+    let projectRootPath: String
+    let tabID: UUID
+    let fileURL: URL?
+    let fileName: String
+    let language: String
+    let range: NSRange
+    let exactText: String
+    let documentVersion: UInt64
+    let isSensitive: Bool
+
+    init(
+        projectRootPath: String = "",
+        tabID: UUID,
+        fileURL: URL? = nil,
+        fileName: String,
+        language: String,
+        range: NSRange,
+        exactText: String,
+        documentVersion: UInt64 = 0,
+        isSensitive: Bool? = nil
+    ) {
+        self.projectRootPath = projectRootPath
+        self.tabID = tabID
+        self.fileURL = fileURL?.standardized
+        self.fileName = fileName
+        self.language = language
+        self.range = range
+        self.exactText = exactText
+        self.documentVersion = documentVersion
+        self.isSensitive = isSensitive ?? InlineCompletionEngine.isSensitive(
+            url: fileURL,
+            path: fileURL?.path,
+            fileName: fileName
+        )
+    }
+
+    var isTruncated: Bool {
+        exactText.count > AICodeText.maxContextChars
+    }
+
+    func isSameSelection(as other: InlineAISelectionIdentity) -> Bool {
+        projectRootPath == other.projectRootPath
+            && tabID == other.tabID
+            && fileURL?.standardized == other.fileURL?.standardized
+            && range == other.range
+            && documentVersion == other.documentVersion
+            && DocumentPolicy.identical(exactText, other.exactText)
+    }
+
+    func toSnapshot() -> AISelectionSnapshot {
+        AISelectionSnapshot(
+            projectRootPath: projectRootPath,
+            tabID: tabID,
+            fileURL: fileURL,
+            fileName: fileName,
+            language: language,
+            range: range,
+            exactText: exactText,
+            documentVersion: documentVersion
+        )
+    }
+}
+
 // MARK: - Inline AI Chat State
 
 @MainActor
@@ -18,14 +84,37 @@ final class InlineAIChatState: ObservableObject {
     @Published var isSending: Bool = false
     @Published var focusNonce: Int = 0
     @Published private(set) var selectedLineCount: Int = 1
+    @Published private(set) var contextBannerNotice: String? = nil
 
-    var tabID: UUID?
-    var selectionRange: NSRange = NSRange(location: 0, length: 0)
-    var selectedText: String = ""
-    var fileName: String = ""
-    var language: String = ""
+    /// Hover-pill candidate selection (completely isolated from `activeSession` so hovering never mutates dialog ownership).
+    private(set) var pillTarget: InlineAISelectionIdentity?
+    /// Active dialog session identity (owns `messages` and `input`).
+    private(set) var activeSession: InlineAISelectionIdentity?
+    private(set) var currentIntent: AIRequestIntent = .ask
+
+    var displayedSelectionTarget: InlineAISelectionIdentity? {
+        switch mode {
+        case .pill: return pillTarget
+        case .dialog: return activeSession
+        case .hidden: return nil
+        }
+    }
+
+    var tabID: UUID? { displayedSelectionTarget?.tabID ?? activeSession?.tabID }
+    var selectionRange: NSRange { displayedSelectionTarget?.range ?? activeSession?.range ?? NSRange(location: 0, length: 0) }
+    var selectedText: String { displayedSelectionTarget?.exactText ?? activeSession?.exactText ?? "" }
+    var fileName: String { displayedSelectionTarget?.fileName ?? activeSession?.fileName ?? "" }
+    var language: String { displayedSelectionTarget?.language ?? activeSession?.language ?? "" }
+
+    /// Injectable hooks for deterministic offline tests.
+    var chatTransport: AIChatTransport = AIChatClient.defaultOffMainTransport
+    var configProvider: (() -> CommitMessageAIConfig?)?
+    var isChatEnabledProvider: (() -> Bool)?
 
     private var requestTask: Task<Void, Never>?
+    private var activeEndpointSignature: String?
+    private var historyBoundaryIndex: Int = 0
+    private var sessionGeneration: UInt64 = 0
     private let maxHistoryMessages = 10
 
     private static let systemPrompt = """
@@ -35,48 +124,62 @@ final class InlineAIChatState: ObservableObject {
     When suggesting a replacement for the selected code, put the complete replacement code in a single fenced Markdown code block so it can be applied directly.
     """
 
+    func showPill(target: InlineAISelectionIdentity) {
+        guard mode != .dialog else { return }
+        pillTarget = target
+        selectedLineCount = Self.lineCount(of: target.exactText)
+        mode = .pill
+    }
+
     func showPill(
         tabID: UUID,
         range: NSRange,
         selectedText: String,
         fileName: String,
-        language: String
+        language: String,
+        fileURL: URL? = nil,
+        documentVersion: UInt64 = 0,
+        projectRootPath: String = "",
+        isSensitive: Bool? = nil
     ) {
-        guard mode != .dialog else { return }
-        self.tabID = tabID
-        self.selectionRange = range
-        self.selectedText = selectedText
-        self.fileName = fileName
-        self.language = language
-        self.selectedLineCount = Self.lineCount(of: selectedText)
-        self.mode = .pill
+        showPill(target: InlineAISelectionIdentity(
+            projectRootPath: projectRootPath,
+            tabID: tabID,
+            fileURL: fileURL,
+            fileName: fileName,
+            language: language,
+            range: range,
+            exactText: selectedText,
+            documentVersion: documentVersion,
+            isSensitive: isSensitive
+        ))
     }
 
     func openDialog(
-        tabID: UUID,
-        range: NSRange,
-        selectedText: String,
-        fileName: String,
-        language: String,
+        target: InlineAISelectionIdentity,
+        intent: AIRequestIntent = .ask,
         initialPrompt: String? = nil,
         autoSend: Bool = false
     ) {
-        let isSameSelection = (self.tabID == tabID && self.selectionRange == range && self.selectedText == selectedText)
+        let isSameSelection = activeSession?.isSameSelection(as: target) == true
         if !isSameSelection {
             cancel()
+            sessionGeneration &+= 1
             messages = []
+            input = ""
+            activeEndpointSignature = nil
+            historyBoundaryIndex = 0
         }
-        self.tabID = tabID
-        self.selectionRange = range
-        self.selectedText = selectedText
-        self.fileName = fileName
-        self.language = language
-        self.selectedLineCount = Self.lineCount(of: selectedText)
-        self.mode = .dialog
+        activeSession = target
+        pillTarget = nil
+        currentIntent = intent
+        selectedLineCount = Self.lineCount(of: target.exactText)
+        contextBannerNotice = Self.bannerNotice(for: target)
+        mode = .dialog
 
         if let initialPrompt, !initialPrompt.isEmpty {
             if autoSend {
-                send(initialPrompt)
+                _ = send(initialPrompt, intent: intent)
             } else {
                 input = initialPrompt
                 focusNonce &+= 1
@@ -86,73 +189,161 @@ final class InlineAIChatState: ObservableObject {
         }
     }
 
-    func send(_ rawText: String? = nil) {
+    func openDialog(
+        tabID: UUID,
+        range: NSRange,
+        selectedText: String,
+        fileName: String,
+        language: String,
+        fileURL: URL? = nil,
+        documentVersion: UInt64 = 0,
+        projectRootPath: String = "",
+        isSensitive: Bool? = nil,
+        intent: AIRequestIntent = .ask,
+        initialPrompt: String? = nil,
+        autoSend: Bool = false
+    ) {
+        openDialog(
+            target: InlineAISelectionIdentity(
+                projectRootPath: projectRootPath,
+                tabID: tabID,
+                fileURL: fileURL,
+                fileName: fileName,
+                language: language,
+                range: range,
+                exactText: selectedText,
+                documentVersion: documentVersion,
+                isSensitive: isSensitive
+            ),
+            intent: intent,
+            initialPrompt: initialPrompt,
+            autoSend: autoSend
+        )
+    }
+
+    @discardableResult
+    func send(_ rawText: String? = nil, intent: AIRequestIntent? = nil) -> Task<Void, Never>? {
         let text = (rawText ?? input).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isSending else { return }
+        guard !text.isEmpty, !isSending, let session = activeSession else { return nil }
         if rawText == nil { input = "" }
 
-        messages.append(AIChatMessage(role: .user, text: text))
+        let turnIntent: AIRequestIntent
+        if let intent {
+            turnIntent = intent
+        } else {
+            // Follow-up messages typed manually by the user after an initial Explain turn are treated as general ask/edit turns.
+            turnIntent = (currentIntent == .explain && !messages.isEmpty) ? .ask : currentIntent
+        }
 
-        guard AIAssistantSettings.shared.chatEnabled else {
+        let chatEnabled = isChatEnabledProvider?() ?? AIAssistantSettings.shared.chatEnabled
+        guard chatEnabled else {
+            messages.append(AIChatMessage(role: .user, text: text, requestIntent: turnIntent))
             messages.append(AIChatMessage(role: .error, text: L10n("ai.chat.disabled")))
-            return
+            return nil
         }
-        guard let config = AIAssistantSettings.shared.resolvedChatConfig() else {
+        let resolvedConfig = configProvider != nil ? configProvider?() : AIAssistantSettings.shared.resolvedChatConfig()
+        guard let config = resolvedConfig else {
+            messages.append(AIChatMessage(role: .user, text: text, requestIntent: turnIntent))
             messages.append(AIChatMessage(role: .error, text: L10n("ai.chat.notConfigured")))
-            return
+            return nil
         }
 
-        let contextText = selectedText.count > AICodeText.maxContextChars
-            ? String(selectedText.prefix(AICodeText.maxContextChars))
-            : selectedText
-        let includeSnippet = !InlineCompletionEngine.isSensitive(path: fileName) && !contextText.isEmpty
+        let currentSignature = AIChatClient.endpointSignature(for: config)
+        if let previousSignature = activeEndpointSignature, previousSignature != currentSignature {
+            historyBoundaryIndex = messages.count
+        }
+        activeEndpointSignature = currentSignature
+
+        messages.append(AIChatMessage(
+            role: .user,
+            text: text,
+            requestIntent: turnIntent,
+            endpointSignature: currentSignature
+        ))
+
+        let selectionContextState: AISelectionContextState
+        let snippetToAttach: String?
+        if session.isSensitive {
+            selectionContextState = .sensitiveSuppressed
+            snippetToAttach = nil
+            contextBannerNotice = L10n("ai.chat.sensitiveContextSkipped")
+        } else if session.exactText.isEmpty {
+            selectionContextState = .notSent
+            snippetToAttach = nil
+        } else if session.isTruncated {
+            let truncated = String(session.exactText.prefix(AICodeText.maxContextChars))
+            selectionContextState = .truncated(
+                originalCharCount: session.exactText.count,
+                sentCharCount: truncated.count
+            )
+            snippetToAttach = truncated
+            contextBannerNotice = L10n("ai.chat.selectionTruncatedNoticeFormat", session.exactText.count, AICodeText.maxContextChars)
+        } else {
+            selectionContextState = .full(session.toSnapshot())
+            snippetToAttach = session.exactText
+            contextBannerNotice = nil
+        }
 
         var apiMessages: [[String: String]] = [["role": "system", "content": Self.systemPrompt]]
-        let history = messages.filter { $0.role != .error }.suffix(maxHistoryMessages)
+        // Drop any orphaned leading assistant turns after window truncation so history begins with a user turn
+        // and the selection snippet is ALWAYS attached on the 6th+ turn.
+        let history = AICodeText.trimmedHistoryMessages(
+            from: messages,
+            boundaryIndex: historyBoundaryIndex,
+            maxCount: maxHistoryMessages
+        )
+        let firstUserIndex = history.firstIndex(where: { $0.role == .user })
         for (index, message) in history.enumerated() {
             var content = message.text
-            if index == 0, message.role == .user, includeSnippet {
-                content += "\n\n[File: \(fileName) (\(language))]\nSelected code:\n```\n\(contextText)\n```"
+            if index == firstUserIndex, let snippet = snippetToAttach {
+                content += "\n\n[File: \(session.fileName) (\(session.language))]\nSelected code:\n```\n\(snippet)\n```"
             }
             apiMessages.append(["role": message.role == .user ? "user" : "assistant", "content": content])
         }
 
         isSending = true
-        requestTask = Task { [weak self] in
+        let expectedSession = session
+        let expectedGeneration = sessionGeneration
+        let transport = chatTransport
+
+        let newTask = Task { [weak self] in
             do {
-                let raw = try await AIChatClient.chatOffMain(
-                    config: config,
-                    messages: apiMessages,
-                    maxTokens: 2048,
-                    temperature: 0.2,
-                    timeout: 90
-                )
-                guard let self, !Task.isCancelled else { return }
-                let reply = raw.replacingOccurrences(
-                    of: #"<think\b[^>]*>[\s\S]*?(</think>|$)"#, with: "",
-                    options: [.regularExpression, .caseInsensitive]
-                ).trimmingCharacters(in: .whitespacesAndNewlines)
-                self.messages.append(AIChatMessage(
-                    role: reply.isEmpty ? .error : .assistant,
-                    text: reply.isEmpty ? L10n("ai.chat.emptyReply") : reply
+                let response = try await transport(config, apiMessages, 2048, 0.2, 90)
+                guard let self,
+                      !Task.isCancelled,
+                      self.sessionGeneration == expectedGeneration,
+                      self.activeSession == expectedSession else { return }
+                self.messages.append(AIChatMessage.fromResponse(
+                    response,
+                    intent: turnIntent,
+                    selectionContextState: selectionContextState,
+                    endpointSignature: currentSignature
                 ))
                 self.isSending = false
                 self.requestTask = nil
             } catch is CancellationError {
                 return
             } catch {
-                guard let self, !Task.isCancelled else { return }
-                self.messages.append(AIChatMessage(
-                    role: .error,
-                    text: L10n("ai.chat.errorFormat", error.localizedDescription)
-                ))
+                guard let self,
+                      !Task.isCancelled,
+                      self.sessionGeneration == expectedGeneration,
+                      self.activeSession == expectedSession else { return }
+                self.messages.append(AIChatMessage.fromError(error, endpointSignature: currentSignature))
                 self.isSending = false
                 self.requestTask = nil
             }
         }
+        requestTask = newTask
+        return newTask
+    }
+
+    func exportForSidebar() -> (messages: [AIChatMessage], endpointSignature: String?)? {
+        guard mode == .dialog, activeSession != nil, !messages.isEmpty else { return nil }
+        return (messages, activeEndpointSignature)
     }
 
     func cancel() {
+        sessionGeneration &+= 1
         requestTask?.cancel()
         requestTask = nil
         isSending = false
@@ -160,16 +351,30 @@ final class InlineAIChatState: ObservableObject {
 
     func dismiss() {
         cancel()
+        pillTarget = nil
+        mode = .hidden
+    }
+
+    func clearSession() {
+        cancel()
+        pillTarget = nil
+        activeSession = nil
+        messages = []
+        input = ""
+        activeEndpointSignature = nil
+        historyBoundaryIndex = 0
+        contextBannerNotice = nil
         mode = .hidden
     }
 
     func estimatedDialogHeight() -> CGFloat {
         guard mode == .dialog else { return 30 }
         let scale = max(0.85, ThemeManager.shared.aiChatFontSize / 12.5)
+        let bannerExtra: CGFloat = contextBannerNotice != nil ? 30 : 0
         if messages.isEmpty && !isSending {
-            return 98 * min(1.3, scale)
+            return (98 * min(1.3, scale)) + bannerExtra
         }
-        var approx: CGFloat = 96
+        var approx: CGFloat = 96 + bannerExtra
         let charsPerLine = max(24, Int(42 / scale))
         for msg in messages {
             let lineCount = max(1, msg.text.components(separatedBy: "\n").count)
@@ -178,6 +383,16 @@ final class InlineAIChatState: ObservableObject {
         }
         if isSending { approx += 30 }
         return min(440, max(168, approx))
+    }
+
+    private static func bannerNotice(for target: InlineAISelectionIdentity) -> String? {
+        if target.isSensitive {
+            return L10n("ai.chat.sensitiveContextSkipped")
+        }
+        if target.isTruncated {
+            return L10n("ai.chat.selectionTruncatedNoticeFormat", target.exactText.count, AICodeText.maxContextChars)
+        }
+        return nil
     }
 
     private static func lineCount(of text: String) -> Int {
@@ -194,15 +409,14 @@ final class InlineAIChatState: ObservableObject {
 struct InlineAIChatPopoverView: View {
     @ObservedObject var state: InlineAIChatState
     @ObservedObject private var themeManager = ThemeManager.shared
-    let onOpenDialog: (_ initialPrompt: String?, _ autoSend: Bool) -> Void
-    let onApplyCode: (String) -> Void
+    let onOpenDialog: (_ intent: AIRequestIntent, _ initialPrompt: String?, _ autoSend: Bool) -> Void
+    let onApplyCode: (_ code: String, _ message: AIChatMessage) -> Void
     let onMoveToSidebar: () -> Void
     let onDismiss: () -> Void
 
     @FocusState private var inputFocused: Bool
 
     private var bodyFontSize: CGFloat { themeManager.aiChatFontSize }
-    private var codeFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1) }
     private var metaFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 1.5) }
     private var codeHeaderFontSize: CGFloat { max(10, themeManager.aiChatFontSize - 2) }
 
@@ -223,19 +437,19 @@ struct InlineAIChatPopoverView: View {
     private var pillView: some View {
         HStack(spacing: 2) {
             pillButton(icon: "sparkles", title: L10n("ai.inline.ask"), accent: true) {
-                onOpenDialog(nil, false)
+                onOpenDialog(.ask, nil, false)
             }
             Rectangle()
                 .fill(Color(nsColor: ZedTheme.border).opacity(0.6))
                 .frame(width: 1, height: 12)
             pillButton(icon: nil, title: L10n("ai.inline.explain"), accent: false) {
-                onOpenDialog(L10n("ai.chat.explainPrompt"), true)
+                onOpenDialog(.explain, L10n("ai.chat.explainPrompt"), true)
             }
             Rectangle()
                 .fill(Color(nsColor: ZedTheme.border).opacity(0.6))
                 .frame(width: 1, height: 12)
             pillButton(icon: nil, title: L10n("ai.inline.edit"), accent: false) {
-                onOpenDialog(nil, false)
+                onOpenDialog(.edit, nil, false)
             }
         }
         .padding(.horizontal, 5)
@@ -304,23 +518,39 @@ struct InlineAIChatPopoverView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
 
+            if let notice = state.contextBannerNotice {
+                Divider().opacity(0.35)
+                Text(notice)
+                    .font(themeManager.aiChatSwiftUIFont(size: max(9.5, codeHeaderFontSize)))
+                    .foregroundColor(Color.orange.opacity(0.92))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+            }
+
             if !state.messages.isEmpty || state.isSending {
                 Divider().opacity(0.45)
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(state.messages) { message in
-                                messageView(message)
-                                    .id(message.id)
+                                AIChatMessageRowView(
+                                    message: message,
+                                    style: .inline,
+                                    applyButtonTitle: L10n("ai.inline.replace"),
+                                    applyButtonHelp: L10n("ai.inline.replace"),
+                                    evaluateApply: { msg, code in
+                                        AICodeText.evaluateInlineApply(message: msg, code: code)
+                                    },
+                                    onApply: { code, msg in
+                                        onApplyCode(code, msg)
+                                    }
+                                )
+                                .id(message.id)
                             }
                             if state.isSending {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text(L10n("ai.chat.thinking"))
-                                        .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
-                                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                                }
-                                .id("inline-thinking")
+                                AIChatThinkingRowView()
+                                    .id("inline-thinking")
                             }
                         }
                         .padding(10)
@@ -345,7 +575,7 @@ struct InlineAIChatPopoverView: View {
                     .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
                     .lineLimit(1...4)
                     .focused($inputFocused)
-                    .onSubmit { state.send() }
+                    .onSubmit { _ = state.send() }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(
@@ -356,7 +586,7 @@ struct InlineAIChatPopoverView: View {
                     if state.isSending {
                         state.cancel()
                     } else {
-                        state.send()
+                        _ = state.send()
                     }
                 } label: {
                     Image(systemName: state.isSending ? "stop.circle.fill" : "arrow.up.circle.fill")
@@ -383,87 +613,5 @@ struct InlineAIChatPopoverView: View {
         .onChange(of: state.focusNonce) { _, _ in
             DispatchQueue.main.async { inputFocused = true }
         }
-    }
-
-    @ViewBuilder
-    private func messageView(_ message: AIChatMessage) -> some View {
-        switch message.role {
-        case .user:
-            Text(message.text)
-                .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
-                .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                .textSelection(.enabled)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(nsColor: ZedTheme.function).opacity(0.14))
-                )
-        case .error:
-            Text(message.text)
-                .font(themeManager.aiChatSwiftUIFont(size: metaFontSize))
-                .foregroundColor(.red.opacity(0.85))
-                .textSelection(.enabled)
-        case .assistant:
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(AICodeText.segments(of: message.text)) { segment in
-                    switch segment {
-                    case .text(_, let text):
-                        Text(Self.markdown(text))
-                            .font(themeManager.aiChatSwiftUIFont(size: bodyFontSize))
-                            .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    case .code(_, let language, let code):
-                        codeBlock(language: language, code: code)
-                    }
-                }
-            }
-        }
-    }
-
-    private func codeBlock(language: String, code: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(language.isEmpty ? "code" : language)
-                    .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
-                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
-                Spacer()
-                Button(L10n("ai.chat.copy")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                }
-                Button(L10n("ai.inline.replace")) {
-                    onApplyCode(code)
-                }
-            }
-            .buttonStyle(.plain)
-            .font(themeManager.aiChatSwiftUIFont(size: codeHeaderFontSize, weight: .medium))
-            .foregroundColor(Color(nsColor: ZedTheme.function))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(themeManager.editorSwiftUIFont(size: codeFontSize))
-                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 6)
-                    .fixedSize(horizontal: true, vertical: true)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.black.opacity(0.18))
-        )
-    }
-
-    private static func markdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 }

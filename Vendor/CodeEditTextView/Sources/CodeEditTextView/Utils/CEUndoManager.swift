@@ -19,6 +19,8 @@ public class CEUndoManager: UndoManager {
     /// Represents a group of mutations that should be treated as one mutation when undoing/redoing.
     private struct UndoGroup {
         var mutations: [Mutation]
+        var selectionsBefore: [NSRange]?
+        var selectionsAfter: [NSRange]?
     }
 
     /// A single undo mutation.
@@ -88,7 +90,11 @@ public class CEUndoManager: UndoManager {
         }
         textView.textStorage.endEditing()
 
-        updateSelectionsForMutations(mutations: item.mutations.map { $0.mutation })
+        if let ranges = item.selectionsBefore {
+            textView.selectionManager.setSelectedRanges(ranges)
+        } else {
+            updateSelectionsForMutations(mutations: item.mutations.map { $0.mutation })
+        }
         textView.scrollSelectionToVisible()
 
         NotificationCenter.default.post(name: .NSUndoManagerDidUndoChange, object: self)
@@ -120,7 +126,11 @@ public class CEUndoManager: UndoManager {
         }
         textView.textStorage.endEditing()
 
-        updateSelectionsForMutations(mutations: item.mutations.map { $0.inverse })
+        if let ranges = item.selectionsAfter {
+            textView.selectionManager.setSelectedRanges(ranges)
+        } else {
+            updateSelectionsForMutations(mutations: item.mutations.map { $0.inverse })
+        }
         textView.scrollSelectionToVisible()
 
         NotificationCenter.default.post(name: .NSUndoManagerDidRedoChange, object: self)
@@ -198,6 +208,16 @@ public class CEUndoManager: UndoManager {
         isGrouping = true
         // This is a new undo group, break for it.
         shouldBreakNextGroup = true
+    }
+
+    /// In a batch, later edits shift earlier mutation coordinates. Capture the actual
+    /// carets on both sides instead of trying to infer them from intermediate ranges.
+    func endBatchEdit(before: [NSRange], after: [NSRange]) {
+        if isGrouping, !shouldBreakNextGroup, !undoStack.isEmpty, !isUndoing, !isRedoing {
+            undoStack[undoStack.count - 1].selectionsBefore = before
+            undoStack[undoStack.count - 1].selectionsAfter = after
+        }
+        endUndoGrouping()
     }
 
     /// Stops grouping all incoming mutations.

@@ -11,108 +11,23 @@ extension WorkspaceState {
     /// Hard ceiling (50 MB) preventing OOM on huge binary dumps or minified blobs.
     nonisolated static let maxEditableFileSizeBytes = 50 * 1024 * 1024
 
-    // MARK: - Binary File Detection
+    // MARK: - Binary File Detection & Text Decoding
 
     nonisolated static func isLikelyBinaryData(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
-        // Only treat UTF-16 BOM as text if byte count is even, decodes cleanly as UTF-16,
-        // and does not contain excessive control/NUL characters (prevents MP3/binary false negatives).
-        if let utf16Info = detectValidUTF16WithBOM(data) {
-            _ = utf16Info
-            return false
-        }
-        let sampleLen = min(data.count, 8192)
-        var suspiciousControlCount = 0
-        for offset in 0..<sampleLen {
-            let byte = data[data.index(data.startIndex, offsetBy: offset)]
-            if byte == 0x00 {
-                return true
-            }
-            if byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D && byte != 0x0C && byte != 0x1B {
-                suspiciousControlCount += 1
-            }
-        }
-        return sampleLen >= 16 && Double(suspiciousControlCount) / Double(sampleLen) > 0.30
-    }
-
-    private nonisolated static func detectValidUTF16WithBOM(_ data: Data) -> (text: String, encoding: String.Encoding)? {
-        guard data.count >= 2, data.count % 2 == 0 else { return nil }
-        let b0 = data[data.startIndex]
-        let b1 = data[data.index(after: data.startIndex)]
-        let encoding: String.Encoding
-        if b0 == 0xFF && b1 == 0xFE {
-            encoding = .utf16LittleEndian
-        } else if b0 == 0xFE && b1 == 0xFF {
-            encoding = .utf16BigEndian
-        } else {
-            return nil
-        }
-        // Decode with UTF-16 (which strips the BOM automatically when using .utf16, or drop 2-byte BOM for explicit endianness)
-        let payload = data.dropFirst(2)
-        guard let decoded = String(data: payload, encoding: encoding) else { return nil }
-        let sampleScalars = decoded.unicodeScalars.prefix(4096)
-        var total = 0
-        var suspicious = 0
-        for scalar in sampleScalars {
-            total += 1
-            let v = scalar.value
-            if v == 0 {
-                return nil
-            }
-            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D && v != 0x0C {
-                suspicious += 1
-            }
-        }
-        if total >= 8 && Double(suspicious) / Double(total) > 0.15 {
-            return nil
-        }
-        return (decoded, encoding)
+        SafeTextFileIO.isLikelyBinaryData(data)
     }
 
     nonisolated static func decodeTextFileWithEncoding(_ data: Data) -> (text: String, encoding: String.Encoding)? {
-        if data.isEmpty {
-            return ("", .utf8)
-        }
-        if let utf16 = detectValidUTF16WithBOM(data) {
-            return utf16
-        }
-        guard !isLikelyBinaryData(data) else { return nil }
-        // Older macOS Foundation versions keep U+FEFF when decoding UTF-8 BOM, while callers track hadUTF8BOM separately.
-        if data.starts(with: SafeTextFileIO.utf8BOM),
-           let utf8 = String(data: data.dropFirst(SafeTextFileIO.utf8BOM.count), encoding: .utf8) {
-            return (utf8, .utf8)
-        }
-        if let utf8 = String(data: data, encoding: .utf8) {
-            return (utf8, .utf8)
-        }
-        if let latin1 = String(data: data, encoding: .isoLatin1) {
-            return (latin1, .isoLatin1)
-        }
-        return nil
+        SafeTextFileIO.decode(data, mode: .allowLatin1Fallback).map { ($0.text, $0.encoding) }
     }
 
     /// Strict text decoder for automated batch replacement (no blind ISO-Latin-1 fallback).
     nonisolated static func decodeTextFileStrict(_ data: Data) -> (text: String, encoding: String.Encoding)? {
-        if data.isEmpty {
-            return ("", .utf8)
-        }
-        if let utf16 = detectValidUTF16WithBOM(data) {
-            return utf16
-        }
-        guard !isLikelyBinaryData(data) else { return nil }
-        // Older macOS Foundation versions keep U+FEFF when decoding UTF-8 BOM, while callers track hadUTF8BOM separately.
-        if data.starts(with: SafeTextFileIO.utf8BOM),
-           let utf8 = String(data: data.dropFirst(SafeTextFileIO.utf8BOM.count), encoding: .utf8) {
-            return (utf8, .utf8)
-        }
-        if let utf8 = String(data: data, encoding: .utf8) {
-            return (utf8, .utf8)
-        }
-        return nil
+        SafeTextFileIO.decode(data, mode: .strict).map { ($0.text, $0.encoding) }
     }
 
     nonisolated static func decodeTextFile(_ data: Data) -> String? {
-        decodeTextFileWithEncoding(data)?.text
+        SafeTextFileIO.decode(data, mode: .allowLatin1Fallback)?.text
     }
 
     nonisolated static func encodeText(_ text: String, encoding: String.Encoding) -> Data? {
@@ -262,7 +177,6 @@ extension WorkspaceState {
 
     func checkDiskStateBeforeWrite(
         at url: URL,
-        baselineSnapshot: FileDiskSnapshot?,
         baselineHash: Data?,
         baselineText: String,
         encoding: String.Encoding,
@@ -380,6 +294,64 @@ extension WorkspaceState {
             return
         }
 
+        // Route oversized files (> DocumentPolicy.byteLimit) directly to the sparse streaming read-only viewer
+        // so opening huge logs/text files never allocates a full-file buffer or blocks editing/highlighting.
+        if let diskSnapshot = FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath()),
+           let fileSize = diskSnapshot.fileSize,
+           fileSize > Int64(DocumentPolicy.byteLimit) {
+            let startTime = DispatchTime.now().uptimeNanoseconds
+            let root = rootURL
+            openTasks[targetURL] = Task {
+                let verifiedSnapshot = await Task.detached(priority: .userInitiated) {
+                    FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath())
+                }.value
+                guard !Task.isCancelled else { return }
+                openTasks[targetURL] = nil
+                guard rootURL == root,
+                      let verifiedSnapshot,
+                      let verifiedSize = verifiedSnapshot.fileSize,
+                      !openTabs.contains(where: { $0.url == targetURL }) else { return }
+                var tab = EditorTab(
+                    id: UUID(),
+                    url: targetURL,
+                    title: targetURL.lastPathComponent,
+                    content: "",
+                    savedContent: "",
+                    language: CodeLanguage.detect(from: targetURL, content: ""),
+                    encoding: .utf8,
+                    lineEnding: .lineFeed,
+                    indentStyle: .spaces(4),
+                    pendingJumpLine: line,
+                    pendingJumpColumn: column,
+                    savedDiskSnapshot: verifiedSnapshot,
+                    isLargeFileMode: true,
+                    isStreamingReadOnly: true,
+                    streamingFileSizeBytes: verifiedSize
+                )
+                tab.isReadOnlyOnDisk = true
+                let focus = lastOpenRequest == targetURL && focusedTabID == leavingTabID
+                let position = closed?.index ?? openTabs.count
+                let index = tab.isPinned ? min(position, pinnedCount) : max(position, pinnedCount)
+                openTabs.insert(tab, at: min(index, openTabs.count))
+                if focus {
+                    if resolvedPane == .secondary && isSplitEditorActive {
+                        secondaryTabID = tab.id
+                        focusedEditorPane = .secondary
+                    } else {
+                        activeTabID = tab.id
+                        focusedEditorPane = .primary
+                    }
+                    refreshActiveDocumentSymbols()
+                }
+                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
+                let formatted = ByteCountFormatter.string(fromByteCount: verifiedSize, countStyle: .file)
+                statusMessage = L10n("largeFile.readOnly.openedStatusFormat", targetURL.lastPathComponent, formatted)
+                PerformanceBenchmark.markFileOpened(fileName: targetURL.lastPathComponent, byteCount: Int(clamping: verifiedSize), durationMs: elapsedMs)
+                persistCurrentProjectSession()
+            }
+            return
+        }
+
         if !Self.isWithinEditableFileSizeLimit(targetURL) {
             guard let fileSize = FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath())?.fileSize,
                   fileSize > Self.maxEditableFileSizeBytes else {
@@ -435,6 +407,7 @@ extension WorkspaceState {
             }
             syncFindStateAfterTabOrFocusChange()
             updateRenderLatency(elapsedMs)
+            PerformanceBenchmark.markFileOpened(fileName: targetURL.lastPathComponent, byteCount: payload.text.utf8.count, durationMs: elapsedMs)
             statusMessage = L10n("status.openedFileFormat", targetURL.lastPathComponent, elapsedMs)
             refreshTasksForCurrentContext()
             connectTabToLSP(tab)
@@ -783,11 +756,13 @@ extension WorkspaceState {
             projectSessions[key] = snapshot
         }
         explorerSelection = Set(explorerSelection.map { $0.relocated(from: oldURL, to: newURL) })
+        relocateFileTags(from: oldURL, to: newURL, isDirectory: isDirectory)
         persistCurrentProjectSession()
     }
 
     func closeOpenTabsForDeletedItem(at deletedURL: URL, isDirectory: Bool) {
         let deletedPath = deletedURL.standardized.path
+        removeFileTags(at: deletedURL, isDirectory: isDirectory)
 
         var diagChanged = false
         for diagPath in Array(diagnosticsByFile.keys) {
@@ -1128,6 +1103,99 @@ extension WorkspaceState {
                              projectSettings: settings)
     }
 
+    private enum SaveConflictFlag {
+        case deleted
+        case conflict
+    }
+
+    private struct PreparedDiskWriteResult {
+        let cleanedText: String
+        let savedMeta: FileDiskSnapshot?
+        let savedHash: Data
+        let elapsedMs: Double
+    }
+
+    /// Shared external-conflict & deletion guard used by both foreground and background saves.
+    private func resolveExternalConflictBeforeSave(
+        for tab: EditorTab,
+        at url: URL,
+        silent: Bool,
+        onMarkFlag: (SaveConflictFlag) -> Void
+    ) -> Bool {
+        let diskCheck = checkDiskStateBeforeWrite(
+            at: url,
+            baselineHash: tab.savedDiskContentHash,
+            baselineText: tab.savedContent,
+            encoding: tab.encoding,
+            hasExternalConflict: tab.hasExternalConflict,
+            isDeletedOnDisk: tab.isDeletedOnDisk
+        )
+        switch diskCheck {
+        case .ok:
+            return true
+        case .deleted:
+            onMarkFlag(.deleted)
+            if silent {
+                statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+                return false
+            }
+            guard promptExternalConflictOverwrite(title: tab.title, isDeleted: true) else {
+                statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
+                return false
+            }
+            return true
+        case .conflict:
+            onMarkFlag(.conflict)
+            if silent {
+                statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                return false
+            }
+            guard promptExternalConflictOverwrite(title: tab.title, isDeleted: false) else {
+                statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                return false
+            }
+            return true
+        case .unreadable(let errMsg):
+            statusMessage = L10n("status.saveFailedFormat", errMsg)
+            return false
+        }
+    }
+
+    /// Shared clean/encode/TOCTOU-check/write step for foreground and background saves.
+    private func encodeAndWritePreparedTab(
+        _ tab: inout EditorTab,
+        at url: URL,
+        newDocument: Bool,
+        project: URL? = nil,
+        expectedPreWriteSnapshot: FileDiskSnapshot?
+    ) -> PreparedDiskWriteResult? {
+        let cleaned = preparedContent(&tab, at: url, newDocument: newDocument, project: project)
+        guard let encoded = SafeTextFileIO.encodePreservingBOM(cleaned, encoding: tab.encoding, hadUTF8BOM: tab.hadUTF8BOM) else {
+            statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+            return nil
+        }
+        do {
+            let startTime = DispatchTime.now().uptimeNanoseconds
+            guard expectedPreWriteSnapshot == FileDiskSnapshot.capture(at: url.resolvingSymlinksInPath()) else {
+                statusMessage = L10n("status.externalFileChangedFormat", tab.title)
+                return nil
+            }
+            try SafeTextFileIO.writeDocument(encoded, to: url)
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
+            let savedMeta = FileDiskSnapshot.capture(at: url)
+            let savedHash = Self.sha256Digest(of: encoded)
+            return PreparedDiskWriteResult(
+                cleanedText: cleaned,
+                savedMeta: savedMeta,
+                savedHash: savedHash,
+                elapsedMs: elapsedMs
+            )
+        } catch {
+            statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
+            return nil
+        }
+    }
+
     @discardableResult
     private func saveTab(at idx: Int, silent: Bool = false, destination: URL? = nil) -> Bool {
         guard !isTornDown, openTabs.indices.contains(idx) else { return false }
@@ -1172,42 +1240,13 @@ extension WorkspaceState {
             tab.language = CodeLanguage.detect(from: targetURL, content: tab.content)
         }
         if !wasNewFile {
-            let diskCheck = checkDiskStateBeforeWrite(
-                at: targetURL,
-                baselineSnapshot: tab.savedDiskSnapshot,
-                baselineHash: tab.savedDiskContentHash,
-                baselineText: tab.savedContent,
-                encoding: tab.encoding,
-                hasExternalConflict: tab.hasExternalConflict,
-                isDeletedOnDisk: tab.isDeletedOnDisk
-            )
-            switch diskCheck {
-            case .ok:
-                break
-            case .deleted:
-                openTabs[idx].isDeletedOnDisk = true
-                if silent {
-                    statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
-                    return false
+            let canProceed = resolveExternalConflictBeforeSave(for: tab, at: targetURL, silent: silent) { flag in
+                switch flag {
+                case .deleted: openTabs[idx].isDeletedOnDisk = true
+                case .conflict: openTabs[idx].hasExternalConflict = true
                 }
-                guard promptExternalConflictOverwrite(title: tab.title, isDeleted: true) else {
-                    statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
-                    return false
-                }
-            case .conflict:
-                openTabs[idx].hasExternalConflict = true
-                if silent {
-                    statusMessage = L10n("status.externalFileChangedFormat", tab.title)
-                    return false
-                }
-                guard promptExternalConflictOverwrite(title: tab.title, isDeleted: false) else {
-                    statusMessage = L10n("status.externalFileChangedFormat", tab.title)
-                    return false
-                }
-            case .unreadable(let errMsg):
-                statusMessage = L10n("status.saveFailedFormat", errMsg)
-                return false
             }
+            guard canProceed else { return false }
         }
 
         guard targetBeforePrompt == FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath()),
@@ -1217,78 +1256,71 @@ extension WorkspaceState {
             return false
         }
         if wasNewFile && oldURL != nil { configureEditor(&tab) }
-        let cleaned = preparedContent(&tab, at: targetURL, newDocument: oldURL == nil)
-        guard let encoded = SafeTextFileIO.encodePreservingBOM(cleaned, encoding: tab.encoding, hadUTF8BOM: tab.hadUTF8BOM) else {
-            statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+        guard let writeResult = encodeAndWritePreparedTab(
+            &tab,
+            at: targetURL,
+            newDocument: oldURL == nil,
+            expectedPreWriteSnapshot: targetBeforePrompt
+        ) else {
             return false
         }
-        do {
-            let startTime = DispatchTime.now().uptimeNanoseconds
-            guard targetBeforePrompt == FileDiskSnapshot.capture(at: targetURL.resolvingSymlinksInPath()) else {
-                statusMessage = L10n("status.externalFileChangedFormat", tab.title)
-                return false
+        let cleaned = writeResult.cleanedText
+        let savedMeta = writeResult.savedMeta
+        let savedHash = writeResult.savedHash
+        let elapsedMs = writeResult.elapsedMs
+        if !DocumentPolicy.identical(cleaned, tab.content) {
+            let mounted = [EditorPane.primary, .secondary].contains { pane in
+                handlers(for: pane)?.applySaveCleanup?(tab.id, cleaned) == true
             }
-            try SafeTextFileIO.writeDocument(encoded, to: targetURL)
-            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000.0
-            let savedMeta = FileDiskSnapshot.capture(at: targetURL)
-            let savedHash = Self.sha256Digest(of: encoded)
-            if !DocumentPolicy.identical(cleaned, tab.content) {
-                let mounted = [EditorPane.primary, .secondary].contains { pane in
-                    handlers(for: pane)?.applySaveCleanup?(tab.id, cleaned) == true
-                }
-                if !mounted { tab.externalReloadRevision += 1 }
-                cancelAutoSave(for: tab.id)
-                syncMarkdownPreviewIfOpen(forSourceURL: targetURL, content: cleaned)
-            }
-            let changedOnDisk = tab.savedDiskContentHash != savedHash
-            if !wasNewFile, changedOnDisk, !tab.hasRecordedEdit {
-                fileHistory?.capture(tab.savedContent, for: targetURL)
-            }
-            if !silent, changedOnDisk || tab.pendingSavedHistory {
-                fileHistory?.capture(cleaned, for: targetURL)
-            }
-            let pending = silent && (changedOnDisk || tab.pendingSavedHistory)
-            tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
-            tab.pendingSavedHistory = pending
-            openTabs[idx] = tab
-            if tab.id == focusedTabID && findState.isFindBarVisible { recomputeFindMatches() }
-            statusMessage = silent
-                ? L10n("status.autoSavedFileFormat", tab.title)
-                : L10n("status.savedFileFormat", tab.title, elapsedMs)
+            if !mounted { tab.externalReloadRevision += 1 }
+            cancelAutoSave(for: tab.id)
+            syncMarkdownPreviewIfOpen(forSourceURL: targetURL, content: cleaned)
+        }
+        let changedOnDisk = tab.savedDiskContentHash != savedHash
+        if !wasNewFile, changedOnDisk, !tab.hasRecordedEdit {
+            fileHistory?.capture(tab.savedContent, for: targetURL)
+        }
+        if !silent, changedOnDisk || tab.pendingSavedHistory {
+            fileHistory?.capture(cleaned, for: targetURL)
+        }
+        let pending = silent && (changedOnDisk || tab.pendingSavedHistory)
+        tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
+        tab.pendingSavedHistory = pending
+        openTabs[idx] = tab
+        if tab.id == focusedTabID && findState.isFindBarVisible { recomputeFindMatches() }
+        statusMessage = silent
+            ? L10n("status.autoSavedFileFormat", tab.title)
+            : L10n("status.savedFileFormat", tab.title, elapsedMs)
+        if wasNewFile {
+            relocatePreview(from: oldURL?.path ?? tab.id.uuidString, to: targetURL)
+            persistCurrentProjectSession()
+            refreshTasksForCurrentContext()
+            refreshActiveDocumentSymbols()
+        }
+        if isProductionDefaults {
             if wasNewFile {
-                relocatePreview(from: oldURL?.path ?? tab.id.uuidString, to: targetURL)
-                persistCurrentProjectSession()
-                refreshTasksForCurrentContext()
-                refreshActiveDocumentSymbols()
-            }
-            if isProductionDefaults {
-                if wasNewFile {
-                    if let oldURL {
-                        LSPManager.shared.notifyDocumentClosed(url: oldURL, language: oldLanguage, workspaceRoot: rootURL, ownerID: tab.id)
-                    }
-                    connectTabToLSP(tab)
-                } else if !tab.isLargeFileMode {
-                    LSPManager.shared.recordOwnerBufferContent(url: targetURL, ownerID: tab.id, content: tab.content)
-                    LSPManager.shared.notifyDocumentSaved(
-                        url: targetURL,
-                        language: tab.language,
-                        content: tab.content,
-                        workspaceRoot: rootURL
-                    )
+                if let oldURL {
+                    LSPManager.shared.notifyDocumentClosed(url: oldURL, language: oldLanguage, workspaceRoot: rootURL, ownerID: tab.id)
                 }
+                connectTabToLSP(tab)
+            } else if !tab.isLargeFileMode {
+                LSPManager.shared.recordOwnerBufferContent(url: targetURL, ownerID: tab.id, content: tab.content)
+                LSPManager.shared.notifyDocumentSaved(
+                    url: targetURL,
+                    language: tab.language,
+                    content: tab.content,
+                    workspaceRoot: rootURL
+                )
             }
-            if wasNewFile && hasWorkspaceOpen {
-                reloadWorkspace(ensuringExpanded: [targetURL.deletingLastPathComponent()])
-            } else {
-                // Fast path: overwriting an existing file only needs Git status refresh,
-                // not a full 8,000-file index and FileItem tree rebuild.
-                refreshGitMetadata()
-            }
-            return true
-        } catch {
-            statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
-            return false
         }
+        if wasNewFile && hasWorkspaceOpen {
+            reloadWorkspace(ensuringExpanded: [targetURL.deletingLastPathComponent()])
+        } else {
+            // Fast path: overwriting an existing file only needs Git status refresh,
+            // not a full 8,000-file index and FileItem tree rebuild.
+            refreshGitMetadata()
+        }
+        return true
     }
 
     func dirtyTabCountAcrossAllSessions() -> Int {
@@ -1333,64 +1365,34 @@ extension WorkspaceState {
                 guard let url = tab.url else { return false }
                 let before = FileDiskSnapshot.capture(at: url.resolvingSymlinksInPath())
                 if !wasNewFile {
-                    let diskCheck = checkDiskStateBeforeWrite(
-                        at: url,
-                        baselineSnapshot: tab.savedDiskSnapshot,
-                        baselineHash: tab.savedDiskContentHash,
-                        baselineText: tab.savedContent,
-                        encoding: tab.encoding,
-                        hasExternalConflict: tab.hasExternalConflict,
-                        isDeletedOnDisk: tab.isDeletedOnDisk
-                    )
-                    switch diskCheck {
-                    case .ok:
-                        break
-                    case .deleted:
-                        tab.isDeletedOnDisk = true
+                    let canProceed = resolveExternalConflictBeforeSave(for: tab, at: url, silent: false) { flag in
+                        switch flag {
+                        case .deleted: tab.isDeletedOnDisk = true
+                        case .conflict: tab.hasExternalConflict = true
+                        }
                         snapshot.openTabs[idx] = tab
                         projectSessions[sessionKey] = snapshot
-                        guard promptExternalConflictOverwrite(title: tab.title, isDeleted: true) else {
-                            statusMessage = L10n("status.externalFileDeletedFormat", tab.title)
-                            return false
-                        }
-                    case .conflict:
-                        tab.hasExternalConflict = true
-                        snapshot.openTabs[idx] = tab
-                        projectSessions[sessionKey] = snapshot
-                        guard promptExternalConflictOverwrite(title: tab.title, isDeleted: false) else {
-                            statusMessage = L10n("status.externalFileChangedFormat", tab.title)
-                            return false
-                        }
-                    case .unreadable(let errMsg):
-                        statusMessage = L10n("status.saveFailedFormat", errMsg)
-                        return false
                     }
+                    guard canProceed else { return false }
                 }
-                let cleaned = preparedContent(&tab, at: url, newDocument: wasNewFile, project: URL(fileURLWithPath: sessionKey))
-                guard let encoded = SafeTextFileIO.encodePreservingBOM(cleaned, encoding: tab.encoding, hadUTF8BOM: tab.hadUTF8BOM) else {
-                    statusMessage = L10n("status.encodingFailedFormat", tab.encoding.flashDisplayName)
+                guard let writeResult = encodeAndWritePreparedTab(
+                    &tab,
+                    at: url,
+                    newDocument: wasNewFile,
+                    project: URL(fileURLWithPath: sessionKey),
+                    expectedPreWriteSnapshot: before
+                ) else {
                     return false
                 }
-                do {
-                    guard before == FileDiskSnapshot.capture(at: url.resolvingSymlinksInPath()) else {
-                        statusMessage = L10n("status.externalFileChangedFormat", tab.title)
-                        return false
-                    }
-                    try SafeTextFileIO.writeDocument(encoded, to: url)
-                    let savedMeta = FileDiskSnapshot.capture(at: url)
-                    let savedHash = Self.sha256Digest(of: encoded)
-                    if !DocumentPolicy.identical(cleaned, tab.content) { tab.externalReloadRevision += 1 }
-                    if !wasNewFile, !tab.hasRecordedEdit { fileHistory?.capture(tab.savedContent, for: url) }
-                    fileHistory?.capture(cleaned, for: url)
-                    tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: savedMeta, diskContentHash: savedHash)
-                    snapshot.openTabs[idx] = tab
-                    recovery.clear(tab.id)
-                    // Persist each saved background tab immediately so later cancel/failure does not lose URLs.
-                    projectSessions[sessionKey] = snapshot
-                } catch {
-                    statusMessage = L10n("status.saveFailedFormat", error.localizedDescription)
-                    return false
-                }
+                let cleaned = writeResult.cleanedText
+                if !DocumentPolicy.identical(cleaned, tab.content) { tab.externalReloadRevision += 1 }
+                if !wasNewFile, !tab.hasRecordedEdit { fileHistory?.capture(tab.savedContent, for: url) }
+                fileHistory?.capture(cleaned, for: url)
+                tab.replaceBufferAndMarkSaved(cleaned, diskSnapshot: writeResult.savedMeta, diskContentHash: writeResult.savedHash)
+                snapshot.openTabs[idx] = tab
+                recovery.clear(tab.id)
+                // Persist each saved background tab immediately so later cancel/failure does not lose URLs.
+                projectSessions[sessionKey] = snapshot
             }
             projectSessions[sessionKey] = snapshot
         }

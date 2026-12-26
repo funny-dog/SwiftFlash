@@ -49,102 +49,51 @@ enum ToolchainEnvironment {
 
 struct IncrementalLineDecoder: Sendable {
     private var pendingBytes = Data()
-    private var pendingLine = ""
 
     /// Decodes an arbitrary chunk of bytes without dropping split multi-byte UTF-8
-    /// sequences or splitting lines mid-way.
+    /// sequences or merging CRLF lines across Swift extended grapheme clusters.
     mutating func append(_ chunk: Data) -> [String] {
         guard !chunk.isEmpty else { return [] }
-        pendingBytes.append(chunk)
 
-        let completeCount = Self.validUTF8PrefixLength(in: pendingBytes)
-        guard completeCount > 0 else { return [] }
+        var emitted: [String] = []
+        var segmentStart = chunk.startIndex
 
-        let decodable = pendingBytes.prefix(completeCount)
-        pendingBytes.removeFirst(completeCount)
+        while segmentStart < chunk.endIndex,
+              let lfIndex = chunk[segmentStart...].firstIndex(of: 0x0A) {
+            if pendingBytes.isEmpty {
+                if let line = Self.decodeLine(chunk[segmentStart..<lfIndex]) {
+                    emitted.append(line)
+                }
+            } else {
+                pendingBytes.append(contentsOf: chunk[segmentStart..<lfIndex])
+                if let line = Self.decodeLine(pendingBytes) {
+                    emitted.append(line)
+                }
+                pendingBytes.removeAll(keepingCapacity: true)
+            }
+            segmentStart = chunk.index(after: lfIndex)
+        }
 
-        let text = String(decoding: decodable, as: UTF8.self)
-        return consumeText(text)
+        if segmentStart < chunk.endIndex {
+            pendingBytes.append(contentsOf: chunk[segmentStart..<chunk.endIndex])
+        }
+
+        return emitted
     }
 
     /// Flushes any trailing bytes and unterminated line at EOF.
     mutating func flush() -> [String] {
-        var result: [String] = []
-        if !pendingBytes.isEmpty {
-            let text = String(decoding: pendingBytes, as: UTF8.self)
-            pendingBytes.removeAll(keepingCapacity: false)
-            result.append(contentsOf: consumeText(text))
-        }
-        if !pendingLine.isEmpty {
-            let finalLine = stripTrailingCR(pendingLine)
-            pendingLine.removeAll(keepingCapacity: false)
-            if !finalLine.isEmpty {
-                result.append(finalLine)
-            }
-        }
-        return result
+        guard !pendingBytes.isEmpty else { return [] }
+        let line = Self.decodeLine(pendingBytes)
+        pendingBytes.removeAll(keepingCapacity: false)
+        return line.map { [$0] } ?? []
     }
 
-    private mutating func consumeText(_ text: String) -> [String] {
-        var emitted: [String] = []
-        var segmentStart = text.startIndex
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            if text[idx] == "\n" {
-                pendingLine.append(contentsOf: text[segmentStart..<idx])
-                let finished = stripTrailingCR(pendingLine)
-                pendingLine.removeAll(keepingCapacity: true)
-                if !finished.isEmpty {
-                    emitted.append(finished)
-                }
-                idx = text.index(after: idx)
-                segmentStart = idx
-            } else {
-                idx = text.index(after: idx)
-            }
-        }
-        if segmentStart < text.endIndex {
-            pendingLine.append(contentsOf: text[segmentStart..<text.endIndex])
-        }
-        return emitted
-    }
-
-    private func stripTrailingCR(_ line: String) -> String {
-        line.hasSuffix("\r") ? String(line.dropLast()) : line
-    }
-
-    /// Returns the number of leading bytes that form complete UTF-8 sequences
-    /// (excluding up to 3 trailing bytes of an incomplete multi-byte character).
-    private static func validUTF8PrefixLength(in data: Data) -> Int {
-        let count = data.count
-        guard count > 0 else { return 0 }
-
-        // Walk back at most 3 bytes to check for an incomplete UTF-8 sequence at the tail.
-        let maxLookback = min(3, count)
-        for back in 1...maxLookback {
-            let pos = count - back
-            let byte = data[data.index(data.startIndex, offsetBy: pos)]
-            if byte & 0x80 == 0 {
-                // ASCII byte: everything up to the end is complete (or malformed continuation bytes we let UTF8 decoder replace).
-                return count
-            }
-            if byte & 0xC0 != 0x80 {
-                // Found a UTF-8 leading byte; check expected sequence length.
-                let expectedLength: Int
-                if byte & 0xE0 == 0xC0 {
-                    expectedLength = 2
-                } else if byte & 0xF0 == 0xE0 {
-                    expectedLength = 3
-                } else if byte & 0xF8 == 0xF0 {
-                    expectedLength = 4
-                } else {
-                    // Invalid leading byte; let String(decoding:as:UTF8.self) emit U+FFFD immediately.
-                    return count
-                }
-                return back < expectedLength ? pos : count
-            }
-        }
-        return count
+    private static func decodeLine(_ bytes: Data) -> String? {
+        guard !bytes.isEmpty else { return nil }
+        let trimmed = bytes.last == 0x0D ? bytes.dropLast() : bytes
+        guard !trimmed.isEmpty else { return nil }
+        return String(decoding: trimmed, as: UTF8.self)
     }
 }
 

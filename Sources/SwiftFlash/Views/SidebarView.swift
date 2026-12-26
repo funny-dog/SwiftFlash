@@ -59,11 +59,45 @@ struct SidebarView: View {
         )
     }
 
-    private var visibleItems: [FileItem] {
-        func flatten(_ items: [FileItem]) -> [FileItem] {
-            items.flatMap { [$0] + ($0.isExpanded ? flatten($0.children ?? []) : []) }
+    private var activeTagFilterVisiblePaths: Set<String>? {
+        guard case .color(let color) = workspace.fileTagFilter else { return nil }
+        return workspace.fileTags.visiblePaths(matching: color)
+    }
+
+    private func isItemVisible(_ item: FileItem, visibleColorPaths: Set<String>?, parentMatchedColor: Bool) -> Bool {
+        switch workspace.fileTagFilter {
+        case .all:
+            return true
+        case .color:
+            guard let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else { return false }
+            return parentMatchedColor || (visibleColorPaths?.contains(rel) == true)
+        case .untagged:
+            guard let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else { return true }
+            return workspace.fileTags.tags[rel] == nil
         }
-        return flatten(workspace.rootItems)
+    }
+
+    private var visibleItems: [FileItem] {
+        let visibleColorPaths = activeTagFilterVisiblePaths
+        let filterColor: FileTagColor? = {
+            if case .color(let c) = workspace.fileTagFilter { return c }
+            return nil
+        }()
+        func flatten(_ items: [FileItem], parentMatchedColor: Bool) -> [FileItem] {
+            items.flatMap { item -> [FileItem] in
+                guard isItemVisible(item, visibleColorPaths: visibleColorPaths, parentMatchedColor: parentMatchedColor) else {
+                    return []
+                }
+                let selfMatchedColor: Bool = {
+                    guard let filterColor, let rel = workspace.normalizedWorkspaceRelativePath(for: item.url) else {
+                        return false
+                    }
+                    return parentMatchedColor || workspace.fileTags.tags[rel] == filterColor
+                }()
+                return [item] + (item.isExpanded ? flatten(item.children ?? [], parentMatchedColor: selfMatchedColor) : [])
+            }
+        }
+        return flatten(workspace.rootItems, parentMatchedColor: false)
     }
 
     private func select(_ item: FileItem, extending: Bool, toggling: Bool = false) {
@@ -171,6 +205,7 @@ struct SidebarView: View {
         let currentPath = activeFilePath
         let secondaryPath = inactiveSplitFilePath
         let selectedPaths = selectedFilePaths
+        let gitStatusMap = FileTreeGitStatusKind.buildStatusMap(from: workspace.gitChanges)
         let actions = treeActions
         let isFloating = themeManager.windowLayoutStyle == .floatingIslands
         return VStack(spacing: 0) {
@@ -188,6 +223,8 @@ struct SidebarView: View {
                 Spacer()
 
                 if workspace.hasWorkspaceOpen {
+                    FileTagFilterToolbarButton(workspace: workspace)
+
                     ChromeGhostIconButton(
                         icon: "doc.badge.plus",
                         iconSize: ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.15, minimum: 13),
@@ -233,6 +270,17 @@ struct SidebarView: View {
                 ChromeHairline()
             }
 
+            if workspace.hasWorkspaceOpen, workspace.fileTagFilter.isActive {
+                FileTagActiveFilterBanner(workspace: workspace, uiFontSize: themeManager.uiCompactFontSize)
+                if themeManager.windowLayoutStyle == .floatingIslands {
+                    Rectangle()
+                        .fill(Color(nsColor: IslandGlassPalette.hairlineSeparator))
+                        .frame(height: 1)
+                } else {
+                    ChromeHairline()
+                }
+            }
+
             if !workspace.hasWorkspaceOpen {
                 VStack(spacing: 10) {
                     Spacer()
@@ -276,23 +324,52 @@ struct SidebarView: View {
                                 .id("inline-edit-\(edit.id.uuidString)")
                             }
 
+                            let visibleColorPaths = activeTagFilterVisiblePaths
+                            let rootHasNoTagMatches: Bool = {
+                                guard case .color = workspace.fileTagFilter else { return false }
+                                return workspace.rootItems.allSatisfy {
+                                    !isItemVisible($0, visibleColorPaths: visibleColorPaths, parentMatchedColor: false)
+                                }
+                            }()
+                            if rootHasNoTagMatches {
+                                VStack(spacing: 6) {
+                                    Text(L10n("fileTag.filter.empty"))
+                                        .font(themeManager.uiSwiftUIFont(size: themeManager.uiCompactFontSize))
+                                        .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                                    Button(L10n("fileTag.filter.clear")) {
+                                        workspace.setFileTagFilter(.all)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(themeManager.uiSwiftUIFont(size: themeManager.uiCompactFontSize, weight: .medium))
+                                    .foregroundColor(Color(nsColor: ZedTheme.function))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 20)
+                            }
                             ForEach(workspace.rootItems) { item in
-                                FileTreeNodeView(
-                                    item: item,
-                                    activeFilePath: currentPath,
-                                    inactiveSplitFilePath: secondaryPath,
-                                    selectedPaths: selectedPaths,
-                                    inlineEdit: workspace.explorerInlineEdit,
-                                    pendingPermanentDelete: workspace.explorerPendingPermanentDelete,
-                                    treeFocused: treeFocused,
-                                    gitIgnoredPaths: workspace.gitIgnoredPaths,
-                                    parentIgnored: false,
-                                    uiFontSize: themeManager.uiFontSize,
-                                    uiFontFamily: themeManager.uiFontFamily,
-                                    themeCacheKey: themeManager.activeThemeCacheKey,
-                                    depth: 0,
-                                    actions: actions
-                                )
+                                if isItemVisible(item, visibleColorPaths: visibleColorPaths, parentMatchedColor: false) {
+                                    FileTreeNodeView(
+                                        item: item,
+                                        activeFilePath: currentPath,
+                                        inactiveSplitFilePath: secondaryPath,
+                                        selectedPaths: selectedPaths,
+                                        inlineEdit: workspace.explorerInlineEdit,
+                                        pendingPermanentDelete: workspace.explorerPendingPermanentDelete,
+                                        treeFocused: treeFocused,
+                                        gitIgnoredPaths: workspace.gitIgnoredPaths,
+                                        gitStatusByCanonicalPath: gitStatusMap,
+                                        parentIgnored: false,
+                                        fileTags: workspace.fileTags,
+                                        fileTagFilter: workspace.fileTagFilter,
+                                        visibleColorTagPaths: visibleColorPaths,
+                                        parentMatchedColorTag: false,
+                                        uiFontSize: themeManager.uiFontSize,
+                                        uiFontFamily: themeManager.uiFontFamily,
+                                        themeCacheKey: themeManager.activeThemeCacheKey,
+                                        depth: 0,
+                                        actions: actions
+                                    )
+                                }
                             }
                             Color.clear
                                 .frame(maxWidth: .infinity, minHeight: 24)
@@ -407,6 +484,9 @@ struct SidebarView: View {
                 }
                 .animation(.easeInOut(duration: 0.16), value: workspace.explorerTrashUndoNotice?.id)
             }
+        }
+        .sheet(isPresented: $workspace.isFileTagLabelsEditorPresented) {
+            FileTagLabelsEditorSheet(workspace: workspace)
         }
     }
 }
@@ -751,7 +831,12 @@ private struct FileTreeNodeView: View {
     let pendingPermanentDelete: ExplorerPendingPermanentDelete?
     let treeFocused: Bool
     let gitIgnoredPaths: Set<String>
+    let gitStatusByCanonicalPath: [String: GitChangedFileItem]
     let parentIgnored: Bool
+    let fileTags: ProjectFileTags
+    let fileTagFilter: FileTagFilter
+    let visibleColorTagPaths: Set<String>?
+    let parentMatchedColorTag: Bool
     let uiFontSize: CGFloat
     let uiFontFamily: String
     let themeCacheKey: String
@@ -763,6 +848,34 @@ private struct FileTreeNodeView: View {
     private var selection: [URL] {
         let selected = actions.workspace.explorerSelection
         return selected.contains(item.url) ? Array(selected) : [item.url]
+    }
+
+    private var itemRelativePath: String? {
+        actions.workspace.normalizedWorkspaceRelativePath(for: item.url)
+    }
+
+    private var itemTag: FileTagColor? {
+        guard let rel = itemRelativePath else { return nil }
+        return fileTags.tags[rel]
+    }
+
+    private var itemMatchesFilterColor: Bool {
+        if parentMatchedColorTag { return true }
+        guard case .color(let color) = fileTagFilter else { return false }
+        return itemTag == color
+    }
+
+    private func isChildVisible(_ child: FileItem) -> Bool {
+        switch fileTagFilter {
+        case .all:
+            return true
+        case .color:
+            guard let rel = actions.workspace.normalizedWorkspaceRelativePath(for: child.url) else { return false }
+            return itemMatchesFilterColor || (visibleColorTagPaths?.contains(rel) == true)
+        case .untagged:
+            guard let rel = actions.workspace.normalizedWorkspaceRelativePath(for: child.url) else { return true }
+            return fileTags.tags[rel] == nil
+        }
     }
 
     private var activeRenameEdit: ExplorerInlineEdit? {
@@ -890,18 +1003,43 @@ private struct FileTreeNodeView: View {
                             .stroke(hasError ? Color.red.opacity(0.85) : Color(nsColor: ZedTheme.cursor), lineWidth: 1)
                     )
                 } else {
+                    let tag = itemTag
+                    let nameWeight: Font.Weight = (isActiveFile || tag == .red)
+                        ? .semibold
+                        : (tag == .yellow || isSecondarySplitFile ? .medium : .regular)
+                    let nameColor: NSColor = {
+                        if let tag {
+                            return tag.textNSColor(isDark: ZedTheme.isDark, isSelected: isSelected || isActiveFile)
+                        }
+                        if isActiveFile || isSelected {
+                            return ZedTheme.primaryText
+                        }
+                        if ignored {
+                            return ZedTheme.mutedText
+                        }
+                        return isSecondarySplitFile
+                            ? ZedTheme.primaryText.withAlphaComponent(0.82)
+                            : ZedTheme.secondaryText
+                    }()
+
                     Text(item.name)
-                        .fontWeight(isActiveFile ? .semibold : (isSecondarySplitFile ? .medium : .regular))
+                        .fontWeight(nameWeight)
                         .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize))
-                        .foregroundColor(
-                            (isActiveFile || isSelected)
-                                ? Color(nsColor: ZedTheme.primaryText)
-                                : Color(nsColor: ignored ? ZedTheme.mutedText : (isSecondarySplitFile ? ZedTheme.primaryText.withAlphaComponent(0.82) : ZedTheme.secondaryText))
-                        )
+                        .foregroundColor(Color(nsColor: nameColor))
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Spacer()
+                    if !item.isDirectory,
+                       let change = gitStatusByCanonicalPath[item.canonicalPath],
+                       let gitStatusKind = FileTreeGitStatusKind.resolve(from: change) {
+                        FileTreeGitStatusDotView(
+                            kind: gitStatusKind,
+                            tooltip: gitStatusKind.tooltip(for: change),
+                            size: max(6.5, min(7.5, uiFontSize * 0.54))
+                        )
+                    }
+
+                    Spacer(minLength: 4)
                 }
             }
             .opacity(ignored && !isSelected && !isActiveFile && renameEdit == nil ? 0.65 : 1.0)
@@ -1024,6 +1162,50 @@ private struct FileTreeNodeView: View {
                 Button(L10n("explorer.context.revealInFinder")) {
                     actions.onRevealInFinder(item.url)
                 }
+
+                Divider()
+
+                let tagTargets = selection
+                let targetTags = Set(tagTargets.compactMap { actions.workspace.fileTag(for: $0) })
+                let anyTagged = !targetTags.isEmpty
+                let tagMenuTitle = tagTargets.count > 1
+                    ? L10n("fileTag.menu.batchTitleFormat", tagTargets.count)
+                    : L10n("fileTag.menu.title")
+                Menu(tagMenuTitle) {
+                    ForEach(FileTagColor.allCases) { color in
+                        let allHaveThisColor = !tagTargets.isEmpty && tagTargets.allSatisfy {
+                            actions.workspace.fileTag(for: $0) == color
+                        }
+                        let titleText = allHaveThisColor
+                            ? "\(fileTags.displayName(for: color)) ✓"
+                            : fileTags.displayName(for: color)
+                        Button {
+                            actions.workspace.setFileTag(color, for: tagTargets)
+                        } label: {
+                            Label {
+                                Text(titleText)
+                            } icon: {
+                                Image(nsImage: color.menuSwatchImage())
+                                    .renderingMode(.original)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button(L10n("fileTag.menu.clear")) {
+                        actions.workspace.setFileTag(nil, for: tagTargets)
+                    }
+                    .disabled(!anyTagged)
+
+                    Divider()
+
+                    Button(L10n("fileTag.menu.customizeLabels")) {
+                        DispatchQueue.main.async {
+                            actions.workspace.isFileTagLabelsEditorPresented = true
+                        }
+                    }
+                }
             }
 
             if let renameEdit, let errorMessage = renameEdit.errorMessage, !errorMessage.isEmpty {
@@ -1063,25 +1245,402 @@ private struct FileTreeNodeView: View {
                 }
                 if let children = item.children {
                     ForEach(children) { child in
-                        FileTreeNodeView(
-                            item: child,
-                            activeFilePath: activeFilePath,
-                            inactiveSplitFilePath: inactiveSplitFilePath,
-                            selectedPaths: selectedPaths,
-                            inlineEdit: inlineEdit,
-                            pendingPermanentDelete: pendingPermanentDelete,
-                            treeFocused: treeFocused,
-                            gitIgnoredPaths: gitIgnoredPaths,
-                            parentIgnored: ignored,
-                            uiFontSize: uiFontSize,
-                            uiFontFamily: uiFontFamily,
-                            themeCacheKey: themeCacheKey,
-                            depth: depth + 1,
-                            actions: actions
-                        )
+                        if isChildVisible(child) {
+                            FileTreeNodeView(
+                                item: child,
+                                activeFilePath: activeFilePath,
+                                inactiveSplitFilePath: inactiveSplitFilePath,
+                                selectedPaths: selectedPaths,
+                                inlineEdit: inlineEdit,
+                                pendingPermanentDelete: pendingPermanentDelete,
+                                treeFocused: treeFocused,
+                                gitIgnoredPaths: gitIgnoredPaths,
+                                gitStatusByCanonicalPath: gitStatusByCanonicalPath,
+                                parentIgnored: ignored,
+                                fileTags: fileTags,
+                                fileTagFilter: fileTagFilter,
+                                visibleColorTagPaths: visibleColorTagPaths,
+                                parentMatchedColorTag: itemMatchesFilterColor,
+                                uiFontSize: uiFontSize,
+                                uiFontFamily: uiFontFamily,
+                                themeCacheKey: themeCacheKey,
+                                depth: depth + 1,
+                                actions: actions
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+// MARK: - File Tree Git Status Indicator (Decoupled from Learning Tags)
+
+enum FileTreeGitStatusKind: String, CaseIterable, Equatable, Sendable {
+    case added
+    case untracked
+    case modified
+    case deleted
+    case conflict
+    case renamed
+
+    static func resolve(from item: GitChangedFileItem) -> FileTreeGitStatusKind? {
+        if item.isConflicted
+            || item.displayStatus == "!"
+            || item.indexStatus == "U"
+            || item.worktreeStatus == "U"
+            || (item.indexStatus == "A" && item.worktreeStatus == "A")
+            || (item.indexStatus == "D" && item.worktreeStatus == "D") {
+            return .conflict
+        }
+        if item.isUntracked || item.displayStatus == "?" {
+            return .untracked
+        }
+        if item.worktreeStatus == "D"
+            || (item.indexStatus == "D" && item.worktreeStatus == " ")
+            || item.displayStatus == "D" {
+            return .deleted
+        }
+        if item.indexStatus == "R" || item.worktreeStatus == "R" || item.displayStatus == "R" {
+            return .renamed
+        }
+        if item.displayStatus == "A" || (item.indexStatus == "A" && item.worktreeStatus == " ") {
+            return .added
+        }
+        if item.displayStatus == "M"
+            || item.displayStatus == "T"
+            || item.indexStatus == "M"
+            || item.worktreeStatus == "M"
+            || item.indexStatus == "C"
+            || item.worktreeStatus == "C" {
+            return .modified
+        }
+        return nil
+    }
+
+    static func buildStatusMap(from changes: [GitChangedFileItem]) -> [String: GitChangedFileItem] {
+        guard !changes.isEmpty else { return [:] }
+        var map: [String: GitChangedFileItem] = [:]
+        map.reserveCapacity(changes.count)
+        for change in changes {
+            let key = change.url.resolvingSymlinksInPath().standardized.path
+            map[key] = change
+        }
+        return map
+    }
+
+    func fillNSColor(isDark: Bool) -> NSColor {
+        switch self {
+        case .added, .untracked:
+            return isDark ? NSColor(hex: 0x3FB950) : NSColor(hex: 0x1A7F37)
+        case .modified:
+            return isDark ? NSColor(hex: 0xE3B341) : NSColor(hex: 0xBF8700)
+        case .deleted, .conflict:
+            return isDark ? NSColor(hex: 0xF85149) : NSColor(hex: 0xCF222E)
+        case .renamed:
+            return isDark ? NSColor(hex: 0x58A6FF) : NSColor(hex: 0x0969DA)
+        }
+    }
+
+    func strokeNSColor(isDark: Bool) -> NSColor {
+        fillNSColor(isDark: isDark).withAlphaComponent(isDark ? 0.35 : 0.25)
+    }
+
+    @MainActor
+    func tooltip(for item: GitChangedFileItem) -> String {
+        switch self {
+        case .added:
+            return L10n("git.treeStatus.added")
+        case .untracked:
+            return L10n("git.treeStatus.untracked")
+        case .modified:
+            if item.isStaged && item.hasUnstagedChanges {
+                return L10n("git.treeStatus.modifiedBoth")
+            } else if item.isStaged {
+                return L10n("git.treeStatus.modifiedStaged")
+            } else {
+                return L10n("git.treeStatus.modified")
+            }
+        case .deleted:
+            return L10n("git.treeStatus.deleted")
+        case .conflict:
+            return L10n("git.treeStatus.conflict")
+        case .renamed:
+            if item.hasUnstagedChanges {
+                return L10n("git.treeStatus.renamedModified")
+            }
+            return L10n("git.treeStatus.renamed")
+        }
+    }
+}
+
+private struct FileTreeGitStatusDotView: View {
+    let kind: FileTreeGitStatusKind
+    let tooltip: String
+    var size: CGFloat = 7
+
+    var body: some View {
+        let isDark = ZedTheme.isDark
+        Circle()
+            .fill(Color(nsColor: kind.fillNSColor(isDark: isDark)))
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        Color(nsColor: kind.strokeNSColor(isDark: isDark)),
+                        lineWidth: 0.5
+                    )
+            )
+            .frame(width: size, height: size)
+            .help(tooltip)
+    }
+}
+
+// MARK: - File Tag UI Components
+
+private struct FileTagDotView: View {
+    let color: FileTagColor
+    var tooltip: String? = nil
+    var size: CGFloat = 7
+
+    var body: some View {
+        let isDark = ZedTheme.isDark
+        let dot = Circle()
+            .fill(Color(nsColor: color.fillNSColor(isDark: isDark)))
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        Color(nsColor: color.strokeNSColor(isDark: isDark)),
+                        lineWidth: color == .white ? (isDark ? 0.75 : 1.0) : 0.6
+                    )
+            )
+            .frame(width: size, height: size)
+        if let tooltip, !tooltip.isEmpty {
+            dot.help(tooltip)
+        } else {
+            dot
+        }
+    }
+}
+
+private struct FileTagFilterToolbarButton: View {
+    @ObservedObject var workspace: WorkspaceState
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var isHovered = false
+
+    private var activeFilterColor: FileTagColor? {
+        if case .color(let color) = workspace.fileTagFilter { return color }
+        return nil
+    }
+
+    var body: some View {
+        let _ = themeManager.activeThemeCacheKey
+        let iconSize = ThemeManager.iconSize(forFontSize: themeManager.uiCompactFontSize, ratio: 1.08, minimum: 12)
+        let isActive = workspace.fileTagFilter.isActive
+        let hitWidth = max(24, iconSize + 10)
+        let hitHeight = max(22, iconSize + 8)
+
+        Menu {
+            Button {
+                workspace.setFileTagFilter(.all)
+            } label: {
+                Text(workspace.fileTagFilter == .all ? "\(L10n("fileTag.filter.all")) ✓" : L10n("fileTag.filter.all"))
+            }
+
+            Divider()
+
+            ForEach(FileTagColor.allCases) { color in
+                let count = workspace.fileTags.count(for: color)
+                let name = workspace.displayName(for: color)
+                let selected = workspace.fileTagFilter == .color(color)
+                let title = selected ? "\(name) (\(count)) ✓" : "\(name) (\(count))"
+                Button {
+                    workspace.setFileTagFilter(.color(color))
+                } label: {
+                    Label {
+                        Text(title)
+                    } icon: {
+                        Image(nsImage: color.menuSwatchImage())
+                            .renderingMode(.original)
+                    }
+                }
+            }
+
+            Button {
+                workspace.setFileTagFilter(.untagged)
+            } label: {
+                Text(workspace.fileTagFilter == .untagged ? "\(L10n("fileTag.filter.untagged")) ✓" : L10n("fileTag.filter.untagged"))
+            }
+
+            Divider()
+
+            Button(L10n("fileTag.menu.customizeLabels")) {
+                DispatchQueue.main.async {
+                    workspace.isFileTagLabelsEditorPresented = true
+                }
+            }
+
+            Button(L10n("fileTag.menu.importJSON")) {
+                DispatchQueue.main.async {
+                    workspace.presentImportFileTagsPanel()
+                }
+            }
+        } label: {
+            Group {
+                if let activeColor = activeFilterColor {
+                    FileTagDotView(color: activeColor, size: 8.5)
+                        .frame(width: hitWidth, height: hitHeight)
+                } else {
+                    Image(systemName: isActive ? "tag.fill" : "tag")
+                        .font(.system(size: iconSize, weight: .medium))
+                        .foregroundColor(Color(nsColor: isActive ? ZedTheme.function : (isHovered ? ZedTheme.primaryText : ZedTheme.secondaryText)))
+                        .frame(width: hitWidth, height: hitHeight)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(
+                        isActive
+                            ? Color(nsColor: ZedTheme.activeTabBackground)
+                            : (isHovered ? Color(nsColor: ZedTheme.hoverBackground).opacity(0.85) : Color.clear)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { isHovered = $0 }
+        .help(L10n("fileTag.filter.help"))
+    }
+}
+
+private struct FileTagActiveFilterBanner: View {
+    @ObservedObject var workspace: WorkspaceState
+    let uiFontSize: CGFloat
+
+    var body: some View {
+        HStack(spacing: 6) {
+            switch workspace.fileTagFilter {
+            case .all:
+                EmptyView()
+            case .color(let color):
+                FileTagDotView(color: color, size: 7)
+                Text(L10n("fileTag.filter.activeFormat", workspace.displayName(for: color)))
+                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(1)
+            case .untagged:
+                Image(systemName: "tag.slash")
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                Text(L10n("fileTag.filter.untagged"))
+                    .font(ThemeManager.shared.uiSwiftUIFont(size: uiFontSize, weight: .medium))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                workspace.setFileTagFilter(.all)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+                    .frame(width: 16, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L10n("fileTag.filter.clear"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 4)
+        .background(Color(nsColor: ZedTheme.hoverBackground).opacity(0.45))
+    }
+}
+
+private struct FileTagLabelsEditorSheet: View {
+    @ObservedObject var workspace: WorkspaceState
+    @Environment(\.dismiss) private var dismiss
+    @State private var redDraft: String = ""
+    @State private var yellowDraft: String = ""
+    @State private var whiteDraft: String = ""
+
+    private func binding(for color: FileTagColor) -> Binding<String> {
+        switch color {
+        case .red: return $redDraft
+        case .yellow: return $yellowDraft
+        case .white: return $whiteDraft
+        }
+    }
+
+    var body: some View {
+        let isDark = ZedTheme.isDark
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L10n("fileTag.editor.title"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Color(nsColor: ZedTheme.primaryText))
+                Text(L10n("fileTag.editor.subtitle"))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+            }
+
+            VStack(spacing: 10) {
+                ForEach(FileTagColor.allCases) { color in
+                    HStack(spacing: 10) {
+                        FileTagDotView(color: color, size: 10)
+                            .frame(width: 14)
+                        Text(color.defaultDisplayName)
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .frame(width: 44, alignment: .leading)
+                        TextField(
+                            L10n("fileTag.editor.placeholder.\(color.rawValue)"),
+                            text: binding(for: color)
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    }
+                }
+            }
+
+            HStack {
+                Button(L10n("fileTag.editor.reset")) {
+                    redDraft = ""
+                    yellowDraft = ""
+                    whiteDraft = ""
+                }
+                .buttonStyle(.borderless)
+                .foregroundColor(Color(nsColor: ZedTheme.mutedText))
+
+                Spacer()
+
+                Button(L10n("common.cancel")) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(L10n("fileTag.editor.save")) {
+                    workspace.setFileTagLabels([
+                        .red: redDraft,
+                        .yellow: yellowDraft,
+                        .white: whiteDraft
+                    ])
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 340)
+        .background(Color(nsColor: isDark ? ZedTheme.background : ZedTheme.sidebarBackground))
+        .onAppear {
+            redDraft = workspace.fileTags.customLabel(for: .red) ?? ""
+            yellowDraft = workspace.fileTags.customLabel(for: .yellow) ?? ""
+            whiteDraft = workspace.fileTags.customLabel(for: .white) ?? ""
         }
     }
 }

@@ -234,7 +234,9 @@ final public class Typesetter {
             width: 0,
             height: displayData.estimatedLineHeight / displayData.lineHeightMultiplier,
             descent: 0,
-            lineHeightMultiplier: displayData.lineHeightMultiplier
+            lineHeightMultiplier: displayData.lineHeightMultiplier,
+            uniformLineHeight: displayData.uniformLineHeight,
+            uniformBaselineOffset: displayData.uniformBaselineOffset
         )
         lineFragments.build(
             from: [.init(data: fragment, length: 0, height: fragment.scaledHeight)],

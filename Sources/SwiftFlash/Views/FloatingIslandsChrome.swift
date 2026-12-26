@@ -1116,39 +1116,11 @@ struct FloatingTopHeaderBarView: View {
             if workspace.hasWorkspaceOpen, !taskRunner.detectedTasks.isEmpty, !isCompact {
                 HStack(spacing: 1) {
                     Menu {
-                        let targetTasks = taskRunner.detectedTasks.filter { $0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-") }
-                        let generalTasks = taskRunner.detectedTasks.filter { !($0.id.hasPrefix("spm-exec-") || $0.id.hasPrefix("spm-test-")) }
-
-                        if !targetTasks.isEmpty {
-                            Section(L10n("runner.swiftpmTargets")) {
-                                ForEach(targetTasks) { task in
-                                    Button {
-                                        workspace.runTask(task)
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: task.kind == .test ? "checkmark.diamond" : "play.circle")
-                                            Text("\(task.name)  (\(task.sourceLabel))")
-                                            if task.id == taskRunner.selectedTask?.id {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        ForEach(generalTasks) { task in
-                            Button {
-                                workspace.runTask(task)
-                            } label: {
-                                HStack {
-                                    Text("\(task.name)  (\(task.sourceLabel))")
-                                    if task.id == taskRunner.selectedTask?.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
+                        HeaderTaskMenuContent(
+                            detectedTasks: taskRunner.detectedTasks,
+                            selectedTaskID: taskRunner.selectedTask?.id,
+                            onRunTask: { workspace.runTask($0) }
+                        )
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: headerChevronSize, weight: .bold))

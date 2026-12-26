@@ -570,7 +570,25 @@ struct ThemeAndFontSettingsModalView: View {
     @State private var apiKeyDraft = ""
     @State private var apiKeySaveFeedback: String? = nil
 
-    private let lineHeights: [CGFloat] = [1.2, ThemeManager.defaultLineHeight, 1.5, 1.65]
+    private var activeLineHeightPreset: EditorLineHeightPreset? {
+        EditorLineHeightPreset.matching(multiplier: themeManager.lineHeightMultiplier)
+    }
+
+    private func lineHeightPresetTitle(_ preset: EditorLineHeightPreset) -> String {
+        switch preset {
+        case .standard: return L10n("settings.lineHeight.standard")
+        case .comfortable: return L10n("settings.lineHeight.comfortable")
+        case .relaxed: return L10n("settings.lineHeight.relaxed")
+        }
+    }
+
+    private func fontWeightTitle(_ weight: EditorFontWeight) -> String {
+        switch weight {
+        case .light: return L10n("settings.fontWeight.light")
+        case .regular: return L10n("settings.fontWeight.regular")
+        case .medium: return L10n("settings.fontWeight.medium")
+        }
+    }
 
     private struct SidebarGroup: Identifiable {
         let id: String
@@ -1282,6 +1300,41 @@ struct ThemeAndFontSettingsModalView: View {
                     }
 
                     SettingsDivider()
+                    SettingsRow(
+                        L10n("settings.fontWeight"),
+                        subtitle: L10n("settings.fontWeight.desc")
+                    ) {
+                        SettingsSegmentedPicker(
+                            label: L10n("settings.fontWeight"),
+                            selection: $themeManager.editorFontWeight,
+                            options: EditorFontWeight.allCases.map { ($0, fontWeightTitle($0)) },
+                            isCompact: true
+                        )
+                    }
+
+                    SettingsDivider()
+                    SettingsRow(
+                        L10n("settings.fontLigatures"),
+                        subtitle: L10n("settings.fontLigatures.desc")
+                    ) {
+                        SettingsSwitch(
+                            label: L10n("settings.fontLigatures"),
+                            isOn: $themeManager.enableFontLigatures
+                        )
+                    }
+
+                    SettingsDivider()
+                    SettingsRow(
+                        L10n("settings.italicComments"),
+                        subtitle: L10n("settings.italicComments.desc")
+                    ) {
+                        SettingsSwitch(
+                            label: L10n("settings.italicComments"),
+                            isOn: $themeManager.italicComments
+                        )
+                    }
+
+                    SettingsDivider()
                     SettingsRow(L10n("settings.terminalFontSize")) {
                         stepperControls(
                             valueText: "\(Int(themeManager.terminalFontSize)) pt",
@@ -1292,18 +1345,34 @@ struct ThemeAndFontSettingsModalView: View {
                     }
 
                     SettingsDivider()
-                    SettingsRow(L10n("settings.lineHeight")) {
-                        SettingsSegmentedPicker(
-                            label: L10n("settings.lineHeight"),
-                            selection: Binding(
-                                get: {
-                                    lineHeights.min(by: { abs($0 - themeManager.lineHeightMultiplier) < abs($1 - themeManager.lineHeightMultiplier) }) ?? ThemeManager.defaultLineHeight
-                                },
-                                set: { themeManager.lineHeightMultiplier = $0 }
-                            ),
-                            options: lineHeights.map { ($0, String(format: "%.3gx", $0)) },
-                            isCompact: true
-                        )
+                    VStack(alignment: .leading, spacing: 10) {
+                        let resolvedPx = Int(themeManager.computedLineHeight().rounded())
+                        SettingsRow(
+                            L10n("settings.lineHeight"),
+                            subtitle: L10n("settings.lineHeight.descFormat", String(format: "%.2f", themeManager.lineHeightMultiplier), resolvedPx)
+                        ) {
+                            stepperControls(
+                                valueText: String(format: "%.2fx", themeManager.lineHeightMultiplier),
+                                onMinus: { themeManager.decreaseLineHeight() },
+                                onPlus: { themeManager.increaseLineHeight() },
+                                onReset: { themeManager.resetLineHeight() }
+                            )
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach(EditorLineHeightPreset.allCases) { preset in
+                                let isSelected = activeLineHeightPreset == preset
+                                fontChip(
+                                    title: "\(lineHeightPresetTitle(preset)) (\(String(format: "%.2f", preset.multiplier)))",
+                                    isSelected: isSelected
+                                ) {
+                                    themeManager.lineHeightMultiplier = preset.multiplier
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
                     }
 
                     SettingsDivider()
@@ -1330,13 +1399,57 @@ struct ThemeAndFontSettingsModalView: View {
 
             SettingsSection(L10n("settings.section.preview")) {
                 SettingsCard {
-                    VStack(alignment: .leading, spacing: 3) {
-                        previewLine("func ", color: ZedTheme.keyword, rest: "switchWorkspace(", restColor: ZedTheme.function, tail: "path: String) {", tailColor: ZedTheme.plainText)
-                        previewLine("    let ", color: ZedTheme.keyword, rest: "label = ", restColor: ZedTheme.plainText, tail: "\"SwiftFlash\"", tailColor: ZedTheme.string)
-                        previewLine(L10n("settings.preview.comment"), color: ZedTheme.comment, rest: "", restColor: ZedTheme.comment, tail: "", tailColor: ZedTheme.comment)
-                        previewLine("}", color: ZedTheme.plainText, rest: "", restColor: ZedTheme.plainText, tail: "", tailColor: ZedTheme.plainText)
+                    let rowHeight = themeManager.computedLineHeight()
+                    VStack(alignment: .leading, spacing: 0) {
+                        previewCodeRow(lineNumber: 1, isActive: false, rowHeight: rowHeight) {
+                            HStack(spacing: 0) {
+                                Text("func ").foregroundColor(Color(nsColor: ZedTheme.keyword))
+                                Text("renderFrame").foregroundColor(Color(nsColor: ZedTheme.function))
+                                Text("(size: ").foregroundColor(Color(nsColor: ZedTheme.plainText))
+                                Text("CGFloat").foregroundColor(Color(nsColor: ZedTheme.typeName))
+                                Text(") -> ").foregroundColor(Color(nsColor: ZedTheme.operatorColor))
+                                Text("Bool").foregroundColor(Color(nsColor: ZedTheme.typeName))
+                                Text(" {").foregroundColor(Color(nsColor: ZedTheme.plainText))
+                            }
+                        }
+                        previewCodeRow(lineNumber: 2, isActive: true, rowHeight: rowHeight) {
+                            HStack(spacing: 0) {
+                                Text("    let ").foregroundColor(Color(nsColor: ZedTheme.keyword))
+                                Text("ready = size != ").foregroundColor(Color(nsColor: ZedTheme.plainText))
+                                Text("0").foregroundColor(Color(nsColor: ZedTheme.number))
+                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                    .fill(Color(nsColor: ZedTheme.cursor))
+                                    .frame(width: 2, height: max(12, rowHeight - 4))
+                                    .padding(.leading, 1)
+                            }
+                        }
+                        previewCodeRow(lineNumber: 3, isActive: false, rowHeight: rowHeight) {
+                            let commentFont: Font = {
+                                if themeManager.italicComments, let italic = themeManager.editorItalicFont() {
+                                    return Font(italic)
+                                }
+                                return Font(themeManager.editorFont)
+                            }()
+                            Text(L10n("settings.preview.comment"))
+                                .font(commentFont)
+                                .foregroundColor(Color(nsColor: ZedTheme.comment))
+                        }
+                        previewCodeRow(lineNumber: 4, isActive: false, rowHeight: rowHeight) {
+                            HStack(spacing: 0) {
+                                Text("    return ").foregroundColor(Color(nsColor: ZedTheme.keyword))
+                                Text("ready ").foregroundColor(Color(nsColor: ZedTheme.plainText))
+                                Text("&& ").foregroundColor(Color(nsColor: ZedTheme.operatorColor))
+                                Text("\"SwiftFlash\"").foregroundColor(Color(nsColor: ZedTheme.string))
+                                Text(".isEmpty == ").foregroundColor(Color(nsColor: ZedTheme.plainText))
+                                Text("false").foregroundColor(Color(nsColor: ZedTheme.keyword))
+                            }
+                        }
+                        previewCodeRow(lineNumber: 5, isActive: false, rowHeight: rowHeight) {
+                            Text("}")
+                                .foregroundColor(Color(nsColor: ZedTheme.plainText))
+                        }
                     }
-                    .padding(14)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2360,19 +2473,30 @@ struct ThemeAndFontSettingsModalView: View {
         .foregroundColor(Color(nsColor: ZedTheme.primaryText))
     }
 
-    private func previewLine(
-        _ first: String,
-        color: NSColor,
-        rest: String,
-        restColor: NSColor,
-        tail: String,
-        tailColor: NSColor
+    private func previewCodeRow<Content: View>(
+        lineNumber: Int,
+        isActive: Bool,
+        rowHeight: CGFloat,
+        @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(spacing: 0) {
-            Text(first).foregroundColor(Color(nsColor: color))
-            Text(rest).foregroundColor(Color(nsColor: restColor))
-            Text(tail).foregroundColor(Color(nsColor: tailColor))
+        let gutterNSFont = themeManager.gutterFont(
+            editorSize: themeManager.editorFontSize,
+            weight: isActive ? .medium : .regular
+        )
+        return HStack(spacing: 0) {
+            Text("\(lineNumber)")
+                .font(Font(gutterNSFont))
+                .foregroundColor(Color(nsColor: isActive ? ZedTheme.gutterActiveText : ZedTheme.gutterText.withAlphaComponent(0.82)))
+                .frame(width: 38, alignment: .trailing)
+                .padding(.trailing, 14)
+
+            content()
+                .font(Font(themeManager.editorFont))
+                .lineLimit(1)
+
+            Spacer(minLength: 12)
         }
-        .font(Font(themeManager.editorFont))
+        .frame(height: rowHeight)
+        .background(isActive ? Color(nsColor: ZedTheme.activeLineBackground) : Color.clear)
     }
 }

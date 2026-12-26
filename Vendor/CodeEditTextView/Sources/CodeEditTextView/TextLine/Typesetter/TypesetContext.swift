@@ -65,7 +65,9 @@ struct TypesetContext {
             width: fragmentContext.width,
             height: fragmentContext.height,
             descent: fragmentContext.descent,
-            lineHeightMultiplier: displayData.lineHeightMultiplier
+            lineHeightMultiplier: displayData.lineHeightMultiplier,
+            uniformLineHeight: displayData.uniformLineHeight,
+            uniformBaselineOffset: displayData.uniformBaselineOffset
         )
         lines.append(
             .init(data: fragment, length: currentPosition - fragmentContext.start, height: fragment.scaledHeight)

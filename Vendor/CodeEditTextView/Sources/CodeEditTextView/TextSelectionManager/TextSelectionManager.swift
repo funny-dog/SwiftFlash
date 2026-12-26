@@ -29,7 +29,15 @@ public class TextSelectionManager: NSObject {
             textSelections.compactMap({ $0.view as? CursorView }).forEach { $0.color = insertionPointColor }
         }
     }
+    /// Width of the bar cursor in points (Zed uses 2.0pt for crisp visual scanning).
+    public var cursorWidth: CGFloat = 1.0 {
+        didSet {
+            textSelections.compactMap({ $0.view as? CursorView }).forEach { $0.cursorWidth = cursorWidth }
+        }
+    }
     public var highlightSelectedLine: Bool = true
+    /// When true, the highlighted current line spans seamlessly from x = 0 to the right edge of the text view.
+    public var fullWidthSelectedLineHighlight: Bool = false
     public var selectedLineBackgroundColor: NSColor = NSColor.selectedTextBackgroundColor.withSystemEffect(.disabled)
     public var selectedLineBorderColor: NSColor?
     public var selectionBackgroundColor: NSColor = NSColor.selectedTextBackgroundColor
@@ -140,7 +148,7 @@ public class TextSelectionManager: NSObject {
 
     /// Update all selection cursors. Placing them in the correct position for each text selection and
     /// optionally reseting the blink timer.
-    func updateSelectionViews(force: Bool = false, skipTimerReset: Bool = false) {
+    public func updateSelectionViews(force: Bool = false, skipTimerReset: Bool = false) {
         guard textView?.isFirstResponder ?? false else { return }
         var didUpdate: Bool = false
 
@@ -164,8 +172,17 @@ public class TextSelectionManager: NSObject {
     }
 
     private func repositionCursorSelection(textSelection: TextSelection) -> Bool {
-        guard let cursorRect = layoutManager?.rectForOffset(textSelection.range.location) else {
+        guard let rawCursorRect = layoutManager?.rectForOffset(textSelection.range.location) else {
             return false
+        }
+
+        var cursorRect = rawCursorRect
+        if let metrics = layoutManager?.currentUniformLineMetrics(), cursorRect.height > metrics.glyphHeight + 3 {
+            let verticalInset = min(2.0, floor((cursorRect.height - metrics.glyphHeight) * 0.28))
+            if verticalInset > 0 {
+                cursorRect.origin.y += verticalInset
+                cursorRect.size.height = max(metrics.glyphHeight, cursorRect.height - verticalInset * 2.0)
+            }
         }
 
         var doesViewNeedReposition: Bool
@@ -174,10 +191,10 @@ public class TextSelectionManager: NSObject {
         // approximate equals in that case to avoid extra updates.
         if useSystemCursor, #available(macOS 14.0, *) {
             doesViewNeedReposition = !textSelection.boundingRect.origin.approxEqual(cursorRect.origin)
-            || !textSelection.boundingRect.height.approxEqual(layoutManager?.estimateLineHeight() ?? 0)
+            || !textSelection.boundingRect.height.approxEqual(cursorRect.height)
         } else {
             doesViewNeedReposition = textSelection.boundingRect.origin != cursorRect.origin
-            || textSelection.boundingRect.height != layoutManager?.estimateLineHeight() ?? 0
+            || textSelection.boundingRect.height != cursorRect.height
         }
 
         if textSelection.view == nil || doesViewNeedReposition {
@@ -194,7 +211,7 @@ public class TextSelectionManager: NSObject {
                     cursorView = systemCursorView
                     systemCursorView.displayMode = .automatic
                 } else {
-                    let internalCursorView = CursorView(color: insertionPointColor)
+                    let internalCursorView = CursorView(color: insertionPointColor, width: cursorWidth)
                     cursorView = internalCursorView
                     cursorTimer.register(internalCursorView)
                 }

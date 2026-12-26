@@ -462,6 +462,8 @@ struct EditorTab: Identifiable, Equatable {
     var savedDiskSnapshot: FileDiskSnapshot? = nil
     var savedDiskContentHash: Data? = nil
     var isLargeFileMode: Bool = false
+    var isStreamingReadOnly: Bool = false
+    var streamingFileSizeBytes: Int64? = nil
     var isReadOnlyOnDisk = false
 
     mutating func refreshWriteAccess() {
@@ -513,7 +515,9 @@ struct EditorTab: Identifiable, Equatable {
         isDeletedOnDisk: Bool = false,
         savedDiskSnapshot: FileDiskSnapshot? = nil,
         savedDiskContentHash: Data? = nil,
-        isLargeFileMode: Bool? = nil
+        isLargeFileMode: Bool? = nil,
+        isStreamingReadOnly: Bool = false,
+        streamingFileSizeBytes: Int64? = nil
     ) {
         self.id = id
         self.url = url
@@ -535,6 +539,8 @@ struct EditorTab: Identifiable, Equatable {
         self.savedDiskSnapshot = savedDiskSnapshot
         self.savedDiskContentHash = savedDiskContentHash
         self.isLargeFileMode = isLargeFileMode ?? DocumentPolicy.requiresReducedMode(content)
+        self.isStreamingReadOnly = isStreamingReadOnly
+        self.streamingFileSizeBytes = streamingFileSizeBytes
         refreshWriteAccess()
     }
 
@@ -612,6 +618,29 @@ enum EditorPane: String, Equatable, Hashable, Sendable {
     case secondary
 }
 
+struct SearchLineVerification: Equatable, Hashable, Sendable {
+    let query: String?
+    let caseSensitive: Bool?
+    let wholeWord: Bool?
+    let useRegex: Bool?
+    /// Exact raw line content (excluding line terminator) observed at search time.
+    let rawLineText: String
+    /// Exact UTF-16 ranges of every match within `rawLineText`, in ascending non-overlapping order.
+    let lineMatchRanges: [NSRange]
+    /// Exact UTF-16 start offset of this line in the document when known (fallback / in-memory search).
+    let documentLineStart: Int?
+
+    func matchesSearchSemantics(query: String, options: WorkspaceSearchOptions) -> Bool {
+        if let recordedQuery = self.query, !DocumentPolicy.identical(recordedQuery, query) {
+            return false
+        }
+        if let caseSensitive, caseSensitive != options.caseSensitive { return false }
+        if let wholeWord, wholeWord != options.wholeWord { return false }
+        if let useRegex, useRegex != options.useRegex { return false }
+        return true
+    }
+}
+
 struct SearchMatch: Identifiable, Hashable, Sendable {
     let id: UUID
     let url: URL
@@ -626,6 +655,8 @@ struct SearchMatch: Identifiable, Hashable, Sendable {
     let contextAfter: [String]
     /// True when matched against an unsaved in-memory editor buffer rather than disk.
     let isMemoryContent: Bool
+    /// Search-time line baseline and exact match ranges used to verify replace consistency.
+    let verification: SearchLineVerification?
 
     init(
         id: UUID = UUID(),
@@ -638,7 +669,8 @@ struct SearchMatch: Identifiable, Hashable, Sendable {
         previewMatchRange: NSRange? = nil,
         contextBefore: [String] = [],
         contextAfter: [String] = [],
-        isMemoryContent: Bool = false
+        isMemoryContent: Bool = false,
+        verification: SearchLineVerification? = nil
     ) {
         self.id = id
         self.url = url
@@ -651,6 +683,7 @@ struct SearchMatch: Identifiable, Hashable, Sendable {
         self.contextBefore = contextBefore
         self.contextAfter = contextAfter
         self.isMemoryContent = isMemoryContent
+        self.verification = verification
     }
 
     func hash(into hasher: inout Hasher) {
@@ -784,6 +817,9 @@ struct ProjectSessionSnapshot {
     var isSplitEditorActive: Bool
     var tabViewStates: [UUID: TabViewState]
     var pendingRestore: [PendingTabRestore] = []
+    /// In-memory only: preserves virtual Git Diff / File Comparison session contexts across project switches.
+    /// Never written to disk or UserDefaults (`SessionPersistence`).
+    var diffSessionsByKey: [String: GitDiffSessionContext] = [:]
 }
 
 struct GitWorktreeItem: Identifiable, Equatable, Sendable {

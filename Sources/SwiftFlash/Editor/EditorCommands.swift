@@ -39,7 +39,8 @@ enum EditorCommand: String, CaseIterable {
 
 extension FlashTextView {
     func performEdit(_ command: EditorCommand) {
-        guard isEditable, !hasMarkedText(), let sel = selectionManager.textSelections.first?.range else { return }
+        guard isSelectable, isEditable || command == .selectMatches || command == .matchingBracket,
+              !hasMarkedText(), let sel = selectionManager.textSelections.first?.range else { return }
         let ns = textStorage.string as NSString
         if command == .matchingBracket {
             guard let (a,b) = BracketMatcher.matchingPair(in: ns, cursorOffset: sel.location) else { return }
@@ -55,7 +56,7 @@ extension FlashTextView {
         let source = ns.substring(with: range)
         if command == .selectMatches {
             let matches = EditorFindEngine.findMatches(in: textStorage.string, query: source,
-                isCaseSensitive: true, isRegex: false, limit: 1001, wholeWord: sel.length == 0)
+                isCaseSensitive: true, isRegex: false, limit: 1001, wholeWord: sel.length == 0 || continuingWordSelection)
             guard !matches.isEmpty, matches.count <= 1000 else { NSSound.beep(); return }
             selectionManager.setSelectedRanges(matches)
             return
@@ -95,68 +96,73 @@ final class IndentGuideView: NSView {
         return (0, true)
     }
 
+    // A guide belongs to one contiguous scope. Sibling blocks at the same depth stay dim.
+    static func activeScope(depths: [Int], at index: Int) -> (level: Int, rows: Range<Int>)? {
+        guard depths.indices.contains(index) else { return nil }
+        var start = index
+        if index + 1 < depths.count, depths[index + 1] > depths[index] {
+            start += 1
+        }
+        let level = depths[start]
+        guard level > 0 else { return nil }
+        var end = start + 1
+        while start > 0 && depths[start - 1] >= level { start -= 1 }
+        while end < depths.count && depths[end] >= level { end += 1 }
+        return (level, start..<end)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let editor, let layout = editor.layoutManager else { return }
         let text = editor.textStorage.string as NSString
-        let tabWidth = max(1, editor.indentStyle.tabWidth)
+        let tabWidth = editor.indentStyle.tabWidth
         let visible = Array(layout.visibleLines()).filter { $0.height > 0 }
-        guard !visible.isEmpty else { return }
+        guard let first = visible.first, let last = visible.last else { return }
+        let step = editor.spaceAdvance * CGFloat(tabWidth)
+        guard step > 0 else { return }
 
-        // Measure single space advance using the active editor font so blank-line guides align cleanly.
-        let spaceWidth = (" " as NSString).size(withAttributes: [.font: editor.font]).width
-        guard spaceWidth > 0 else { return }
-
-        var indents = visible.map { Self.leadingIndentColumns(in: text, range: $0.range, tabWidth: tabWidth) }
-        // Fill blank-line indent levels from the nearest surrounding non-blank visible lines.
-        var prevCols = 0
-        var nextCols = Array(repeating: 0, count: indents.count)
-        var runningNext = 0
-        for idx in indents.indices.reversed() {
-            if indents[idx].isBlank {
-                nextCols[idx] = runningNext
-            } else {
-                runningNext = indents[idx].columns
-                nextCols[idx] = runningNext
+        // Include context beyond the viewport so a blank row doesn't lose its guides on scroll.
+        func nearbyDepth(from index: Int, direction: Int) -> Int {
+            for distance in 1...32 {
+                guard let line = layout.textLineForIndex(index + distance * direction) else { break }
+                let indent = Self.leadingIndentColumns(in: text, range: line.range, tabWidth: tabWidth)
+                if !indent.isBlank { return indent.columns / tabWidth }
             }
+            return 0
         }
-        for idx in indents.indices {
-            if indents[idx].isBlank {
-                indents[idx].columns = min(prevCols, nextCols[idx])
-            } else {
-                prevCols = indents[idx].columns
-            }
+        var depths = visible.map { line -> Int in
+            let indent = Self.leadingIndentColumns(in: text, range: line.range, tabWidth: tabWidth)
+            return indent.isBlank ? -1 : indent.columns / tabWidth
         }
-
-        // Compute origin X aligned with `edgeInsets.left` in this view's coordinates.
-        let originX = convert(NSPoint(x: editor.edgeInsets.left, y: 0), from: editor).x
-        let cursorOffset = editor.selectionManager.textSelections.first?.range.location ?? -1
-        let activeLineID = cursorOffset >= 0 ? layout.textLineForOffset(cursorOffset)?.data.id : nil
-        var activeGuideColumn: Int?
-        if let activeLineID, let activeIdx = visible.firstIndex(where: { $0.data.id == activeLineID }) {
-            let cols = indents[activeIdx].columns
-            if cols >= tabWidth {
-                activeGuideColumn = ((cols - 1) / tabWidth) * tabWidth
+        var previous = depths.first == -1 ? nearbyDepth(from: first.index, direction: -1) : 0
+        var i = 0
+        while i < depths.count {
+            if depths[i] >= 0 {
+                previous = depths[i]
+                i += 1
+                continue
             }
+            let start = i
+            while i < depths.count && depths[i] < 0 { i += 1 }
+            let next = i < depths.count ? depths[i] : nearbyDepth(from: last.index, direction: 1)
+            for row in start..<i { depths[row] = min(previous, next) }
         }
 
-        let normalColor = ZedTheme.mutedText.withAlphaComponent(0.22)
-        let activeColor = ZedTheme.mutedText.withAlphaComponent(0.50)
-
-        for (idx, line) in visible.enumerated() {
-            let cols = indents[idx].columns
-            guard cols >= tabWidth else { continue }
-            let y = convert(NSPoint(x: 0, y: line.yPos), from: editor).y
-            let h = line.height
-            var levelCol = tabWidth
-            while levelCol <= cols {
-                let x = (originX + CGFloat(levelCol - tabWidth) * spaceWidth).rounded(.toNearestOrAwayFromZero)
-                if activeGuideColumn == levelCol - tabWidth {
-                    activeColor.setFill()
-                } else {
-                    normalColor.setFill()
-                }
-                NSRect(x: x, y: y, width: 1, height: h).fill()
-                levelCol += tabWidth
+        let cursor = editor.selectionManager.textSelections.first?.range.location ?? 0
+        let lineIndex = layout.textLineForOffset(cursor)?.index
+        let active = visible.firstIndex { $0.index == lineIndex }.flatMap { Self.activeScope(depths: depths, at: $0) }
+        let normalColor = ZedTheme.mutedText.withAlphaComponent(0.21)
+        let activeColor = ZedTheme.gutterActiveText.withAlphaComponent(0.46)
+        let scale = window?.backingScaleFactor ?? 2
+        let origin = convert(NSPoint(x: editor.edgeInsets.left, y: 0), from: editor)
+        for (row, line) in visible.enumerated() where depths[row] > 0 {
+            let y = origin.y + line.yPos
+            for level in 1...depths[row] {
+                let x = ((origin.x + CGFloat(level - 1) * step) * scale).rounded() / scale
+                if x > dirtyRect.maxX { break }
+                if x + 1 < dirtyRect.minX { continue }
+                let highlighted = active?.level == level && active?.rows.contains(row) == true
+                (highlighted ? activeColor : normalColor).setFill()
+                NSRect(x: x, y: y, width: 1, height: line.height).fill()
             }
         }
     }

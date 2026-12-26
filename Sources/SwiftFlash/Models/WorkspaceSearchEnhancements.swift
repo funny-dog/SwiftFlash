@@ -296,6 +296,7 @@ struct ReplacePreviewPlan: Identifiable, Equatable, Sendable {
 
 enum ReplaceFileOutcomeKind: String, Equatable, Sendable {
     case modified
+    case skippedModifiedSinceSearch
     case skippedModifiedAfterPreview
     case skippedDeleted
     case skippedDirtyElsewhere
@@ -330,22 +331,108 @@ struct ReplaceExecutionReport: Equatable, Sendable {
 enum SafeTextFileIO {
     static let utf8BOM = Data([0xEF, 0xBB, 0xBF])
 
-    static func decodeStrictPreservingBOM(_ data: Data) -> (text: String, encoding: String.Encoding, hadUTF8BOM: Bool)? {
-        if data.isEmpty {
-            return ("", .utf8, false)
-        }
-        if data.starts(with: utf8BOM) {
-            let body = data.dropFirst(3)
-            guard !WorkspaceState.isLikelyBinaryData(Data(body)),
-                  let str = String(data: body, encoding: .utf8) else {
-                return nil
-            }
-            return (str, .utf8, true)
-        }
-        guard let decoded = WorkspaceState.decodeTextFileStrict(data) else {
+    enum TextDecodeMode: Equatable, Sendable {
+        /// Interactive / manual open: allows ISO-Latin-1 fallback after UTF-16 BOM and UTF-8.
+        case allowLatin1Fallback
+        /// Automated batch processing (search, replace, refactor): UTF-16 BOM or valid UTF-8 only.
+        case strict
+    }
+
+    struct DecodedTextFile: Equatable, Sendable {
+        let text: String
+        let encoding: String.Encoding
+        let hadUTF8BOM: Bool
+    }
+
+    /// Detects valid UTF-16 with BOM only when byte count is even, decodes cleanly, and lacks
+    /// excessive NUL/control scalars (preventing binary/MP3 false negatives).
+    static func detectValidUTF16WithBOM(_ data: Data) -> (text: String, encoding: String.Encoding)? {
+        guard data.count >= 2, data.count % 2 == 0 else { return nil }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.index(after: data.startIndex)]
+        let encoding: String.Encoding
+        if b0 == 0xFF && b1 == 0xFE {
+            encoding = .utf16LittleEndian
+        } else if b0 == 0xFE && b1 == 0xFF {
+            encoding = .utf16BigEndian
+        } else {
             return nil
         }
-        return (decoded.text, decoded.encoding, false)
+        let payload = data.dropFirst(2)
+        guard let decoded = String(data: payload, encoding: encoding) else { return nil }
+        let sampleScalars = decoded.unicodeScalars.prefix(4096)
+        var total = 0
+        var suspicious = 0
+        for scalar in sampleScalars {
+            total += 1
+            let v = scalar.value
+            if v == 0 {
+                return nil
+            }
+            if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D && v != 0x0C {
+                suspicious += 1
+            }
+        }
+        if total >= 8 && Double(suspicious) / Double(total) > 0.15 {
+            return nil
+        }
+        return (decoded, encoding)
+    }
+
+    static func isLikelyBinaryData(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        if detectValidUTF16WithBOM(data) != nil {
+            return false
+        }
+        return hasBinaryByteSignature(data)
+    }
+
+    private static func hasBinaryByteSignature<C: Collection>(_ bytes: C) -> Bool where C.Element == UInt8 {
+        var sampleLen = 0
+        var suspiciousControlCount = 0
+        for byte in bytes.prefix(8192) {
+            sampleLen += 1
+            if byte == 0x00 {
+                return true
+            }
+            if byte < 0x20 && byte != 0x09 && byte != 0x0A && byte != 0x0D && byte != 0x0C && byte != 0x1B {
+                suspiciousControlCount += 1
+            }
+        }
+        return sampleLen >= 16 && Double(suspiciousControlCount) / Double(sampleLen) > 0.30
+    }
+
+    /// Unified text decoder handling UTF-16 BOM, UTF-8 BOM, binary probing, and explicit mode
+    /// distinguishing interactive Latin-1 fallback from strict automated batch decoding.
+    static func decode(_ data: Data, mode: TextDecodeMode) -> DecodedTextFile? {
+        if data.isEmpty {
+            return DecodedTextFile(text: "", encoding: .utf8, hadUTF8BOM: false)
+        }
+        if let utf16 = detectValidUTF16WithBOM(data) {
+            return DecodedTextFile(text: utf16.text, encoding: utf16.encoding, hadUTF8BOM: false)
+        }
+        if data.starts(with: utf8BOM) {
+            let body = data.dropFirst(utf8BOM.count)
+            if !hasBinaryByteSignature(body), let utf8 = String(data: body, encoding: .utf8) {
+                return DecodedTextFile(text: utf8, encoding: .utf8, hadUTF8BOM: true)
+            }
+            if mode == .strict {
+                return nil
+            }
+        }
+        guard !hasBinaryByteSignature(data) else { return nil }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return DecodedTextFile(text: utf8, encoding: .utf8, hadUTF8BOM: false)
+        }
+        if mode == .allowLatin1Fallback, let latin1 = String(data: data, encoding: .isoLatin1) {
+            return DecodedTextFile(text: latin1, encoding: .isoLatin1, hadUTF8BOM: false)
+        }
+        return nil
+    }
+
+    static func decodeStrictPreservingBOM(_ data: Data) -> (text: String, encoding: String.Encoding, hadUTF8BOM: Bool)? {
+        guard let decoded = decode(data, mode: .strict) else { return nil }
+        return (decoded.text, decoded.encoding, decoded.hadUTF8BOM)
     }
 
     static func encodePreservingBOM(_ text: String, encoding: String.Encoding, hadUTF8BOM: Bool) -> Data? {
@@ -407,85 +494,220 @@ enum SafeTextFileIO {
 // MARK: - Replace Plan Builder
 
 enum ReplacePlanBuilder {
-    static func buildMatches(
-        in content: String,
-        query: String,
-        replacement: String,
-        options: WorkspaceSearchOptions,
-        listedLines: [Int: Int]? = nil,
-        preview: Bool = true
-    ) throws -> [ReplacePlanMatch] {
-        let regex = try WorkspaceSearchEngine.buildRegex(query: query, options: options)
-        let ns = content as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-        var remaining = listedLines ?? [:]
-        let template = options.useRegex
-            ? replacement
-            : NSRegularExpression.escapedTemplate(for: replacement)
+    enum BuildMatchesResult: Equatable, Sendable {
+        case matched([ReplacePlanMatch])
+        case diverged
+    }
 
-        var result: [ReplacePlanMatch] = []
-        var line = 1, lineStart = 0, lineEnd = 0, contentsEnd = 0
-        regex.enumerateMatches(in: content, options: [.reportProgress], range: fullRange) { match, _, stop in
-            if Task.isCancelled { stop.pointee = true; return }
-            guard let match else { return }
-            let range = match.range
-            if preview || listedLines != nil {
-                while lineEnd <= range.location && lineEnd < ns.length {
-                    if lineEnd > 0 { line += 1 }
-                    lineStart = lineEnd
-                    ns.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd,
-                                    for: NSRange(location: lineStart, length: 0))
-                }
-                if range.location == ns.length, contentsEnd < lineEnd {
-                    line += 1
-                    lineStart = ns.length
-                    contentsEnd = ns.length
-                }
-            }
-            if listedLines != nil {
-                guard let count = remaining[line], count > 0 else { return }
-                if count == 1 { remaining[line] = nil } else { remaining[line] = count - 1 }
-                if remaining.isEmpty { stop.pointee = true }
-            }
+    private static func makePlanMatch(
+        match: NSTextCheckingResult,
+        in span: WorkspaceSearchEngine.LineUTF16Span,
+        nsLine: NSString,
+        regex: NSRegularExpression,
+        template: String,
+        preview: Bool
+    ) -> ReplacePlanMatch {
+        let lineRange = match.range
+        let docRange = NSRange(location: span.lineStart + lineRange.location, length: lineRange.length)
+        let replacementText = regex.replacementString(
+            for: match,
+            in: span.text,
+            offset: 0,
+            template: template
+        )
+
+        let originalLine: String
+        let replacedLine: String
+        if preview {
             // Bound per-match preview copies on minified lines. Edits use the full UTF-16 range.
-            let start = max(lineStart, range.location - 160)
-            let end = min(contentsEnd, NSMaxRange(range) + 160, start + 640)
-            let lineRange = preview ? NSRange(location: start, length: max(0, end - start))
-                                    : NSRange(location: 0, length: 0)
-            let originalLine = ns.substring(with: lineRange)
-            let replacementText = regex.replacementString(
-                for: match,
-                in: content,
-                offset: 0,
-                template: template
-            )
-
-            let replacedLine: String
-            let relStart = range.location - lineRange.location
-            if !preview {
-                replacedLine = ""
-            } else if relStart >= 0 && relStart + range.length <= lineRange.length {
+            let sliceStart = max(0, lineRange.location - 160)
+            let sliceEnd = min(nsLine.length, NSMaxRange(lineRange) + 160, sliceStart + 640)
+            let previewSliceRange = NSRange(location: sliceStart, length: max(0, sliceEnd - sliceStart))
+            originalLine = nsLine.substring(with: previewSliceRange)
+            let relStart = lineRange.location - previewSliceRange.location
+            if relStart >= 0 && relStart + lineRange.length <= previewSliceRange.length {
                 let mutableLine = NSMutableString(string: originalLine)
                 mutableLine.replaceCharacters(
-                    in: NSRange(location: relStart, length: range.length),
+                    in: NSRange(location: relStart, length: lineRange.length),
                     with: replacementText
                 )
                 replacedLine = mutableLine as String
             } else {
                 replacedLine = replacementText
             }
+        } else {
+            originalLine = ""
+            replacedLine = ""
+        }
 
-            result.append(ReplacePlanMatch(
-                utf16Range: range,
-                lineNumber: line,
-                column: (range.location - lineStart) + 1,
-                originalLine: originalLine,
-                replacedLine: replacedLine,
-                replacementText: replacementText,
-                isSelected: true
-            ))
+        return ReplacePlanMatch(
+            utf16Range: docRange,
+            lineNumber: span.lineNumber,
+            column: lineRange.location + 1,
+            originalLine: originalLine,
+            replacedLine: replacedLine,
+            replacementText: replacementText,
+            isSelected: true
+        )
+    }
+
+    /// Line-by-line match builder sharing exact line semantics with `WorkspaceSearchEngine.searchInText`.
+    static func buildMatches(
+        in content: String,
+        query: String,
+        replacement: String,
+        options: WorkspaceSearchOptions,
+        preview: Bool = true
+    ) throws -> [ReplacePlanMatch] {
+        let regex = try WorkspaceSearchEngine.buildRegex(query: query, options: options)
+        let template = options.useRegex
+            ? replacement
+            : NSRegularExpression.escapedTemplate(for: replacement)
+
+        var result: [ReplacePlanMatch] = []
+        WorkspaceSearchEngine.enumerateLinesUTF16(in: content) { span, stop in
+            if Task.isCancelled { stop = true; return }
+            let nsLine = span.text as NSString
+            let lineMatches = regex.matches(in: span.text, range: NSRange(location: 0, length: nsLine.length))
+            guard !lineMatches.isEmpty else { return }
+            for match in lineMatches {
+                result.append(
+                    makePlanMatch(
+                        match: match,
+                        in: span,
+                        nsLine: nsLine,
+                        regex: regex,
+                        template: template,
+                        preview: preview
+                    )
+                )
+            }
         }
         return result
+    }
+
+    /// Recomputes line-by-line matches and strictly verifies them against the search results
+    /// listed for this file. Returns `.diverged` whenever file content or match ranges have
+    /// changed since search, instead of silently replacing unlisted or newly inserted matches.
+    static func buildVerifiedMatches(
+        in content: String,
+        query: String,
+        replacement: String,
+        options: WorkspaceSearchOptions,
+        listedMatches: [SearchMatch],
+        isTruncated: Bool,
+        requireExactSearchQueryMatch: Bool = true,
+        preview: Bool = true
+    ) throws -> BuildMatchesResult {
+        guard !listedMatches.isEmpty else { return .diverged }
+        var expectedByLine: [Int: SearchMatch] = [:]
+        expectedByLine.reserveCapacity(listedMatches.count)
+        for item in listedMatches {
+            guard item.lineNumber > 0, expectedByLine[item.lineNumber] == nil else {
+                return .diverged
+            }
+            expectedByLine[item.lineNumber] = item
+        }
+
+        let regex = try WorkspaceSearchEngine.buildRegex(query: query, options: options)
+        let template = options.useRegex
+            ? replacement
+            : NSRegularExpression.escapedTemplate(for: replacement)
+
+        var matchedExpectedLines = Set<Int>()
+        matchedExpectedLines.reserveCapacity(expectedByLine.count)
+        var result: [ReplacePlanMatch] = []
+        var diverged = false
+
+        WorkspaceSearchEngine.enumerateLinesUTF16(in: content) { span, stop in
+            if Task.isCancelled {
+                stop = true
+                return
+            }
+
+            let expected = expectedByLine[span.lineNumber]
+            if isTruncated && expected == nil {
+                return
+            }
+
+            let nsLine = span.text as NSString
+            let lineMatches = regex.matches(in: span.text, range: NSRange(location: 0, length: nsLine.length))
+
+            guard let expectedMatch = expected else {
+                if !lineMatches.isEmpty {
+                    diverged = true
+                    stop = true
+                }
+                return
+            }
+
+            matchedExpectedLines.insert(span.lineNumber)
+
+            if let verification = expectedMatch.verification {
+                let sameSearchSemantics = verification.matchesSearchSemantics(query: query, options: options)
+                if requireExactSearchQueryMatch && !sameSearchSemantics {
+                    diverged = true
+                    stop = true
+                    return
+                }
+                guard DocumentPolicy.identical(span.text, verification.rawLineText) else {
+                    diverged = true
+                    stop = true
+                    return
+                }
+                if let expectedLineStart = verification.documentLineStart,
+                   expectedLineStart != span.lineStart {
+                    diverged = true
+                    stop = true
+                    return
+                }
+                if sameSearchSemantics {
+                    let currentRanges = lineMatches.map(\.range)
+                    guard currentRanges == verification.lineMatchRanges else {
+                        diverged = true
+                        stop = true
+                        return
+                    }
+                } else {
+                    guard !lineMatches.isEmpty else {
+                        diverged = true
+                        stop = true
+                        return
+                    }
+                }
+            } else {
+                guard lineMatches.count == expectedMatch.matchCount, !lineMatches.isEmpty else {
+                    diverged = true
+                    stop = true
+                    return
+                }
+            }
+
+            for match in lineMatches {
+                result.append(
+                    makePlanMatch(
+                        match: match,
+                        in: span,
+                        nsLine: nsLine,
+                        regex: regex,
+                        template: template,
+                        preview: preview
+                    )
+                )
+            }
+
+            if isTruncated && matchedExpectedLines.count == expectedByLine.count {
+                stop = true
+            }
+        }
+
+        if Task.isCancelled {
+            return .matched([])
+        }
+        if diverged || matchedExpectedLines.count != expectedByLine.count {
+            return .diverged
+        }
+        return .matched(result)
     }
 }
 
@@ -496,7 +718,8 @@ extension WorkspaceState {
         from matches: [SearchMatch],
         query: String,
         replacement: String,
-        preview: Bool = true
+        preview: Bool = true,
+        requireExactSearchQueryMatch: Bool = false
     ) async -> ReplacePreviewPlan? {
         guard !query.isEmpty, !matches.isEmpty else { return nil }
         let root = rootURL.standardized
@@ -508,6 +731,11 @@ extension WorkspaceState {
         var files: [ReplacePlanFile] = []
         var issues: [ReplaceFileOutcome] = []
         var processed = 0
+        enum WorkerPlanOutcome: Sendable {
+            case ready(ReplacePlanFile)
+            case diverged
+            case unsupportedEncodingOrBinary
+        }
         for match in matches {
             let url = match.url.standardized
             guard let group = groups.removeValue(forKey: url) else { continue }
@@ -531,8 +759,7 @@ extension WorkspaceState {
             let bom = tab?.hadUTF8BOM
             let hash = tab?.savedDiskContentHash
             let dirty = tab?.isDirty == true
-            let limits = truncated ? Dictionary(group.map { ($0.lineNumber, $0.matchCount) }, uniquingKeysWith: max) : nil
-            let worker = Task.detached(priority: .userInitiated) { () throws -> ReplacePlanFile? in
+            let worker = Task.detached(priority: .userInitiated) { () throws -> WorkerPlanOutcome in
                 guard Self.isWithinEditableFileSizeLimit(url) else { throw CocoaError(.fileReadUnknown) }
                 let source: String
                 let originalEncoding: String.Encoding
@@ -545,23 +772,49 @@ extension WorkspaceState {
                     baseline = hash
                 } else {
                     let data = try Data(contentsOf: url)
-                    guard let decoded = SafeTextFileIO.decodeStrictPreservingBOM(data) else { return nil }
+                    guard let decoded = SafeTextFileIO.decodeStrictPreservingBOM(data) else {
+                        return .unsupportedEncodingOrBinary
+                    }
                     source = decoded.text
                     originalEncoding = decoded.encoding
                     hadBOM = decoded.hadUTF8BOM
                     baseline = Self.sha256Digest(of: data)
                 }
-                let edits = try ReplacePlanBuilder.buildMatches(in: source, query: query, replacement: replacement,
-                                                               options: options, listedLines: limits, preview: preview)
-                return ReplacePlanFile(id: UUID(), url: url, relativePath: match.relativePath, originalText: source,
-                                       originalEncodingRaw: originalEncoding.rawValue, hadUTF8BOM: hadBOM,
-                                       baselineDiskHash: baseline, isDirtyOpenBuffer: dirty, matches: edits)
+                let verified = try ReplacePlanBuilder.buildVerifiedMatches(
+                    in: source,
+                    query: query,
+                    replacement: replacement,
+                    options: options,
+                    listedMatches: group,
+                    isTruncated: truncated,
+                    requireExactSearchQueryMatch: requireExactSearchQueryMatch,
+                    preview: preview
+                )
+                switch verified {
+                case .diverged:
+                    return .diverged
+                case .matched(let edits):
+                    return .ready(ReplacePlanFile(
+                        id: UUID(),
+                        url: url,
+                        relativePath: match.relativePath,
+                        originalText: source,
+                        originalEncodingRaw: originalEncoding.rawValue,
+                        hadUTF8BOM: hadBOM,
+                        baselineDiskHash: baseline,
+                        isDirtyOpenBuffer: dirty,
+                        matches: edits
+                    ))
+                }
             }
             do {
-                let file = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-                if let file {
+                let outcome = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                switch outcome {
+                case .ready(let file):
                     if !file.matches.isEmpty { files.append(file) }
-                } else {
+                case .diverged:
+                    skip(.skippedModifiedSinceSearch, "search.replace.reason.modifiedSinceSearch")
+                case .unsupportedEncodingOrBinary:
                     skip(.skippedBinary, "search.replace.reason.encodingOrBinary")
                 }
             } catch {
@@ -618,6 +871,7 @@ extension WorkspaceState {
                 openTabs[index].externalReloadRevision += 1
                 for pane in [EditorPane.primary, .secondary] { handlers(for: pane)?.syncBufferExternally?(tab.id, text) }
                 if isProductionDefaults {
+                    LSPManager.shared.recordOwnerBufferContent(url: url, ownerID: tab.id, content: text)
                     LSPManager.shared.notifyDocumentChanged(url: url, language: tab.language, content: text, workspaceRoot: root)
                 }
             }
@@ -645,6 +899,7 @@ extension WorkspaceState {
             openTabs[index].externalReloadRevision += 1
             for pane in [EditorPane.primary, .secondary] { handlers(for: pane)?.syncBufferExternally?(tab.id, text) }
             if isProductionDefaults {
+                LSPManager.shared.recordOwnerBufferContent(url: url, ownerID: tab.id, content: text)
                 LSPManager.shared.notifyDocumentSaved(url: url, language: tab.language, content: text, workspaceRoot: root)
             }
         }
@@ -910,8 +1165,13 @@ extension WorkspaceState {
         searchState.replaceProgress = 0
         searchState.replaceTask = Task {
             defer { searchState.replaceTask = nil }
-            guard let plan = await buildReplacePreviewPlan(from: matches, query: completed.query,
-                                                         replacement: replacement, preview: action == .preview) else { return }
+            guard let plan = await buildReplacePreviewPlan(
+                from: matches,
+                query: completed.query,
+                replacement: replacement,
+                preview: action == .preview,
+                requireExactSearchQueryMatch: true
+            ) else { return }
             guard generation == searchGeneration, completed.options == currentSearchOptions,
                   DocumentPolicy.identical(completed.query, searchQuery),
                   DocumentPolicy.identical(replacement, globalReplaceQuery) else {
@@ -920,6 +1180,20 @@ extension WorkspaceState {
             }
             guard !plan.files.isEmpty else {
                 statusMessage = plan.issues.first?.reason ?? L10n("search.replaceAll.staleResults")
+                if action != .preview, !plan.issues.isEmpty, plan.rootURL == rootURL.standardized {
+                    let filesFailed = plan.issues.filter { $0.kind == .failed }.count
+                    let filesSkipped = plan.issues.count - filesFailed
+                    searchState.lastReplaceReport = ReplaceExecutionReport(
+                        filesModified: 0,
+                        replacementsApplied: 0,
+                        filesSkipped: filesSkipped,
+                        filesFailed: filesFailed,
+                        wasCancelled: false,
+                        wasTruncatedPlan: plan.isTruncated,
+                        outcomes: plan.issues,
+                        modifiedURLs: []
+                    )
+                }
                 return
             }
             switch action {

@@ -128,16 +128,63 @@ struct GitPorcelainV2Result: Equatable, Sendable {
 enum GitService {
     static let maxDiffOutputBytes = 2 * 1024 * 1024
 
+    /// Enables global `--literal-pathspecs` automatically for exact file-scoped read-only
+    /// `log`, `diff`, and `show` queries (including callers in `GitWorkflowService.swift`)
+    /// when `--` is followed by explicit file path(s) rather than `.` / `./`.
+    static func shouldImplicitlyUseLiteralPathspecs(for arguments: [String]) -> Bool {
+        guard let dashDashIndex = arguments.firstIndex(of: "--") else { return false }
+        let pathArgs = arguments[(dashDashIndex + 1)...]
+        guard !pathArgs.isEmpty else { return false }
+        if pathArgs.contains(where: { $0.isEmpty || $0 == "." || $0 == "./" }) {
+            return false
+        }
+
+        var i = 0
+        var subcommand: String?
+        while i < dashDashIndex {
+            let arg = arguments[i]
+            if arg == "-C" || arg == "-c" || arg == "--git-dir" || arg == "--work-tree" || arg == "--namespace" {
+                i += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                i += 1
+                continue
+            }
+            subcommand = arg
+            break
+        }
+
+        guard let subcommand else { return false }
+        switch subcommand {
+        case "log", "diff", "show":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func effectiveGitArguments(_ arguments: [String], literalPathspecs: Bool = false) -> [String] {
+        let useLiteral = literalPathspecs || shouldImplicitlyUseLiteralPathspecs(for: arguments)
+        let prefixBeforeDashDash = arguments.firstIndex(of: "--").map { arguments[..<$0] } ?? arguments[...]
+        guard useLiteral, !prefixBeforeDashDash.contains("--literal-pathspecs") else {
+            return arguments
+        }
+        return ["--literal-pathspecs"] + arguments
+    }
+
     static func runGit(
         _ arguments: [String],
         in directory: URL,
+        literalPathspecs: Bool = false,
         stdinData: Data? = nil,
         maxStdoutBytes: Int? = nil,
         timeoutSeconds: TimeInterval = 20
     ) -> ProcessRunResult {
-        ProcessRunner.run(
+        let effectiveArgs = effectiveGitArguments(arguments, literalPathspecs: literalPathspecs)
+        return ProcessRunner.run(
             executablePath: "/usr/bin/git",
-            arguments: ["-C", directory.path] + arguments,
+            arguments: ["-C", directory.path] + effectiveArgs,
             environment: ToolchainEnvironment.augmentedEnvironment(
                 extraVariables: [
                     "GIT_TERMINAL_PROMPT": "0",
@@ -149,6 +196,97 @@ enum GitService {
             maxStdoutBytes: maxStdoutBytes,
             timeoutSeconds: timeoutSeconds
         )
+    }
+
+    static func stageFilesArguments(paths: [String]) -> [String] {
+        ["add", "--"] + paths
+    }
+
+    static func unstageFilesArguments(paths: [String], hasHead: Bool) -> [String] {
+        hasHead
+            ? ["reset", "-q", "HEAD", "--"] + paths
+            : ["rm", "--cached", "-q", "--"] + paths
+    }
+
+    static func stageFiles(
+        _ paths: [String],
+        in repoDir: URL,
+        timeoutSeconds: TimeInterval = 20
+    ) -> ProcessRunResult {
+        var seen = Set<String>()
+        let uniquePaths = paths.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniquePaths.isEmpty else {
+            return ProcessRunResult(exitCode: 0, stdoutData: Data(), stderrData: Data(), timedOut: false)
+        }
+        return runGit(
+            stageFilesArguments(paths: uniquePaths),
+            in: repoDir,
+            literalPathspecs: true,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    static func unstageFiles(
+        _ paths: [String],
+        hasHead: Bool,
+        in repoDir: URL,
+        timeoutSeconds: TimeInterval = 20
+    ) -> ProcessRunResult {
+        var seen = Set<String>()
+        let uniquePaths = paths.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniquePaths.isEmpty else {
+            return ProcessRunResult(exitCode: 0, stdoutData: Data(), stderrData: Data(), timedOut: false)
+        }
+        return runGit(
+            unstageFilesArguments(paths: uniquePaths, hasHead: hasHead),
+            in: repoDir,
+            literalPathspecs: true,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    static func previewCleanUntrackedFile(
+        relativePath: String,
+        in repoDir: URL,
+        timeoutSeconds: TimeInterval = 20
+    ) -> ProcessRunResult {
+        guard !relativePath.isEmpty else {
+            return ProcessRunResult(exitCode: 1, stdoutData: Data(), stderrData: Data("empty path".utf8), timedOut: false)
+        }
+        return runGit(
+            ["clean", "-nd", "--", relativePath],
+            in: repoDir,
+            literalPathspecs: true,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    static func discardFileChanges(
+        relativePath: String,
+        isUntracked: Bool,
+        indexStatus: String,
+        isStaged: Bool,
+        in repoDir: URL,
+        runCommand: ([String], URL, Bool) -> ProcessRunResult = { args, dir, literal in
+            GitService.runGit(args, in: dir, literalPathspecs: literal)
+        }
+    ) -> ProcessRunResult {
+        guard !relativePath.isEmpty else {
+            return ProcessRunResult(exitCode: 1, stdoutData: Data(), stderrData: Data("empty path".utf8), timedOut: false)
+        }
+        if isUntracked {
+            return runCommand(["clean", "-fd", "--", relativePath], repoDir, true)
+        } else if indexStatus == "A" {
+            return runCommand(["rm", "-f", "--", relativePath], repoDir, true)
+        } else {
+            if isStaged {
+                let resetRes = runCommand(["reset", "-q", "HEAD", "--", relativePath], repoDir, true)
+                if resetRes.exitCode != 0 || resetRes.timedOut {
+                    return resetRes
+                }
+            }
+            return runCommand(["checkout", "--", relativePath], repoDir, true)
+        }
     }
 
     /// Lightweight single-process status query (`git --no-optional-locks status --porcelain=v2 --branch -uall`)
@@ -813,6 +951,7 @@ enum GitService {
         let res = runGit(
             ["--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U0", "--", relativePath],
             in: repoTopLevel,
+            literalPathspecs: true,
             maxStdoutBytes: maxDiffOutputBytes,
             timeoutSeconds: 8
         )
@@ -824,6 +963,7 @@ enum GitService {
         let res = runGit(
             ["--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U0", "--cached", "--", relativePath],
             in: repoTopLevel,
+            literalPathspecs: true,
             maxStdoutBytes: maxDiffOutputBytes,
             timeoutSeconds: 8
         )
@@ -1134,9 +1274,9 @@ extension WorkspaceState {
         }
         gitMetadataTask?.cancel()
         gitMetadataTask = nil
+        cancelDraftCommitMessageGeneration()
         gitContextID &+= 1
         gitMetadataGeneration &+= 1
-        gitDraftGeneration &+= 1
         isGitRepository = false
         gitRepoTopLevel = nil
         gitRepoTopLevelOwnerRootPath = nil
@@ -1154,7 +1294,7 @@ extension WorkspaceState {
         gitPushTarget = nil
         let restored = gitCommitDraftsByProject[newRoot.standardized.path]
         gitDraft.commitActionMode = restored?.mode ?? .commitTracked
-        gitDraft.commitMessage = restored?.message ?? ""
+        setCommitMessageDraftProgrammatically(restored?.message ?? "")
         gitDraft.isGeneratingCommitMessage = false
         gitWorkflow.reset()
         onGitDiffUpdated?()
@@ -1278,10 +1418,12 @@ extension WorkspaceState {
         }
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
+        let expectedDraftRevision = commitDraftRevision
         refreshGitMetadata(includeDetails: true) { [weak self] in
             guard let self,
                   self.rootURL.standardized.path == expectedRoot,
                   self.gitContextID == expectedContext,
+                  self.commitDraftRevision == expectedDraftRevision,
                   !self.gitDraft.isGeneratingCommitMessage,
                   !self.gitChanges.isEmpty,
                   self.gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1422,23 +1564,33 @@ extension WorkspaceState {
     }
 
     func stageGitFile(_ item: GitChangedFileItem) {
+        guard !item.relativePath.isEmpty else { return }
         guard let repoDir = verifiedGitRepoTopLevel() else {
             statusMessage = L10n("status.gitNotReady")
             return
         }
-        runGitMutation(["add", "--", item.relativePath], in: repoDir, successMessage: L10n("status.stagedFileFormat", item.fileName))
+        runGitMutation(
+            GitService.stageFilesArguments(paths: [item.relativePath]),
+            in: repoDir,
+            literalPathspecs: true,
+            successMessage: L10n("status.stagedFileFormat", item.fileName)
+        )
     }
 
     func unstageGitFile(_ item: GitChangedFileItem) {
+        guard !item.relativePath.isEmpty else { return }
         guard let repoDir = verifiedGitRepoTopLevel() else {
             statusMessage = L10n("status.gitNotReady")
             return
         }
         let hasHead = !lastCommitShortHash.isEmpty
-        let args = hasHead
-            ? ["reset", "-q", "HEAD", "--", item.relativePath]
-            : ["rm", "--cached", "-q", "--", item.relativePath]
-        runGitMutation(args, in: repoDir, successMessage: L10n("status.unstagedFileFormat", item.fileName))
+        let args = GitService.unstageFilesArguments(paths: [item.relativePath], hasHead: hasHead)
+        runGitMutation(
+            args,
+            in: repoDir,
+            literalPathspecs: true,
+            successMessage: L10n("status.unstagedFileFormat", item.fileName)
+        )
     }
 
     func toggleStageGitFile(_ item: GitChangedFileItem) {
@@ -1455,9 +1607,14 @@ extension WorkspaceState {
             return
         }
         var seen = Set<String>()
-        let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
+        let paths = items.map(\.relativePath).filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !paths.isEmpty else { return }
-        runGitMutation(["add", "--"] + paths, in: repoDir, successMessage: L10n("status.stagedAll"))
+        runGitMutation(
+            GitService.stageFilesArguments(paths: paths),
+            in: repoDir,
+            literalPathspecs: true,
+            successMessage: L10n("status.stagedAll")
+        )
     }
 
     func unstageGitFiles(_ items: [GitChangedFileItem]) {
@@ -1466,13 +1623,16 @@ extension WorkspaceState {
             return
         }
         var seen = Set<String>()
-        let paths = items.map(\.relativePath).filter { seen.insert($0).inserted }
+        let paths = items.map(\.relativePath).filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !paths.isEmpty else { return }
         let hasHead = !lastCommitShortHash.isEmpty
-        let args = hasHead
-            ? ["reset", "-q", "HEAD", "--"] + paths
-            : ["rm", "--cached", "-q", "--"] + paths
-        runGitMutation(args, in: repoDir, successMessage: L10n("status.unstagedAll"))
+        let args = GitService.unstageFilesArguments(paths: paths, hasHead: hasHead)
+        runGitMutation(
+            args,
+            in: repoDir,
+            literalPathspecs: true,
+            successMessage: L10n("status.unstagedAll")
+        )
     }
 
     func stageAllGitChanges(trackedOnly: Bool = false) {
@@ -1514,24 +1674,20 @@ extension WorkspaceState {
         let expectedContext = gitContextID
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
-            let res: ProcessRunResult
-            if item.isUntracked {
-                res = GitService.runGit(["clean", "-fd", "--", item.relativePath], in: repoDir)
-            } else if item.indexStatus == "A" {
-                res = GitService.runGit(["rm", "-f", "--", item.relativePath], in: repoDir)
-            } else {
-                if item.isStaged {
-                    _ = GitService.runGit(["reset", "-q", "HEAD", "--", item.relativePath], in: repoDir)
-                }
-                res = GitService.runGit(["checkout", "--", item.relativePath], in: repoDir)
-            }
+            let res = GitService.discardFileChanges(
+                relativePath: item.relativePath,
+                isUntracked: item.isUntracked,
+                indexStatus: item.indexStatus,
+                isStaged: item.isStaged,
+                in: repoDir
+            )
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
-                if res.exitCode == 0 {
+                if res.exitCode == 0 && !res.timedOut {
                     self.reloadWorkspace()
                     self.reloadUnmodifiedOpenTabs()
                     self.statusMessage = L10n("status.discardedFileFormat", item.fileName)
@@ -1583,6 +1739,93 @@ extension WorkspaceState {
         }
     }
 
+    @MainActor
+    private final class CommitDraftRuntimeState {
+        var revision: UInt64 = 0
+        var activeGenerationTask: Task<Void, Never>?
+        var configProvider: (@MainActor () -> CommitMessageAIConfig?)?
+        var generatorHandler: (@Sendable (
+            _ config: CommitMessageAIConfig,
+            _ diffContext: String,
+            _ preferredLocale: String,
+            _ style: CommitMessageStyle,
+            _ customPrompt: String
+        ) async throws -> String)?
+        var commitRunner: (@Sendable (
+            _ mode: GitCommitActionMode,
+            _ message: String,
+            _ repoDir: URL
+        ) async -> ProcessRunResult)?
+    }
+
+    private static var commitDraftRuntimeAssocKey: UInt8 = 0
+
+    private var commitDraftRuntime: CommitDraftRuntimeState {
+        if let existing = objc_getAssociatedObject(gitDraft, &Self.commitDraftRuntimeAssocKey) as? CommitDraftRuntimeState {
+            return existing
+        }
+        let created = CommitDraftRuntimeState()
+        objc_setAssociatedObject(gitDraft, &Self.commitDraftRuntimeAssocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return created
+    }
+
+    /// Monotonic revision incremented on user edits, explicit clears, project switches, and programmatic draft writes.
+    var commitDraftRevision: UInt64 {
+        commitDraftRuntime.revision
+    }
+
+    /// Injectable hooks for deterministic offline tests.
+    var commitMessageConfigProvider: (@MainActor () -> CommitMessageAIConfig?)? {
+        get { commitDraftRuntime.configProvider }
+        set { commitDraftRuntime.configProvider = newValue }
+    }
+
+    var commitMessageGeneratorHandler: (@Sendable (
+        _ config: CommitMessageAIConfig,
+        _ diffContext: String,
+        _ preferredLocale: String,
+        _ style: CommitMessageStyle,
+        _ customPrompt: String
+    ) async throws -> String)? {
+        get { commitDraftRuntime.generatorHandler }
+        set { commitDraftRuntime.generatorHandler = newValue }
+    }
+
+    var commitGitRunner: (@Sendable (
+        _ mode: GitCommitActionMode,
+        _ message: String,
+        _ repoDir: URL
+    ) async -> ProcessRunResult)? {
+        get { commitDraftRuntime.commitRunner }
+        set { commitDraftRuntime.commitRunner = newValue }
+    }
+
+    /// Records a user edit to the commit message draft and advances `commitDraftRevision`.
+    func updateCommitMessageDraft(_ newText: String) {
+        guard gitDraft.commitMessage != newText else { return }
+        commitDraftRuntime.revision &+= 1
+        gitDraft.commitMessage = newText
+    }
+
+    /// Explicitly clears the commit message draft and advances `commitDraftRevision`.
+    func clearCommitMessageDraft() {
+        commitDraftRuntime.revision &+= 1
+        gitDraft.commitMessage = ""
+    }
+
+    func setCommitMessageDraftProgrammatically(_ newText: String) {
+        commitDraftRuntime.revision &+= 1
+        gitDraft.commitMessage = newText
+    }
+
+    /// Cancels any in-flight AI commit message generation and invalidates its write-back token.
+    func cancelDraftCommitMessageGeneration() {
+        commitDraftRuntime.activeGenerationTask?.cancel()
+        commitDraftRuntime.activeGenerationTask = nil
+        gitDraftGeneration &+= 1
+        gitDraft.isGeneratingCommitMessage = false
+    }
+
     func commitGitChanges() {
         guard let repoDir = verifiedGitRepoTopLevel() else {
             statusMessage = L10n("status.gitNotReady")
@@ -1596,28 +1839,35 @@ extension WorkspaceState {
 
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
+        let expectedDraftRevision = commitDraftRevision
+        let expectedDraftText = gitDraft.commitMessage
         let mode = gitCommitActionMode
+        let customCommitRunner = commitDraftRuntime.commitRunner
         beginGitOperation()
 
         Task.detached(priority: .userInitiated) {
             let res: ProcessRunResult
-            switch mode {
-            case .commitTracked:
-                res = GitService.runGit(["commit", "-a", "-m", msg], in: repoDir, timeoutSeconds: 30)
-            case .commitStaged:
-                res = GitService.runGit(["commit", "-m", msg], in: repoDir, timeoutSeconds: 30)
-            case .commitAll:
-                let addRes = GitService.runGit(["add", "-A"], in: repoDir, timeoutSeconds: 30)
-                if addRes.exitCode != 0 {
-                    res = addRes
-                } else {
+            if let customCommitRunner {
+                res = await customCommitRunner(mode, msg, repoDir)
+            } else {
+                switch mode {
+                case .commitTracked:
+                    res = GitService.runGit(["commit", "-a", "-m", msg], in: repoDir, timeoutSeconds: 30)
+                case .commitStaged:
                     res = GitService.runGit(["commit", "-m", msg], in: repoDir, timeoutSeconds: 30)
-                }
-            case .amend:
-                if msg.isEmpty {
-                    res = GitService.runGit(["commit", "--amend", "--no-edit"], in: repoDir, timeoutSeconds: 30)
-                } else {
-                    res = GitService.runGit(["commit", "--amend", "-m", msg], in: repoDir, timeoutSeconds: 30)
+                case .commitAll:
+                    let addRes = GitService.runGit(["add", "-A"], in: repoDir, timeoutSeconds: 30)
+                    if addRes.exitCode != 0 {
+                        res = addRes
+                    } else {
+                        res = GitService.runGit(["commit", "-m", msg], in: repoDir, timeoutSeconds: 30)
+                    }
+                case .amend:
+                    if msg.isEmpty {
+                        res = GitService.runGit(["commit", "--amend", "--no-edit"], in: repoDir, timeoutSeconds: 30)
+                    } else {
+                        res = GitService.runGit(["commit", "--amend", "-m", msg], in: repoDir, timeoutSeconds: 30)
+                    }
                 }
             }
 
@@ -1627,7 +1877,10 @@ extension WorkspaceState {
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
                 if res.exitCode == 0 {
-                    self.gitCommitMessage = ""
+                    if self.commitDraftRevision == expectedDraftRevision
+                        && self.gitDraft.commitMessage == expectedDraftText {
+                        self.clearCommitMessageDraft()
+                    }
                     self.refreshGitMetadata()
                     let summary = msg.components(separatedBy: .newlines).first ?? mode.rawValue
                     self.statusMessage = L10n("status.committedFormat", summary.isEmpty ? L10n("status.amended") : summary)
@@ -1653,6 +1906,8 @@ extension WorkspaceState {
 
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
+        let expectedDraftRevision = commitDraftRevision
+        let expectedDraftText = gitDraft.commitMessage
         beginGitOperation()
 
         Task.detached(priority: .userInitiated) {
@@ -1670,8 +1925,11 @@ extension WorkspaceState {
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
                 if resetRes.exitCode == 0 {
-                    if self.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !prevMessage.isEmpty {
-                        self.gitCommitMessage = prevMessage
+                    if self.commitDraftRevision == expectedDraftRevision
+                        && self.gitDraft.commitMessage == expectedDraftText
+                        && self.gitDraft.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && !prevMessage.isEmpty {
+                        self.setCommitMessageDraftProgrammatically(prevMessage)
                     }
                     self.refreshGitMetadata()
                     self.statusMessage = L10n("status.uncommittedLast")
@@ -1699,9 +1957,17 @@ extension WorkspaceState {
         }
 
         let fallbackMessage = buildFallbackDraftCommitMessage(targetItems: targetItems)
-        guard AIAssistantSettings.shared.commitEnabled,
-              let config = CommitMessageSettingsStore.shared.resolvedConfig() else {
-            gitCommitMessage = fallbackMessage
+        let resolvedConfig: CommitMessageAIConfig?
+        if let customProvider = commitDraftRuntime.configProvider {
+            resolvedConfig = customProvider()
+        } else if AIAssistantSettings.shared.commitEnabled {
+            resolvedConfig = CommitMessageSettingsStore.shared.resolvedConfig()
+        } else {
+            resolvedConfig = nil
+        }
+
+        guard let config = resolvedConfig else {
+            setCommitMessageDraftProgrammatically(fallbackMessage)
             statusMessage = L10n("status.generatedDraft")
             return
         }
@@ -1710,37 +1976,78 @@ extension WorkspaceState {
         let expectedContext = gitContextID
         gitDraftGeneration &+= 1
         let expectedDraftGen = gitDraftGeneration
+        let expectedDraftRevision = commitDraftRevision
+        let expectedDraftText = gitDraft.commitMessage
         let stagedOnly = !stagedItems.isEmpty
         let commitStyle = CommitMessageSettingsStore.shared.commitStyle
         let customPrompt = CommitMessageSettingsStore.shared.customPrompt
         let preferredLocale = LocalizationManager.shared.loadedLanguagePluginID.lowercased().contains("zh")
             ? "zh-CN"
             : "en"
+        let customGenerator = commitDraftRuntime.generatorHandler
 
         gitDraft.isGeneratingCommitMessage = true
         statusMessage = L10n("status.generatingCommitFormat", config.model)
 
-        Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             let diffContext = CommitMessageGenerator.collectDiffContext(
                 in: repoDir,
                 stagedOnly: stagedOnly
             )
-            do {
-                let generated = try await CommitMessageGenerator.generate(
-                    config: config,
-                    diffContext: diffContext,
-                    preferredLocale: preferredLocale,
-                    style: commitStyle,
-                    customPrompt: customPrompt
-                )
+            if Task.isCancelled {
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.rootURL.standardized.path == expectedRoot,
                           self.gitContextID == expectedContext,
                           self.gitDraftGeneration == expectedDraftGen else { return }
                     self.gitDraft.isGeneratingCommitMessage = false
-                    self.gitCommitMessage = generated
-                    self.statusMessage = L10n("status.generatedAICommitFormat", config.model)
+                    self.commitDraftRuntime.activeGenerationTask = nil
+                }
+                return
+            }
+
+            do {
+                let generated: String
+                if let customGenerator {
+                    generated = try await customGenerator(
+                        config,
+                        diffContext,
+                        preferredLocale,
+                        commitStyle,
+                        customPrompt
+                    )
+                } else {
+                    generated = try await CommitMessageGenerator.generate(
+                        config: config,
+                        diffContext: diffContext,
+                        preferredLocale: preferredLocale,
+                        style: commitStyle,
+                        customPrompt: customPrompt
+                    )
+                }
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.rootURL.standardized.path == expectedRoot,
+                          self.gitContextID == expectedContext,
+                          self.gitDraftGeneration == expectedDraftGen else { return }
+                    self.gitDraft.isGeneratingCommitMessage = false
+                    self.commitDraftRuntime.activeGenerationTask = nil
+                    if self.commitDraftRevision == expectedDraftRevision
+                        && self.gitDraft.commitMessage == expectedDraftText {
+                        self.setCommitMessageDraftProgrammatically(generated)
+                        self.statusMessage = L10n("status.generatedAICommitFormat", config.model)
+                    } else {
+                        self.statusMessage = L10n("status.aiCommitSkippedDraftModified")
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.rootURL.standardized.path == expectedRoot,
+                          self.gitContextID == expectedContext,
+                          self.gitDraftGeneration == expectedDraftGen else { return }
+                    self.gitDraft.isGeneratingCommitMessage = false
+                    self.commitDraftRuntime.activeGenerationTask = nil
                 }
             } catch {
                 let errorDetail = error.localizedDescription
@@ -1750,11 +2057,18 @@ extension WorkspaceState {
                           self.gitContextID == expectedContext,
                           self.gitDraftGeneration == expectedDraftGen else { return }
                     self.gitDraft.isGeneratingCommitMessage = false
-                    self.gitCommitMessage = fallbackMessage
-                    self.statusMessage = L10n("status.aiCommitFallbackFormat", errorDetail)
+                    self.commitDraftRuntime.activeGenerationTask = nil
+                    if self.commitDraftRevision == expectedDraftRevision
+                        && self.gitDraft.commitMessage == expectedDraftText {
+                        self.setCommitMessageDraftProgrammatically(fallbackMessage)
+                        self.statusMessage = L10n("status.aiCommitFallbackFormat", errorDetail)
+                    } else {
+                        self.statusMessage = L10n("status.aiCommitSkippedDraftModified")
+                    }
                 }
             }
         }
+        commitDraftRuntime.activeGenerationTask = task
     }
 
     private func buildFallbackDraftCommitMessage(targetItems: [GitChangedFileItem]) -> String {
@@ -1948,18 +2262,28 @@ extension WorkspaceState {
         handlers(for: targetPane)?.focusEditor?()
     }
 
-    private func runGitMutation(_ arguments: [String], in repoDir: URL, successMessage: String) {
+    private func runGitMutation(
+        _ arguments: [String],
+        in repoDir: URL,
+        literalPathspecs: Bool = false,
+        successMessage: String
+    ) {
         let expectedRoot = rootURL.standardized.path
         let expectedContext = gitContextID
         beginGitOperation()
         Task.detached(priority: .userInitiated) {
-            let res = GitService.runGit(arguments, in: repoDir, timeoutSeconds: 20)
+            let res = GitService.runGit(
+                arguments,
+                in: repoDir,
+                literalPathspecs: literalPathspecs,
+                timeoutSeconds: 20
+            )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.endGitOperation()
                 guard self.rootURL.standardized.path == expectedRoot,
                       self.gitContextID == expectedContext else { return }
-                if res.exitCode == 0 {
+                if res.exitCode == 0 && !res.timedOut {
                     self.refreshGitMetadata()
                     self.statusMessage = successMessage
                 } else {

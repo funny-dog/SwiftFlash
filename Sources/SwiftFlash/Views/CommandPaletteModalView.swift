@@ -276,6 +276,22 @@ struct CommandPaletteModalView: View {
                 action: { workspace.createNewUntitledFile() }
             ),
             PaletteCommand(
+                id: "cli.installSwiftFlash",
+                title: L10n("command.installSwiftFlashCLI"),
+                category: "Shell",
+                shortcut: "",
+                icon: "terminal",
+                keywords: "swiftflash cli command path install shell terminal wait stdin git_editor",
+                action: {
+                    switch AppDelegate.installSwiftFlashCLI() {
+                    case .success(let path):
+                        workspace.statusMessage = L10n("status.cliNamedInstalledFormat", "swiftflash", path)
+                    case .failure(let error):
+                        workspace.statusMessage = L10n("status.cliNamedInstallFailedFormat", "swiftflash", error.localizedDescription)
+                    }
+                }
+            ),
+            PaletteCommand(
                 id: "cli.installFlash",
                 title: L10n("command.installFlashCLI"),
                 category: "Shell",
@@ -347,11 +363,11 @@ struct CommandPaletteModalView: View {
             ),
             PaletteCommand(
                 id: "git.diff",
-                title: L10n("menu.view.viewGitDiff"),
+                title: L10n("git.diff.allUncommitted"),
                 category: "Git",
                 shortcut: "⌃⌘D",
                 icon: "plusminus",
-                keywords: "git diff changes",
+                keywords: "git diff all uncommitted changes review",
                 action: { workspace.openGitDiffInEditor() }
             ),
             PaletteCommand(
@@ -441,6 +457,27 @@ struct CommandPaletteModalView: View {
                 icon: "gearshape.arrow.triangle.2.circlepath",
                 keywords: "reload project settings.json",
                 action: { workspace.reloadProjectSettings() }
+            ),
+            PaletteCommand(
+                id: "fileTag.importJSON",
+                title: L10n("fileTag.menu.importJSON"),
+                category: "Explorer",
+                shortcut: "",
+                icon: "tag.fill",
+                keywords: "tag tags import json file color mastery label",
+                action: { workspace.presentImportFileTagsPanel() }
+            ),
+            PaletteCommand(
+                id: "fileTag.customizeLabels",
+                title: L10n("fileTag.menu.customizeLabels"),
+                category: "Explorer",
+                shortcut: "",
+                icon: "tag",
+                keywords: "tag tags customize rename label color mastery",
+                action: {
+                    workspace.onEnsureSidebarModeAction?(.explorer)
+                    workspace.isFileTagLabelsEditorPresented = true
+                }
             ),
             PaletteCommand(
                 id: "search.file",
@@ -896,39 +933,17 @@ struct CommandPaletteModalView: View {
 
     private func installKeyMonitor() {
         removeKeyMonitor()
-        let box = countBox
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard let hostWindow = workspace.hostWindow,
-                  event.window === hostWindow,
-                  hostWindow.isKeyWindow,
-                  !SwitcherKeyboardSupport.hasActiveMarkedText() else {
-                return event
-            }
-            switch Int(event.keyCode) {
-            case 53:
-                workspace.dismissOverlay()
-                return nil
-            case 125:
-                if box.count > 0 {
-                    selectedIndex = min(selectedIndex + 1, box.count - 1)
-                }
-                return nil
-            case 126:
-                if box.count > 0 {
-                    selectedIndex = max(selectedIndex - 1, 0)
-                }
-                return nil
-            default:
-                return event
-            }
-        }
+        eventMonitor = ModalListKeyboardMonitor.install(
+            countBox: countBox,
+            hostWindow: { workspace.hostWindow },
+            selectedIndex: { selectedIndex },
+            setSelectedIndex: { selectedIndex = $0 },
+            onDismiss: { workspace.dismissOverlay() }
+        )
     }
 
     private func removeKeyMonitor() {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
-        }
+        ModalListKeyboardMonitor.remove(&eventMonitor)
     }
 
     private func executeSelected(items: [PaletteCommand]) {
@@ -941,6 +956,85 @@ struct CommandPaletteModalView: View {
         workspace.dismissOverlay()
         DispatchQueue.main.async {
             cmd.action()
+        }
+    }
+}
+
+enum ModalListKeyAction: Equatable {
+    case dismiss
+    case moveSelection(Int)
+    case consumeNoOp
+    case passThrough
+}
+
+@MainActor
+enum ModalListKeyboardMonitor {
+    static func shouldHandleKeyEvent(
+        eventWindow: NSWindow?,
+        hostWindow: NSWindow?,
+        isHostKeyWindow: Bool,
+        hasActiveMarkedText: Bool
+    ) -> Bool {
+        guard let hostWindow,
+              eventWindow === hostWindow,
+              isHostKeyWindow,
+              !hasActiveMarkedText else {
+            return false
+        }
+        return true
+    }
+
+    static func action(forKeyCode keyCode: Int, selectedIndex: Int, itemCount: Int) -> ModalListKeyAction {
+        switch keyCode {
+        case 53: // Escape
+            return .dismiss
+        case 125: // Down Arrow
+            guard itemCount > 0 else { return .consumeNoOp }
+            return .moveSelection(min(selectedIndex + 1, itemCount - 1))
+        case 126: // Up Arrow
+            guard itemCount > 0 else { return .consumeNoOp }
+            return .moveSelection(max(selectedIndex - 1, 0))
+        default:
+            return .passThrough
+        }
+    }
+
+    static func install(
+        countBox: SwitcherCountBox,
+        hostWindow: @escaping () -> NSWindow?,
+        selectedIndex: @escaping () -> Int,
+        setSelectedIndex: @escaping (Int) -> Void,
+        onDismiss: @escaping () -> Void
+    ) -> Any? {
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let targetHost = hostWindow()
+            guard shouldHandleKeyEvent(
+                eventWindow: event.window,
+                hostWindow: targetHost,
+                isHostKeyWindow: targetHost?.isKeyWindow ?? false,
+                hasActiveMarkedText: SwitcherKeyboardSupport.hasActiveMarkedText()
+            ) else {
+                return event
+            }
+            switch action(forKeyCode: Int(event.keyCode), selectedIndex: selectedIndex(), itemCount: countBox.count) {
+            case .dismiss:
+                onDismiss()
+                return nil
+            case .moveSelection(let next):
+                setSelectedIndex(next)
+                return nil
+            case .consumeNoOp:
+                return nil
+            case .passThrough:
+                return event
+            }
+        }
+    }
+
+    static func remove(_ monitor: inout Any?) {
+        if let active = monitor {
+            NSEvent.removeMonitor(active)
+            monitor = nil
         }
     }
 }

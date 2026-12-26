@@ -269,39 +269,17 @@ struct SymbolOutlineModalView: View {
 
     private func installKeyMonitor() {
         removeKeyMonitor()
-        let box = countBox
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard let hostWindow = workspace.hostWindow,
-                  event.window === hostWindow,
-                  hostWindow.isKeyWindow,
-                  !SwitcherKeyboardSupport.hasActiveMarkedText() else {
-                return event
-            }
-            switch Int(event.keyCode) {
-            case 53:
-                workspace.dismissOverlay()
-                return nil
-            case 125:
-                if box.count > 0 {
-                    selectedIndex = min(selectedIndex + 1, box.count - 1)
-                }
-                return nil
-            case 126:
-                if box.count > 0 {
-                    selectedIndex = max(selectedIndex - 1, 0)
-                }
-                return nil
-            default:
-                return event
-            }
-        }
+        eventMonitor = ModalListKeyboardMonitor.install(
+            countBox: countBox,
+            hostWindow: { workspace.hostWindow },
+            selectedIndex: { selectedIndex },
+            setSelectedIndex: { selectedIndex = $0 },
+            onDismiss: { workspace.dismissOverlay() }
+        )
     }
 
     private func removeKeyMonitor() {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
-        }
+        ModalListKeyboardMonitor.remove(&eventMonitor)
     }
 
     private func jumpToSelected(items: [DisplayRow]) {

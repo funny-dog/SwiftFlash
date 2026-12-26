@@ -57,18 +57,45 @@ enum EditorFindEngine {
         in text: String, query: String, replacement: String,
         isCaseSensitive: Bool, isRegex: Bool, wholeWord: Bool = false, scope: NSRange? = nil
     ) -> (updatedText: String, count: Int) {
-        let range = scope ?? NSRange(location: 0, length: text.utf16.count)
-        guard !query.isEmpty, range.length > 0, range.location >= 0, NSMaxRange(range) <= text.utf16.count,
+        let nsText = text as NSString
+        let totalLength = nsText.length
+        let range = scope ?? NSRange(location: 0, length: totalLength)
+        guard !query.isEmpty, range.length > 0, range.location >= 0, NSMaxRange(range) <= totalLength,
               let regex = try? WorkspaceSearchEngine.buildRegex(query: query, options: .init(
                 caseSensitive: isCaseSensitive, wholeWord: wholeWord, useRegex: isRegex)) else { return (text, 0) }
-        let matches = regex.matches(in: text, options: [.withTransparentBounds, .withoutAnchoringBounds], range: range)
-            .filter { $0.range.length > 0 }
-        let mutable = NSMutableString(string: text)
-        for match in matches.reversed() {
-            let value = isRegex ? regex.replacementString(for: match, in: text, offset: 0, template: replacement) : replacement
-            mutable.replaceCharacters(in: match.range, with: value)
+        var output: NSMutableString?
+        var cursor = 0
+        var count = 0
+        regex.enumerateMatches(
+            in: text,
+            options: [.withTransparentBounds, .withoutAnchoringBounds],
+            range: range
+        ) { match, _, _ in
+            guard let match, match.range.length > 0 else { return }
+            let matchRange = match.range
+            guard matchRange.location >= cursor, NSMaxRange(matchRange) <= totalLength else { return }
+            let buffer: NSMutableString
+            if let existing = output {
+                buffer = existing
+            } else {
+                buffer = NSMutableString(capacity: totalLength)
+                output = buffer
+            }
+            if matchRange.location > cursor {
+                buffer.append(nsText.substring(with: NSRange(location: cursor, length: matchRange.location - cursor)))
+            }
+            let value = isRegex
+                ? regex.replacementString(for: match, in: text, offset: 0, template: replacement)
+                : replacement
+            buffer.append(value)
+            cursor = NSMaxRange(matchRange)
+            count += 1
         }
-        return (mutable as String, matches.count)
+        guard let output else { return (text, 0) }
+        if cursor < totalLength {
+            output.append(nsText.substring(from: cursor))
+        }
+        return (output as String, count)
     }
 
     static func nextMatchIndex(

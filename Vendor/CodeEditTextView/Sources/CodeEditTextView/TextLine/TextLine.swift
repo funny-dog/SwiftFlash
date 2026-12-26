@@ -76,17 +76,23 @@ public final class TextLine: Identifiable, Equatable {
         public let lineHeightMultiplier: CGFloat
         public let estimatedLineHeight: CGFloat
         public let breakStrategy: LineBreakStrategy
+        public let uniformLineHeight: CGFloat?
+        public let uniformBaselineOffset: CGFloat?
 
         public init(
             maxWidth: CGFloat,
             lineHeightMultiplier: CGFloat,
             estimatedLineHeight: CGFloat,
-            breakStrategy: LineBreakStrategy = .character
+            breakStrategy: LineBreakStrategy = .character,
+            uniformLineHeight: CGFloat? = nil,
+            uniformBaselineOffset: CGFloat? = nil
         ) {
             self.maxWidth = maxWidth
             self.lineHeightMultiplier = lineHeightMultiplier
             self.estimatedLineHeight = estimatedLineHeight
             self.breakStrategy = breakStrategy
+            self.uniformLineHeight = uniformLineHeight
+            self.uniformBaselineOffset = uniformBaselineOffset
         }
     }
 }

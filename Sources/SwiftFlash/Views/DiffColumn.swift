@@ -1,42 +1,80 @@
 import SwiftUI
 
 struct DiffColumn: View {
-    let rows: [GitSideBySideRow]
+    let items: [DiffDisplayItem]
     let left: Bool
     let font: Font
     let rowHeight: CGFloat
     let link: DiffScrollLink
+    let onExpandFold: (String) -> Void
     let open: (GitSideBySideRow) -> Void
     @State private var widest: CGFloat = 0
     @State private var viewport: CGFloat = 0
 
+    init(
+        items: [DiffDisplayItem],
+        left: Bool,
+        font: Font,
+        rowHeight: CGFloat,
+        link: DiffScrollLink,
+        onExpandFold: @escaping (String) -> Void,
+        open: @escaping (GitSideBySideRow) -> Void
+    ) {
+        self.items = items
+        self.left = left
+        self.font = font
+        self.rowHeight = rowHeight
+        self.link = link
+        self.onExpandFold = onExpandFold
+        self.open = open
+    }
+
+    init(
+        rows: [GitSideBySideRow],
+        left: Bool,
+        font: Font,
+        rowHeight: CGFloat,
+        link: DiffScrollLink,
+        open: @escaping (GitSideBySideRow) -> Void
+    ) {
+        self.init(
+            items: rows.map(DiffDisplayItem.row),
+            left: left,
+            font: font,
+            rowHeight: rowHeight,
+            link: link,
+            onExpandFold: { _ in },
+            open: open
+        )
+    }
+
     var body: some View {
         ScrollView([.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(rows) { row in
-                    let kind = left ? row.oldKind : row.newKind
-                    let number = left ? row.oldLineNumber : row.newLineNumber
-                    HStack(spacing: 6) {
-                        if kind != .header {
-                            Text(number.map(String.init) ?? "")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(Color(nsColor: ZedTheme.gutterText))
-                                .frame(width: 38, alignment: .trailing)
+                ForEach(items) { item in
+                    switch item {
+                    case .foldedRegion(let id, let hiddenCount, _, _):
+                        Button {
+                            onExpandFold(id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.up.and.down.text.horizontal")
+                                    .font(.system(size: 10))
+                                Text(L10n("git.diff.foldedLinesFormat", hiddenCount))
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundColor(Color(nsColor: ZedTheme.secondaryText))
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: max(viewport, widest), alignment: .leading)
+                            .frame(height: rowHeight)
+                            .background(Color(nsColor: ZedTheme.activeTabBackground).opacity(0.65))
+                            .contentShape(Rectangle())
                         }
-                        Text(verbatim: left ? row.oldText : row.newText)
-                            .font(font).lineLimit(1)
-                            .foregroundStyle(Color(nsColor: kind == .header ? ZedTheme.function : ZedTheme.plainText))
+                        .buttonStyle(.plain)
+
+                    case .row(let row):
+                        rowContent(row)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.width) } action: { width in
-                        if width > widest { widest = width }
-                    }
-                    .frame(minWidth: max(viewport, widest), alignment: .leading)
-                    .frame(height: rowHeight)
-                    .background(background(kind))
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { if kind != .header { open(row) } }
                 }
             }
             .background(DiffScrollAttachment(link: link, left: left))
@@ -46,13 +84,60 @@ struct DiffColumn: View {
         }
     }
 
-    private func background(_ kind: GitDiffLineKind) -> Color {
+    @ViewBuilder
+    private func rowContent(_ row: GitSideBySideRow) -> some View {
+        let kind = left ? row.oldKind : row.newKind
+        let number = left ? row.oldLineNumber : row.newLineNumber
+        let rawText = left ? row.oldText : row.newText
+        let isPairedChange = (row.oldKind == .deleted && row.newKind == .added)
+
+        HStack(spacing: 6) {
+            if kind != .header {
+                Text(number.map(String.init) ?? "")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: ZedTheme.gutterText))
+                    .frame(width: 38, alignment: .trailing)
+            }
+            if isPairedChange {
+                let pair = DiffWordDiffer.computePair(old: row.oldText, new: row.newText)
+                let segments = left ? pair.old : pair.new
+                let highlightColor = (left ? ZedTheme.attribute : ZedTheme.string).withAlphaComponent(0.32)
+                Text(DiffWordDiffer.attributedString(
+                    for: segments,
+                    textColor: ZedTheme.plainText,
+                    highlightBackground: highlightColor
+                ))
+                .font(font)
+                .lineLimit(1)
+            } else {
+                Text(verbatim: rawText)
+                    .font(font)
+                    .lineLimit(1)
+                    .foregroundStyle(Color(nsColor: kind == .header ? ZedTheme.function : ZedTheme.plainText))
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 6)
+        .onGeometryChange(for: CGFloat.self) { ceil($0.size.width) } action: { width in
+            if width > widest { widest = width }
+        }
+        .frame(minWidth: max(viewport, widest), alignment: .leading)
+        .frame(height: rowHeight)
+        .background(background(kind, isFileHeader: rawText.hasPrefix("diff --git ")))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { if kind != .header { open(row) } }
+    }
+
+    private func background(_ kind: GitDiffLineKind, isFileHeader: Bool) -> Color {
+        if isFileHeader {
+            return Color(nsColor: ZedTheme.tabBarBackground)
+        }
         switch kind {
-        case .added: Color(nsColor: ZedTheme.string).opacity(0.14)
-        case .deleted: Color(nsColor: ZedTheme.attribute).opacity(0.14)
-        case .empty: Color(nsColor: ZedTheme.border).opacity(0.12)
-        case .header: Color(nsColor: ZedTheme.activeTabBackground)
-        default: Color.clear
+        case .added: return Color(nsColor: ZedTheme.string).opacity(0.13)
+        case .deleted: return Color(nsColor: ZedTheme.attribute).opacity(0.13)
+        case .empty: return Color(nsColor: ZedTheme.border).opacity(0.12)
+        case .header: return Color(nsColor: ZedTheme.activeTabBackground)
+        default: return Color.clear
         }
     }
 }

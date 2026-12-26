@@ -515,6 +515,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return InlineCompletionController.FileContext(
                 fileName: name,
                 path: tab.url?.path,
+                url: tab.url,
                 language: tab.language.rawValue
             )
         }
@@ -534,6 +535,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var highlightTask: Task<Void, Never>?
     private var completionTask: Task<Void, Never>?
     private var completionResolveTask: Task<Void, Never>?
+    private var occurrenceTask: Task<Void, Never>?
     private var documentHighlightTask: Task<Void, Never>?
     private var hoverTask: Task<Void, Never>?
     private var completionRevision: Int = 0
@@ -558,7 +560,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private var pendingIncrementalChange: LSPContentChangeEvent?
     private var activeCodeActionMenuTargets: [CodeActionMenuTarget] = []
     private var highlightedRanges = IndexSet()
+    private var approximateHighlightedRanges = IndexSet()
     private var lexicalCheckpoints = LexicalCheckpointTable()
+    private var checkpointConvergenceTask: Task<Void, Never>?
+    private var checkpointGeneration: Int = 0
     private var isLargeFileMode: Bool = false
     private var semanticTokensTask: Task<Void, Never>?
     private var isApplyingPreviewSyncScroll = false
@@ -593,6 +598,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
     private var inlineAIPillWorkItem: DispatchWorkItem?
     private var inlineAICancellables: Set<AnyCancellable> = []
+    private(set) var isTornDown: Bool = false
 
     private var editorFont: NSFont {
         ThemeManager.shared.editorFont
@@ -617,6 +623,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         )
         super.init(frame: .zero)
         self.textView.delegate = self
+        self.textView.typingAttributes = ThemeManager.shared.editorTypingAttributes(foregroundColor: ZedTheme.plainText)
+        self.textView.layoutManager.useUniformLineHeight = true
+        self.textView.configureTabStops(updateStorage: false)
         self.textView.shouldSuppressCursorRects = { [weak workspace] in
             guard let workspace else { return false }
             return workspace.activeOverlay != .none
@@ -647,8 +656,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
     deinit {
         highlightTask?.cancel()
+        checkpointConvergenceTask?.cancel()
         completionTask?.cancel()
         completionResolveTask?.cancel()
+        occurrenceTask?.cancel()
         documentHighlightTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
@@ -658,14 +669,21 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     }
 
     func teardown() {
+        isTornDown = true
         highlightTask?.cancel()
+        checkpointConvergenceTask?.cancel()
         completionTask?.cancel()
         completionResolveTask?.cancel()
+        occurrenceTask?.cancel()
         documentHighlightTask?.cancel()
         hoverTask?.cancel()
         foldComputeTask?.cancel()
         gitDiffTask?.cancel()
         semanticTokensTask?.cancel()
+        inlineAIPillWorkItem?.cancel()
+        inlineAIPillWorkItem = nil
+        inlineAIState.clearSession()
+        inlineCompletion.dismiss()
         markdownScrollSyncCancellable?.cancel()
         markdownScrollSyncCancellable = nil
         activeSnippetSession?.cancel()
@@ -725,12 +743,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         layer?.isOpaque = !isFloating
         layer?.backgroundColor = (isFloating ? NSColor.clear : ZedTheme.background).cgColor
 
-        textView.edgeInsets = HorizontalEdgeInsets(left: 10, right: 24)
+        updateTextInsets()
         textView.overscrollAmount = 0.35
         textView.selectionManager.insertionPointColor = ZedTheme.cursor
+        textView.selectionManager.cursorWidth = 2.0
         textView.selectionManager.selectionBackgroundColor = ZedTheme.selectionBackground
         textView.selectionManager.selectedLineBackgroundColor = ZedTheme.activeLineBackground
-        textView.selectionManager.selectedLineBorderColor = ZedTheme.border.withAlphaComponent(0.75)
+        textView.selectionManager.selectedLineBorderColor = nil
+        textView.selectionManager.fullWidthSelectedLineHighlight = true
         textView.selectionManager.highlightSelectedLine = true
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -740,7 +760,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scrollView.drawsBackground = !isFloating
         scrollView.contentView.drawsBackground = !isFloating
         scrollView.backgroundColor = isFloating ? .clear : ZedTheme.background
-        scrollView.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 20, right: 0)
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: 10, left: 0, bottom: 24, right: 0)
         scrollView.documentView = textView
 
         gutterView.translatesAutoresizingMaskIntoConstraints = false
@@ -796,20 +817,14 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
         let inlineAIPopover = InlineAIChatPopoverView(
             state: inlineAIState,
-            onOpenDialog: { [weak self] prompt, autoSend in
-                self?.openInlineAI(initialPrompt: prompt, autoSend: autoSend)
+            onOpenDialog: { [weak self] intent, prompt, autoSend in
+                self?.openInlineAI(intent: intent, initialPrompt: prompt, autoSend: autoSend)
             },
-            onApplyCode: { [weak self] code in
-                self?.applyInlineAICode(code)
+            onApplyCode: { [weak self] code, message in
+                _ = self?.applyInlineAICode(code, from: message)
             },
             onMoveToSidebar: { [weak self] in
-                guard let self else { return }
-                let existing = self.inlineAIState.messages
-                self.inlineAIState.dismiss()
-                if !existing.isEmpty {
-                    AIChatStore.shared.adoptConversation(existing)
-                }
-                self.workspace?.showAIChat()
+                self?.moveInlineAIToSidebar()
             },
             onDismiss: { [weak self] in
                 guard let self else { return }
@@ -866,13 +881,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             let hasSelection = (self.textView.selectionManager.textSelections.first?.range.length ?? 0) > 0
             if hasSelection {
                 entries.append(.init(title: L10n("ai.palette.inlineChat")) { [weak self] in
-                    self?.openInlineAI(initialPrompt: nil, autoSend: false)
+                    self?.openInlineAI(intent: .ask, initialPrompt: nil, autoSend: false)
                 })
                 entries.append(.init(title: L10n("ai.palette.explain")) { [weak self] in
-                    self?.openInlineAI(initialPrompt: L10n("ai.chat.explainPrompt"), autoSend: true)
+                    self?.openInlineAI(intent: .explain, initialPrompt: L10n("ai.chat.explainPrompt"), autoSend: true)
                 })
                 entries.append(.init(title: L10n("ai.palette.edit")) { [weak self] in
-                    self?.openInlineAI(initialPrompt: nil, autoSend: false)
+                    self?.openInlineAI(intent: .edit, initialPrompt: nil, autoSend: false)
                 })
             }
             entries.append(.init(title: L10n("ai.palette.openChat")) { [weak workspace] in
@@ -916,10 +931,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                let benchStart = PerformanceBenchmark.isEnabled ? DispatchTime.now().uptimeNanoseconds : 0
                 self.gutterView.needsDisplay = true
                 self.guides.needsDisplay = true
+                self.scheduleSelectionMatches()
                 // Stored in non-@Published tab view state so scrolling causes zero SwiftUI redraws.
-                if let tabID = self.currentTabID {
+                if !self.isProgrammaticUpdate, let tabID = self.currentTabID {
                     self.workspace?.updateTabScroll(tabID: tabID, y: self.scrollView.documentVisibleRect.origin.y)
                 }
                 self.updateHorizontalScrollIndicator()
@@ -944,6 +961,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 if self.inlineRenameState.isVisible {
                     self.positionInlineRenameView()
                 }
+                if PerformanceBenchmark.isEnabled {
+                    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- benchStart) / 1_000_000.0
+                    PerformanceBenchmark.recordScrollFrame(durationMs: elapsedMs)
+                }
             }
         }
         resourceBag.addObserver(scrollObs)
@@ -956,6 +977,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.inlineCompletion.selectionChanged()
+                if self.textView.selectionManager.textSelections.count > 1 {
+                    self.dismissCompletion()
+                }
                 self.updateCursorStatus()
                 self.handleSelectionChangeForInlineAI()
                 if self.needsHighlightAfterIME && !self.textView.hasMarkedText() {
@@ -1041,7 +1065,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 return event
             }
 
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // AppKit sets .function and .numericPad on arrow keys, even on a laptop keyboard.
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if self.inlineAIState.mode == .pill,
                modifiers.isDisjoint(with: [.command, .control, .option]) {
                 self.inlineAIPillWorkItem?.cancel()
@@ -1050,6 +1075,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if self.inlineAIState.mode == .dialog, Int(event.keyCode) == 53, modifiers.isEmpty {
                 self.inlineAIState.dismiss()
                 return nil
+            }
+            let isVerticalArrow = event.keyCode == 125 || event.keyCode == 126
+            if isVerticalArrow && modifiers.contains(.option) {
+                self.dismissCompletion()
+                self.dismissHover()
             }
             // Signature help overload switching with Up/Down when visible
             if self.hoverState.isVisible && self.hoverState.isSignatureMode && !self.completionState.isVisible,
@@ -1086,16 +1116,16 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             // Completion popup navigation & acceptance
             if self.completionState.isVisible {
                 switch Int(event.keyCode) {
-                case 126: // Up
+                case 126 where modifiers.isEmpty: // Up
                     self.completionState.moveUp()
                     return nil
-                case 125: // Down
+                case 125 where modifiers.isEmpty: // Down
                     self.completionState.moveDown()
                     return nil
                 case 53: // ESC
                     self.dismissCompletion()
                     return nil
-                case 123, 124, 115, 119, 116, 121: // Left, Right, Home, End, PageUp, PageDown
+                case 123, 124, 125, 126, 115, 119, 116, 121: // Modified arrows, Home, End, PageUp, PageDown
                     self.dismissCompletion()
                 case 48, 36: // Tab or Return
                     if modifiers.isDisjoint(with: [.command, .control, .option]) {
@@ -1141,9 +1171,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 return nil
             }
 
+            if event.keyCode == 53, modifiers.isEmpty, self.textView.reduceToSingleSelection() {
+                return nil
+            }
+
             // Option+Up (126) / Option+Down (125): Move lines; Option+Shift+Up/Down: Duplicate lines
-            if Int(event.keyCode) == 126 || Int(event.keyCode) == 125 {
-                let isUp = (Int(event.keyCode) == 126)
+            if isVerticalArrow {
+                let isUp = event.keyCode == 126
+                if modifiers == [.command, .option] {
+                    self.textView.addAdjacentSelection(up: isUp)
+                    return nil
+                }
                 if modifiers == [.option] {
                     self.textView.moveSelectedLines(up: isUp)
                     return nil
@@ -1207,14 +1245,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         resourceBag.setKeyMonitor(monitor)
 
         let tm = ThemeManager.shared
-        Publishers.Merge6(
-            tm.$currentThemeID.dropFirst().map { _ in () },
-            tm.$activeThemePluginID.dropFirst().map { _ in () },
-            tm.$editorFontFamily.dropFirst().map { _ in () },
-            tm.$editorFontSize.dropFirst().map { _ in () },
-            tm.$lineHeightMultiplier.dropFirst().map { _ in () },
-            tm.$windowLayoutStyle.dropFirst().map { _ in () }
-        )
+        Publishers.MergeMany([
+            tm.$currentThemeID.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$activeThemePluginID.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$editorFontFamily.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$editorFontWeight.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$enableFontLigatures.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$italicComments.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$editorFontSize.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$lineHeightMultiplier.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            tm.$windowLayoutStyle.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ])
         .debounce(for: .milliseconds(16), scheduler: DispatchQueue.main)
         .sink { [weak self] _ in
             self?.applyThemeAndFont()
@@ -1320,7 +1361,6 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         if moveCursor {
             let targetRange = NSRange(location: min(linePos.range.location, textView.textStorage.length), length: 0)
             textView.selectionManager.setSelectedRange(targetRange)
-            gutterView.activeLineIndex = zeroBased
             gutterView.needsDisplay = true
         }
         isApplyingPreviewSyncScroll = false
@@ -1331,6 +1371,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: currentY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
         updateHorizontalScrollIndicator()
+    }
+
+    // Add roughly one em to the gutter's 21 pt fold/indicator slot.
+    private func updateTextInsets() {
+        let insets = HorizontalEdgeInsets(left: min(20, textView.font.pointSize), right: 32)
+        if textView.edgeInsets != insets { textView.edgeInsets = insets }
     }
 
     private func updateGutterWidthIfNeeded() {
@@ -1355,24 +1401,29 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         gutterView.layer?.backgroundColor = NSColor.clear.cgColor
         gutterView.needsDisplay = true
 
-        textView.typingAttributes = [
-            .font: newFont,
-            .foregroundColor: ZedTheme.plainText
-        ]
+        let typingAttrs = ThemeManager.shared.editorTypingAttributes(foregroundColor: ZedTheme.plainText)
+        textView.typingAttributes = typingAttrs
         textView.font = newFont
+        updateTextInsets()
         textView.textColor = ZedTheme.plainText
         textView.lineHeight = newLineHeight
+        textView.configureTabStops(updateStorage: true)
+        guides.needsDisplay = true
 
         textView.selectionManager.insertionPointColor = ZedTheme.cursor
+        textView.selectionManager.cursorWidth = 2.0
         textView.selectionManager.selectionBackgroundColor = ZedTheme.selectionBackground
         textView.selectionManager.selectedLineBackgroundColor = ZedTheme.activeLineBackground
-        textView.selectionManager.selectedLineBorderColor = ZedTheme.border.withAlphaComponent(0.75)
+        textView.selectionManager.selectedLineBorderColor = nil
+        textView.selectionManager.fullWidthSelectedLineHighlight = true
 
         if let storage = textView.textStorage, storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
+            let ligatureValue = ThemeManager.shared.enableFontLigatures ? 1 : 0
             storage.beginEditing()
             storage.addAttribute(.font, value: newFont, range: fullRange)
             storage.addAttribute(.foregroundColor, value: ZedTheme.plainText, range: fullRange)
+            storage.addAttribute(.ligature, value: ligatureValue, range: fullRange)
             storage.endEditing()
         }
 
@@ -1381,9 +1432,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         textView.layoutManager.setNeedsLayout()
         textView.updateFrameIfNeeded()
         textView.layoutManager.layoutLines()
+        textView.selectionManager.updateSelectionViews(force: true)
         textView.needsLayout = true
         textView.needsDisplay = true
 
+        scheduleSelectionMatches()
         gutterView.updateFontSize(ThemeManager.shared.editorFontSize)
         gutterView.invalidateLineNumberCache()
         updateGutterWidthIfNeeded()
@@ -1400,43 +1453,48 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func syncExternalBufferChange(tabID: UUID, newContent: String) {
         guard currentTabID == tabID else { return }
         let oldContent = textView.string
-        guard oldContent != newContent else { return }
+        guard let patch = ExternalBufferSyncDiff.compute(from: oldContent, to: newContent) else { return }
         let savedSel = textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
         isProgrammaticUpdate = true
-        // Apply minimal incremental UTF-16 diff instead of setText so undo stack & layout stay intact.
-        let oldNS = oldContent as NSString
-        let newNS = newContent as NSString
-        let oldLen = oldNS.length
-        let newLen = newNS.length
-        let minLen = min(oldLen, newLen)
-        var prefix = 0
-        while prefix < minLen && oldNS.character(at: prefix) == newNS.character(at: prefix) {
-            prefix += 1
+        if patch.isFullDocumentFallback {
+            unfoldAll()
+        } else {
+            unfoldOverlapping(patch.replaceRange)
         }
-        var suffix = 0
-        while suffix < (minLen - prefix) &&
-            oldNS.character(at: oldLen - 1 - suffix) == newNS.character(at: newLen - 1 - suffix) {
-            suffix += 1
-        }
-        let replaceRange = NSRange(location: prefix, length: max(0, oldLen - prefix - suffix))
-        let insertRange = NSRange(location: prefix, length: max(0, newLen - prefix - suffix))
-        let replacementSlice = newNS.substring(with: insertRange)
+        // Apply boundary-safe incremental diff inside its own undo group so undo semantics & layout
+        // stay intact without re-initializing the editor or merging with local typing groups.
+        let undoMgr = textView._undoManager
+        undoMgr?.beginUndoGrouping()
+        textView.replaceCharacters(in: patch.replaceRange, with: patch.replacement, skipUpdateSelection: true)
+        undoMgr?.endUndoGrouping()
 
-        textView._undoManager?.disable()
-        textView.replaceCharacters(in: replaceRange, with: replacementSlice, skipUpdateSelection: true)
-        textView._undoManager?.enable()
+        // Verify byte/scalar identity after incremental patch; if anything diverged, fall back
+        // to an undo-preserving full-document replacement without re-initializing the editor.
+        var invalidatedOffset = patch.isFullDocumentFallback ? 0 : patch.replaceRange.location
+        if textView.isEditable,
+           !DocumentPolicy.identical(textView.string, newContent),
+           let storage = textView.textStorage {
+            unfoldAll()
+            undoMgr?.beginUndoGrouping()
+            textView.replaceCharacters(
+                in: NSRange(location: 0, length: storage.length),
+                with: newContent,
+                skipUpdateSelection: true
+            )
+            undoMgr?.endUndoGrouping()
+            invalidatedOffset = 0
+        }
 
         clampAllEmphasesToStorageLength()
-        let safeLoc = min(savedSel.location, textView.textStorage.length)
-        let safeLen = min(savedSel.length, max(0, textView.textStorage.length - safeLoc))
-        textView.selectionManager.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
+        let safeRange = ExternalBufferSyncDiff.safeSelectionRange(savedSel, in: textView.string)
+        textView.selectionManager.setSelectedRange(safeRange)
         isProgrammaticUpdate = false
         if workspace?.findState.isFindBarVisible == true,
            (workspace?.isSplitEditorActive != true || workspace?.focusedEditorPane == pane) {
             workspace?.recomputeFindMatches()
         }
         gutterView.needsDisplay = true
-        invalidateHighlightCache(fromUTF16Offset: replaceRange.location)
+        invalidateHighlightCache(fromUTF16Offset: invalidatedOffset)
         scheduleViewportHighlight(debounceMs: 12)
     }
 
@@ -1495,10 +1553,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             semanticTokensTask?.cancel()
             gitDiffTask?.cancel()
             foldComputeTask?.cancel()
+            occurrenceTask?.cancel()
             documentHighlightTask?.cancel()
             dismissCompletion()
             dismissHover()
             dismissInlineRename(restoreEditorFocus: false)
+            inlineAIPillWorkItem?.cancel()
+            inlineAIPillWorkItem = nil
+            inlineAIState.dismiss()
+            inlineCompletion.dismiss()
             if workspace?.openTabs.isEmpty == true {
                 tabUndoManagers.removeAll()
                 undoRevisions.removeAll()
@@ -1519,6 +1582,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         }
         if textView.indentStyle != tab.indentStyle {
             textView.indentStyle = tab.indentStyle
+            if currentTabID == tab.id { textView.configureTabStops(updateStorage: true) }
+            guides.needsDisplay = true
         }
 
         if currentTabID == tab.id, currentTabURL != tab.url, DocumentPolicy.identical(textView.string, tab.content) {
@@ -1538,10 +1603,18 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             highlightTask?.cancel()
             gitDiffTask?.cancel()
             foldComputeTask?.cancel()
+            occurrenceTask?.cancel()
             documentHighlightTask?.cancel()
             dismissCompletion()
             dismissHover()
             dismissInlineRename(restoreEditorFocus: false)
+            inlineAIPillWorkItem?.cancel()
+            inlineAIPillWorkItem = nil
+            inlineAIState.dismiss()
+            inlineCompletion.dismiss()
+            // setText posts selection notifications using the previous document's offsets.
+            let savedRange = workspace?.selectedRange(for: tab.id) ?? NSRange(location: 0, length: 0)
+            let savedY = workspace?.scrollOffsetY(for: tab.id) ?? 0
             currentTabID = tab.id
             currentTabURL = tab.url
             currentReloadRevision = tab.externalReloadRevision
@@ -1551,10 +1624,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             isProgrammaticUpdate = true
             textView.currentLanguage = tab.language
             textView.customLineCommentPrefix = CustomLanguageRegistry.shared.config(forURL: tab.url)?.lineComment
-            textView.typingAttributes = [
-                .font: editorFont,
-                .foregroundColor: ZedTheme.plainText
-            ]
+            textView.typingAttributes = ThemeManager.shared.editorTypingAttributes(foregroundColor: ZedTheme.plainText)
+            textView.configureTabStops(updateStorage: false)
             textView.emphasisManager?.removeAllEmphases()
             textView.layoutManager.attachments.removeAll()
             gutterView.foldedLineStarts = []
@@ -1577,11 +1648,10 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 jumpToLine(jumpLine, column: tab.pendingJumpColumn, matchLength: tab.pendingJumpLength)
                 workspace?.clearPendingJump(for: tab.id)
             } else {
-                let savedRange = workspace?.selectedRange(for: tab.id) ?? NSRange(location: 0, length: 0)
                 let safeLoc = min(savedRange.location, textView.textStorage.length)
                 let safeLen = min(savedRange.length, max(0, textView.textStorage.length - safeLoc))
                 textView.selectionManager.setSelectedRange(NSRange(location: safeLoc, length: safeLen))
-                let targetY = workspace?.scrollOffsetY(for: tab.id) ?? -scrollView.contentInsets.top
+                let targetY = savedY == 0 ? -scrollView.contentInsets.top : savedY
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             }
@@ -1606,13 +1676,17 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             gutterView.needsDisplay = true
             updateCursorStatus()
             highlightedRanges.removeAll()
+            approximateHighlightedRanges.removeAll()
+            checkpointConvergenceTask?.cancel()
+            checkpointGeneration &+= 1
             foldableRanges = []
             detectedSwiftTests = []
             gutterView.foldableLineStarts = []
             gutterView.runnableTestLines = []
             if !isLargeFileMode {
                 let nsContent = tab.content as NSString
-                lexicalCheckpoints = LexicalCheckpointTable.build(for: nsContent, language: tab.language)
+                lexicalCheckpoints = Self.makeInitialCheckpoints(for: nsContent, language: tab.language)
+                scheduleCheckpointConvergenceIfNeeded(language: tab.language)
                 scheduleFoldableRangesRecompute(debounceMs: 0)
                 scheduleGitDiffHunksRefresh(debounceMs: 40)
                 scheduleViewportHighlight(debounceMs: 0)
@@ -1625,6 +1699,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if workspace?.focusedEditorPane == pane || workspace?.isSplitEditorActive != true {
                 focusEditor()
             }
+            if PerformanceBenchmark.isAutoScrollEnabled && tab.virtualKey == nil {
+                scheduleBenchAutoScrollIfNeeded()
+            }
         } else {
             if currentTabURL != tab.url {
                 currentTabURL = tab.url
@@ -1633,11 +1710,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             if isLargeFileMode != tab.isLargeFileMode {
                 isLargeFileMode = tab.isLargeFileMode
+                scheduleSelectionMatches()
                 highlightRevision &+= 1
                 highlightTask?.cancel()
+                checkpointConvergenceTask?.cancel()
+                checkpointGeneration &+= 1
                 semanticTokensTask?.cancel()
                 documentHighlightTask?.cancel()
                 highlightedRanges.removeAll()
+                approximateHighlightedRanges.removeAll()
                 if isLargeFileMode {
                     dismissCompletion()
                     dismissHover()
@@ -1649,7 +1730,8 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     gutterView.runnableTestLines = []
                     lexicalCheckpoints = LexicalCheckpointTable()
                 } else {
-                    lexicalCheckpoints = LexicalCheckpointTable.build(for: tab.content as NSString, language: tab.language)
+                    lexicalCheckpoints = Self.makeInitialCheckpoints(for: tab.content as NSString, language: tab.language)
+                    scheduleCheckpointConvergenceIfNeeded(language: tab.language)
                     scheduleFoldableRangesRecompute(debounceMs: 0)
                     scheduleViewportHighlight(debounceMs: 0)
                 }
@@ -1659,8 +1741,12 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 currentLanguage = tab.language
                 textView.currentLanguage = tab.language
                 highlightedRanges.removeAll()
+                approximateHighlightedRanges.removeAll()
+                checkpointConvergenceTask?.cancel()
+                checkpointGeneration &+= 1
                 if !isLargeFileMode, let str = textView.textStorage?.string {
-                    lexicalCheckpoints = LexicalCheckpointTable.build(for: str as NSString, language: tab.language)
+                    lexicalCheckpoints = Self.makeInitialCheckpoints(for: str as NSString, language: tab.language)
+                    scheduleCheckpointConvergenceIfNeeded(language: tab.language)
                     scheduleViewportHighlight(debounceMs: 0)
                 }
             }
@@ -1726,7 +1812,6 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             }
             scrollView.contentView.scroll(to: NSPoint(x: targetX, y: targetY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
-            gutterView.activeLineIndex = zeroBased
             gutterView.needsDisplay = true
             updateHorizontalScrollIndicator()
         }
@@ -1742,10 +1827,42 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         applyOverlayAttributes()
     }
 
-    func replaceRange(_ range: NSRange, with replacement: String) {
-        guard textView.isEditable, let storage = textView.textStorage, range.max <= storage.length else { return }
+    @discardableResult
+    func replaceRange(_ range: NSRange, with replacement: String) -> Bool {
+        guard !isTornDown,
+              textView.isEditable,
+              let storage = textView.textStorage,
+              AICodeText.isValidUTF16Range(range, in: storage.string as NSString) else {
+            return false
+        }
         unfoldOverlapping(range)
         textView.replaceCharacters(in: range, with: replacement)
+        return true
+    }
+
+    func applyVerifiedReplacement(
+        tabID: UUID,
+        expectedVersion: UInt64,
+        range: NSRange,
+        expectedOriginal: String,
+        replacement: String
+    ) -> Bool {
+        guard !isTornDown,
+              let tab = displayedTab,
+              tab.id == tabID,
+              tab.virtualKey == nil,
+              !tab.isReadOnlyOnDisk,
+              tab.contentVersion == expectedVersion,
+              textView.isEditable,
+              let storage = textView.textStorage else {
+            return false
+        }
+        let ns = storage.string as NSString
+        guard AICodeText.isValidUTF16Range(range, in: ns),
+              DocumentPolicy.identical(ns.substring(with: range), expectedOriginal) else {
+            return false
+        }
+        return replaceRange(range, with: replacement)
     }
 
     func replaceEntireDocument(with newText: String) {
@@ -2150,7 +2267,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guard let emphasisManager = textView.emphasisManager,
               let storage = textView.textStorage else { return }
         let fullRange = NSRange(location: 0, length: storage.length)
-        for groupID in ["lsp-diagnostics", "lsp-doc-highlight", "lsp-snippet-stops", "find-matches", "bracket-pair"] {
+        for groupID in ["selection-matches", "lsp-diagnostics", "lsp-doc-highlight", "lsp-snippet-stops", "find-matches", "bracket-pair"] {
             let existing = emphasisManager.getEmphases(for: groupID)
             guard !existing.isEmpty else { continue }
             var changed = false
@@ -2186,15 +2303,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     // MARK: - Cursor Position (O(log N) via B-Tree LineStorage)
 
     private func updateCursorStatus() {
+        gutterView.updateSelection()
+        guides.needsDisplay = true
         let sel = textView.selectionManager.textSelections.first?.range ?? NSRange(location: 0, length: 0)
         let offset = min(sel.location, textView.textStorage.length)
         if let linePos = textView.layoutManager.textLineForOffset(offset) {
             let lineNum = linePos.index + 1
             let colNum = max(1, offset - linePos.range.location + 1)
-            if gutterView.activeLineIndex != linePos.index {
-                gutterView.activeLineIndex = linePos.index
-                guides.needsDisplay = true
-            }
             if let tabID = currentTabID {
                 let last = sel.length > 0 ? textView.layoutManager.textLineForOffset(
                     min(NSMaxRange(sel) - 1, textView.textStorage.length))?.index : nil
@@ -2204,7 +2319,6 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 workspace?.updateActiveTabCursor(line: lineNum, column: colNum, range: sel)
             }
         } else {
-            gutterView.activeLineIndex = 0
             if let tabID = currentTabID {
                 workspace?.updateTabCursor(tabID: tabID, line: 1, column: 1, range: sel, pane: pane)
             } else {
@@ -2218,6 +2332,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 dismissHover()
             }
         }
+        scheduleSelectionMatches()
         scheduleDocumentHighlight(at: offset)
     }
 
@@ -2229,7 +2344,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
         let full = NSRange(location: 0, length: storage.length)
-        let color = ZedTheme.function.withAlphaComponent(0.75)
+        let color = ZedTheme.function.withAlphaComponent(0.20)
         let emphases = snippet.activeRanges.compactMap { range -> Emphasis? in
             guard let clamped = range.intersection(full), clamped.length > 0 else { return nil }
             return Emphasis(range: clamped, style: .outline(color: color, fill: true), flash: false, inactive: false, selectInDocument: false)
@@ -2242,11 +2357,43 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         textView.emphasisManager?.removeEmphases(for: "lsp-snippet-stops")
     }
 
+    /// Highlight matching selections without an LSP. Limit work to the viewport, and skip
+    /// transient selections while dragging, composing text or searching.
+    private func scheduleSelectionMatches() {
+        occurrenceTask?.cancel()
+        let selections = textView.selectionManager.textSelections
+        guard !isLargeFileMode, !textView.hasMarkedText(), workspace?.findState.isFindBarVisible != true,
+              let range = selections.first?.range, (1...128).contains(range.length),
+              selections.count <= 100, NSMaxRange(range) <= textView.textStorage.length else {
+            if textView.emphasisManager?.getEmphases(for: "selection-matches").isEmpty == false {
+                textView.emphasisManager?.removeEmphases(for: "selection-matches")
+            }
+            return
+        }
+        occurrenceTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+            guard let self, !isTornDown, let manager = textView.emphasisManager else { return }
+            let matches = textView.visibleSelectionMatches()
+            if matches.isEmpty {
+                manager.removeEmphases(for: "selection-matches")
+                return
+            }
+            let color = ZedTheme.function.withAlphaComponent(ZedTheme.isDark ? 0.19 : 0.14)
+            manager.replaceEmphases(matches.map {
+                Emphasis(range: $0, style: .outline(color: color, fill: true), flash: false,
+                         inactive: false, selectInDocument: false)
+            }, for: "selection-matches")
+            manager.updateLayerBackgrounds()
+        }
+    }
+
     private func scheduleDocumentHighlight(at offset: Int) {
         documentHighlightTask?.cancel()
         documentHighlightRevision &+= 1
         let rev = documentHighlightRevision
         guard !isLargeFileMode,
+              textView.selectionManager.textSelections.count == 1,
+              textView.selectionManager.textSelections.first?.range.length == 0,
               let workspace,
               workspace.isProductionDefaults,
               let tab = displayedTab,
@@ -2291,10 +2438,13 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                     guard let range = self.nsRange(for: h.range), range.length > 0 else { continue }
                     let isWrite = (h.kind == .write)
                     let baseColor = isWrite ? ZedTheme.typeName : ZedTheme.function
+                    let alpha: CGFloat = ZedTheme.isDark
+                        ? (isWrite ? 0.16 : 0.11)
+                        : (isWrite ? 0.18 : 0.12)
                     emphases.append(
                         Emphasis(
                             range: range,
-                            style: .outline(color: baseColor.withAlphaComponent(isWrite ? 0.55 : 0.35), fill: true),
+                            style: .outline(color: baseColor.withAlphaComponent(alpha), fill: true),
                             flash: false,
                             inactive: false,
                             selectInDocument: false
@@ -2316,7 +2466,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             emphasisManager.removeEmphases(for: "bracket-pair")
             return
         }
-        let outlineColor = ZedTheme.function.withAlphaComponent(0.75)
+        let outlineColor = ZedTheme.function.withAlphaComponent(0.55)
         let emphases = [
             Emphasis(range: openRange, style: .outline(color: outlineColor, fill: false), flash: false, inactive: false, selectInDocument: false),
             Emphasis(range: closeRange, style: .outline(color: outlineColor, fill: false), flash: false, inactive: false, selectInDocument: false)
@@ -2336,6 +2486,9 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     private func invalidateHighlightCache(fromUTF16Offset offset: Int) {
         guard let storage = textView.textStorage else {
             highlightedRanges.removeAll()
+            approximateHighlightedRanges.removeAll()
+            checkpointConvergenceTask?.cancel()
+            checkpointGeneration &+= 1
             lexicalCheckpoints = LexicalCheckpointTable()
             return
         }
@@ -2343,9 +2496,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         let nsStr = storage.string as NSString
         let lineStart = nsStr.lineRange(for: NSRange(location: clamped, length: 0)).location
         highlightedRanges.remove(integersIn: lineStart..<Int.max)
+        approximateHighlightedRanges.remove(integersIn: lineStart..<Int.max)
         if !isLargeFileMode {
             let lineIdx = textView.layoutManager.textLineForOffset(clamped)?.index ?? 0
             lexicalCheckpoints.update(fromLine: lineIdx, in: nsStr, language: currentLanguage)
+            scheduleCheckpointConvergenceIfNeeded(language: currentLanguage)
         }
     }
 
@@ -2362,7 +2517,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             if Task.isCancelled { return }
 
             // Slice textStorage AFTER debounce sleep so superseded keystrokes allocate zero strings.
-            let snapshot: (slice: String, start: Int, targetRange: NSRange, language: CodeLanguage, palette: ThemePalette, initialState: LexicalBlockState, lspRange: LSPRange?)? = await MainActor.run { [weak self] in
+            let snapshot: (slice: String, start: Int, targetRange: NSRange, language: CodeLanguage, palette: ThemePalette, initialState: LexicalBlockState, isExact: Bool, lspRange: LSPRange?)? = await MainActor.run { [weak self] in
                 guard let self, !self.isLargeFileMode, self.highlightRevision == revision else { return nil }
                 let totalLength = self.textView.textStorage.length
                 guard totalLength > 0 else { return nil }
@@ -2381,10 +2536,11 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 let targetRange = nsString.lineRange(for: uncoveredRaw)
                 guard targetRange.length > 0 else { return nil }
                 let slice = nsString.substring(with: targetRange)
-                let entryState = self.lexicalCheckpoints.entryState(
+                let lookup = self.lexicalCheckpoints.lookupEntryState(
                     atUTF16Offset: targetRange.location,
                     in: nsString,
-                    language: self.textView.currentLanguage
+                    language: self.textView.currentLanguage,
+                    approximateLookbackLines: LexicalCheckpointTable.approximateLookbackLines
                 )
                 let lspRange: LSPRange?
                 if let startPos = self.lspPosition(for: targetRange.location),
@@ -2393,7 +2549,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 } else {
                     lspRange = nil
                 }
-                return (slice, targetRange.location, targetRange, self.textView.currentLanguage, ZedTheme.palette, entryState, lspRange)
+                return (slice, targetRange.location, targetRange, self.textView.currentLanguage, ZedTheme.palette, lookup.state, lookup.isExact, lspRange)
             }
             guard let snapshot, !Task.isCancelled else { return }
 
@@ -2428,19 +2584,35 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                 let resolved = ThemeManager.shared.resolvedColors
                 let plainColor = resolved.tokenColorLookup[snapshot.palette.plainTextHex] ?? resolved.plainText
                 let applyRange = NSRange(location: applyStart, length: applyLength)
+                let baseFont = ThemeManager.shared.editorFont
+                let italicCommentFont = ThemeManager.shared.italicComments ? ThemeManager.shared.editorItalicFont() : nil
+                let commentHex = snapshot.palette.commentHex
                 storage.beginEditing()
                 storage.addAttribute(.foregroundColor, value: plainColor, range: applyRange)
+                if italicCommentFont != nil {
+                    storage.addAttribute(.font, value: baseFont, range: applyRange)
+                }
                 for token in tokens {
                     if token.range.location >= applyStart && token.range.max <= applyStart + applyLength {
                         let color = resolved.tokenColorLookup[token.colorHex] ?? NSColor(hex: token.colorHex)
                         storage.addAttribute(.foregroundColor, value: color, range: token.range)
+                        if let italicCommentFont, token.colorHex == commentHex {
+                            storage.addAttribute(.font, value: italicCommentFont, range: token.range)
+                        }
                     }
                 }
                 storage.endEditing()
 
                 self.highlightedRanges.insert(integersIn: applyRange.location..<applyRange.max)
+                if snapshot.isExact {
+                    self.approximateHighlightedRanges.remove(integersIn: applyRange.location..<applyRange.max)
+                } else {
+                    self.approximateHighlightedRanges.insert(integersIn: applyRange.location..<applyRange.max)
+                    self.scheduleCheckpointConvergenceIfNeeded(language: snapshot.language)
+                }
                 self.viewportHighlightApplyCount += 1
                 self.workspace?.updateRenderLatency(tokenizeMs)
+                PerformanceBenchmark.recordHighlight(durationMs: tokenizeMs)
 
                 if let lspRange = snapshot.lspRange {
                     self.scheduleSemanticTokensOverlay(
@@ -2449,6 +2621,100 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                         expectedRevision: revision
                     )
                 }
+            }
+        }
+    }
+
+    private static func makeInitialCheckpoints(for nsText: NSString, language: CodeLanguage) -> LexicalCheckpointTable {
+        if nsText.length <= 64 * 1024 {
+            return LexicalCheckpointTable.build(for: nsText, language: language)
+        }
+        return LexicalCheckpointTable.initialPartial(
+            for: nsText,
+            language: language,
+            maxInitialLines: LexicalCheckpointTable.defaultInitialLines
+        )
+    }
+
+    private func scheduleCheckpointConvergenceIfNeeded(language: CodeLanguage) {
+        guard !isLargeFileMode, !lexicalCheckpoints.isComplete else { return }
+        checkpointConvergenceTask?.cancel()
+        checkpointGeneration &+= 1
+        let expectedGen = checkpointGeneration
+        let expectedTabID = currentTabID
+        var workingTable = lexicalCheckpoints
+        let snapshotText = textView.textStorage.string
+
+        checkpointConvergenceTask = Task.detached(priority: .background) { [weak self] in
+            let nsText = snapshotText as NSString
+            while !Task.isCancelled && !workingTable.isComplete {
+                guard let convergedRange = workingTable.advanceCheckpoints(
+                    batchLines: LexicalCheckpointTable.defaultBatchLines,
+                    in: nsText,
+                    language: language
+                ) else {
+                    break
+                }
+                let updatedTable = workingTable
+                let shouldContinue = await MainActor.run { [weak self] () -> Bool in
+                    guard let self,
+                          !self.isTornDown,
+                          !self.isLargeFileMode,
+                          self.checkpointGeneration == expectedGen,
+                          self.currentTabID == expectedTabID else {
+                        return false
+                    }
+                    self.lexicalCheckpoints = updatedTable
+                    if !self.approximateHighlightedRanges.isEmpty {
+                        let visible = self.textView.visibleTextRange ?? NSRange(location: 0, length: 0)
+                        let approxSlice = self.approximateHighlightedRanges.intersection(IndexSet(integersIn: convergedRange))
+                        if !approxSlice.isEmpty {
+                            self.highlightedRanges.subtract(approxSlice)
+                            self.approximateHighlightedRanges.subtract(approxSlice)
+                            if visible.length > 0 && approxSlice.intersects(integersIn: visible.location..<visible.max) {
+                                self.scheduleViewportHighlight(debounceMs: 0)
+                            }
+                        }
+                    }
+                    return true
+                }
+                if !shouldContinue { break }
+                await Task.yield()
+            }
+        }
+    }
+
+    private func scheduleBenchAutoScrollIfNeeded() {
+        guard PerformanceBenchmark.claimAutoScrollSlot() else { return }
+        Task { @MainActor [weak self] in
+            // Allow first layout & initial viewport highlight to settle.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !self.isTornDown else { return }
+            PerformanceBenchmark.markFirstFrame()
+            PerformanceBenchmark.sampleFootprint()
+
+            let docHeight = max(self.textView.frame.height, self.scrollView.documentView?.frame.height ?? 0)
+            let visibleHeight = max(1, self.scrollView.documentVisibleRect.height)
+            let maxY = max(0, docHeight - visibleHeight)
+            let steps = 20
+            for idx in 1...steps {
+                guard !self.isTornDown else { break }
+                let targetY = maxY * CGFloat(idx) / CGFloat(steps)
+                let frameStart = DispatchTime.now().uptimeNanoseconds
+                self.scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+                self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+                self.textView.layoutManager.layoutLines()
+                self.scheduleViewportHighlight(debounceMs: 0)
+                let frameMs = Double(DispatchTime.now().uptimeNanoseconds &- frameStart) / 1_000_000.0
+                PerformanceBenchmark.recordScrollFrame(durationMs: frameMs)
+                try? await Task.sleep(nanoseconds: 45_000_000)
+            }
+            // Wait briefly for the last highlight pass to finish.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            PerformanceBenchmark.sampleFootprint()
+            PerformanceBenchmark.emitReportIfNeeded()
+            if PerformanceBenchmark.shouldExitAfterBench {
+                NSApp.terminate(nil)
             }
         }
     }
@@ -2508,6 +2774,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     // MARK: - Find Highlights & LSP Diagnostics Overlay
 
     func applyOverlayAttributes() {
+        scheduleSelectionMatches()
         updateFindEmphases()
         updateDiagnosticEmphases()
     }
@@ -2648,6 +2915,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     // MARK: - Code Completion & Go to Definition
 
     private func handleTypingForCompletion(insertedString: String) {
+        guard textView.selectionManager.textSelections.count == 1 else { return }
         if insertedString.isEmpty {
             if completionState.isVisible {
                 triggerCompletion(forceShow: false)
@@ -2719,7 +2987,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
     func triggerCompletion(forceShow: Bool, triggerCharacter: String? = nil) {
         completionTask?.cancel()
         completionResolveTask?.cancel()
-        guard !isLargeFileMode, !textView.hasMarkedText() else {
+        guard !isLargeFileMode, !textView.hasMarkedText(), textView.selectionManager.textSelections.count == 1 else {
             dismissCompletion()
             return
         }
@@ -2923,13 +3191,16 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
         guard inlineAIState.mode != .dialog else { return }
 
         let tabID = tab.id
+        let fileURL = tab.url
         let fileName = tab.url?.lastPathComponent ?? tab.title
         let language = tab.language.rawValue
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self,
+                      !self.isTornDown,
                       AIAssistantSettings.shared.chatEnabled,
-                      self.displayedTab?.id == tabID,
+                      let liveTab = self.displayedTab,
+                      liveTab.id == tabID,
                       self.inlineAIState.mode != .dialog,
                       !self.completionState.isVisible,
                       self.textView.selectionManager.textSelections.count == 1,
@@ -2939,20 +3210,26 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
                       NSMaxRange(currentSel) <= curStorage.length else { return }
                 let snippet = (curStorage.string as NSString).substring(with: currentSel)
                 guard !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                self.inlineAIState.showPill(
+                let isSensitive = self.workspace?.isTabSensitiveForAI(liveTab)
+                    ?? InlineCompletionEngine.isSensitive(url: fileURL, path: fileURL?.path, fileName: fileName)
+                self.inlineAIState.showPill(target: InlineAISelectionIdentity(
+                    projectRootPath: self.workspace?.aiProjectScopeKey ?? "",
                     tabID: tabID,
-                    range: currentSel,
-                    selectedText: snippet,
+                    fileURL: fileURL,
                     fileName: fileName,
-                    language: language
-                )
+                    language: language,
+                    range: currentSel,
+                    exactText: snippet,
+                    documentVersion: liveTab.contentVersion,
+                    isSensitive: isSensitive
+                ))
             }
         }
         inlineAIPillWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180), execute: item)
     }
 
-    func openInlineAI(initialPrompt: String?, autoSend: Bool) {
+    func openInlineAI(intent: AIRequestIntent? = nil, initialPrompt: String?, autoSend: Bool) {
         inlineAIPillWorkItem?.cancel()
         inlineAIPillWorkItem = nil
 
@@ -2960,7 +3237,7 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             workspace?.statusMessage = L10n("ai.chat.disabled")
             return
         }
-        guard let tab = displayedTab, tab.virtualKey == nil else {
+        guard !isTornDown, let tab = displayedTab, tab.virtualKey == nil else {
             workspace?.statusMessage = L10n("ai.edit.noEditor")
             return
         }
@@ -2974,41 +3251,84 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
 
         let snippet = (storage.string as NSString).substring(with: sel)
         let fileName = tab.url?.lastPathComponent ?? tab.title
-        inlineAIState.openDialog(
+        let resolvedIntent = intent ?? ((autoSend && initialPrompt == L10n("ai.chat.explainPrompt")) ? .explain : .ask)
+        let isSensitive = workspace?.isTabSensitiveForAI(tab)
+            ?? InlineCompletionEngine.isSensitive(url: tab.url, path: tab.url?.path, fileName: fileName)
+        let target = InlineAISelectionIdentity(
+            projectRootPath: workspace?.aiProjectScopeKey ?? "",
             tabID: tab.id,
-            range: sel,
-            selectedText: snippet,
+            fileURL: tab.url,
             fileName: fileName,
             language: tab.language.rawValue,
+            range: sel,
+            exactText: snippet,
+            documentVersion: tab.contentVersion,
+            isSensitive: isSensitive
+        )
+        inlineAIState.openDialog(
+            target: target,
+            intent: resolvedIntent,
             initialPrompt: initialPrompt,
             autoSend: autoSend
         )
         updateInlineAIPopoverLayout()
     }
 
-    private func applyInlineAICode(_ code: String) {
-        guard let expectedTabID = inlineAIState.tabID,
-              displayedTab?.id == expectedTabID,
-              displayedTab?.virtualKey == nil,
-              let storage = textView.textStorage else {
-            workspace?.statusMessage = L10n("ai.edit.noEditor")
-            return
+    func moveInlineAIToSidebar() {
+        guard let workspace else { return }
+        let exported = inlineAIState.exportForSidebar()
+        inlineAIState.dismiss()
+        if let exported {
+            workspace.aiChatStore.adoptConversation(
+                exported.messages,
+                projectKey: workspace.aiProjectScopeKey,
+                endpointSignature: exported.endpointSignature
+            )
         }
-        let range = inlineAIState.selectionRange
-        let original = inlineAIState.selectedText
-        guard NSMaxRange(range) <= storage.length,
-              (storage.string as NSString).substring(with: range) == original else {
+        workspace.showAIChat()
+    }
+
+    @discardableResult
+    func applyInlineAICode(_ code: String, from message: AIChatMessage) -> Bool {
+        let decision = AICodeText.evaluateInlineApply(message: message, code: code)
+        if case .blocked(let reasonKey) = decision {
+            workspace?.statusMessage = L10n(reasonKey)
+            return false
+        }
+        guard !isTornDown,
+              let session = inlineAIState.activeSession,
+              case .full(let expectedSnapshot) = message.selectionContextState,
+              session.toSnapshot().matches(expectedSnapshot) else {
             workspace?.statusMessage = L10n("ai.edit.stale")
-            return
+            return false
+        }
+        guard displayedTab?.id == session.tabID,
+              displayedTab?.virtualKey == nil,
+              textView.textStorage != nil else {
+            workspace?.statusMessage = L10n("ai.edit.noEditor")
+            return false
         }
         var finalCode = code
-        if original.hasSuffix("\n"), !finalCode.hasSuffix("\n") {
+        if session.exactText.hasSuffix("\n"), !finalCode.hasSuffix("\n") {
             finalCode += "\n"
         }
-        replaceRange(range, with: finalCode)
+        let applied = applyVerifiedReplacement(
+            tabID: session.tabID,
+            expectedVersion: session.documentVersion,
+            range: session.range,
+            expectedOriginal: session.exactText,
+            replacement: finalCode
+        )
+        guard applied else {
+            workspace?.statusMessage = (displayedTab?.id == session.tabID && displayedTab?.virtualKey == nil)
+                ? L10n("ai.edit.stale")
+                : L10n("ai.edit.noEditor")
+            return false
+        }
         inlineAIState.dismiss()
         workspace?.statusMessage = L10n("ai.edit.applied")
         window?.makeFirstResponder(textView)
+        return true
     }
 
     private func updateInlineAIPopoverLayout() {
@@ -3336,8 +3656,15 @@ final class HighPerformanceEditorContainerView: NSView, TextViewDelegate, TextAt
             return
         }
         let nsText = textView.textStorage.string as NSString
-        let prefixRange = LocalCompletionProvider.identifierPrefixRange(in: nsText, at: min(offset + 1, nsText.length))
-        let symbolName = prefixRange.length > 0 ? nsText.substring(with: prefixRange) : ""
+        let symbolName = LightweightNavigationService.identifierAt(
+            line: pos.line,
+            character: pos.character,
+            in: nsText as String,
+            language: tab.language
+        ) ?? {
+            let prefixRange = LocalCompletionProvider.identifierPrefixRange(in: nsText, at: min(offset + 1, nsText.length))
+            return prefixRange.length > 0 ? nsText.substring(with: prefixRange) : ""
+        }()
         workspace.findReferences(for: tab, line: pos.line, character: pos.character, symbolName: symbolName)
     }
 
@@ -3827,7 +4154,16 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
                 view?.highlightAndScroll(to: range)
             },
             replaceText: { [weak view] range, replacement in
-                view?.replaceRange(range, with: replacement)
+                _ = view?.replaceRange(range, with: replacement)
+            },
+            applyVerifiedTextReplacement: { [weak view] tabID, expectedVersion, range, expectedOriginal, replacement in
+                view?.applyVerifiedReplacement(
+                    tabID: tabID,
+                    expectedVersion: expectedVersion,
+                    range: range,
+                    expectedOriginal: expectedOriginal,
+                    replacement: replacement
+                ) ?? false
             },
             replaceAllText: { [weak view] newText in
                 view?.replaceEntireDocument(with: newText)

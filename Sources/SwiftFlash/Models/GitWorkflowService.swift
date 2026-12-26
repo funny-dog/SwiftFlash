@@ -93,11 +93,8 @@ enum GitErrorDiagnostics {
     }
 
     @MainActor
-    static func friendlyMessage(for result: ProcessRunResult, fallbackKey: String) -> String {
-        let raw = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let classified = classify(raw.isEmpty ? result.stdout : raw, timedOut: result.timedOut)
-        let detail = classified.message
-        switch classified.category {
+    static func friendlyMessage(category: GitErrorCategory, detail: String, fallbackKey: String) -> String {
+        switch category {
         case .authFailed:
             return L10n("git.error.authFailed") + (detail.isEmpty ? "" : " — \(detail)")
         case .networkFailed:
@@ -117,6 +114,13 @@ enum GitErrorDiagnostics {
         case .other:
             return detail.isEmpty ? L10n(fallbackKey) : detail
         }
+    }
+
+    @MainActor
+    static func friendlyMessage(for result: ProcessRunResult, fallbackKey: String) -> String {
+        let raw = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let classified = classify(raw.isEmpty ? result.stdout : raw, timedOut: result.timedOut)
+        return friendlyMessage(category: classified.category, detail: classified.message, fallbackKey: fallbackKey)
     }
 }
 
@@ -154,6 +158,68 @@ enum GitDiffLineKind: Equatable, Sendable {
     case header
 }
 
+enum GitDiffLoadState: Equatable, Sendable {
+    case loading
+    case ready
+    case timedOut(message: String)
+    case failed(message: String, detail: String?, category: GitErrorCategory)
+}
+
+enum GitDiffFetchOutcome: Equatable, Sendable {
+    case diff(String, isTruncated: Bool)
+    case noDiff
+    case timedOut(detail: String)
+    case error(exitCode: Int32, category: GitErrorCategory, sanitizedDetail: String)
+
+    var diffText: String {
+        if case .diff(let text, _) = self { return text }
+        return ""
+    }
+
+    var isTruncated: Bool {
+        if case .diff(_, let truncated) = self { return truncated }
+        return false
+    }
+
+    @MainActor
+    func localizedErrorMessage(fallbackKey: String = "git.diff.failed") -> String {
+        switch self {
+        case .diff, .noDiff:
+            return ""
+        case .timedOut(let detail):
+            return GitErrorDiagnostics.friendlyMessage(category: .timeout, detail: detail, fallbackKey: fallbackKey)
+        case .error(_, let category, let detail):
+            return GitErrorDiagnostics.friendlyMessage(category: category, detail: detail, fallbackKey: fallbackKey)
+        }
+    }
+}
+
+struct GitDiffFileSection: Identifiable, Equatable, Sendable {
+    let id: Int
+    let oldPath: String?
+    let newPath: String?
+    let isBinary: Bool
+    let isNewFile: Bool
+    let isDeleted: Bool
+    let isRenamed: Bool
+    let startRowIndex: Int
+    let endRowIndex: Int
+    let hunkRowIndices: [Int]
+
+    var displayPath: String? {
+        if let newPath, !newPath.isEmpty { return newPath }
+        if let oldPath, !oldPath.isEmpty { return oldPath }
+        return nil
+    }
+
+    /// Relative path safe to open in the current working tree (nil when deleted).
+    var navigablePath: String? {
+        guard !isDeleted else { return nil }
+        guard let newPath, !newPath.isEmpty else { return nil }
+        return newPath
+    }
+}
+
 struct GitSideBySideRow: Identifiable, Equatable, Sendable {
     let id: Int
     let oldLineNumber: Int?
@@ -162,6 +228,8 @@ struct GitSideBySideRow: Identifiable, Equatable, Sendable {
     let newLineNumber: Int?
     let newText: String
     let newKind: GitDiffLineKind
+    var fileSectionIndex: Int? = nil
+    var filePath: String? = nil
 }
 
 struct GitParsedDiffDocument: Equatable, Sendable {
@@ -172,6 +240,32 @@ struct GitParsedDiffDocument: Equatable, Sendable {
     let isRenamed: Bool
     let isTruncatedForPerformance: Bool
     let relativePath: String?
+    var fileSections: [GitDiffFileSection] = []
+
+    var hasBinaryFiles: Bool {
+        isBinary || fileSections.contains(where: \.isBinary)
+    }
+
+    var binaryFileSections: [GitDiffFileSection] {
+        fileSections.filter(\.isBinary)
+    }
+
+    func fileSection(for row: GitSideBySideRow) -> GitDiffFileSection? {
+        if let idx = row.fileSectionIndex, fileSections.indices.contains(idx) {
+            return fileSections[idx]
+        }
+        if let path = row.filePath {
+            return fileSections.first { $0.newPath == path || $0.oldPath == path }
+        }
+        return fileSections.count == 1 ? fileSections[0] : nil
+    }
+
+    func fileSection(forHunkIndex hunkIndex: Int) -> GitDiffFileSection? {
+        guard hunkRowIndices.indices.contains(hunkIndex) else { return nil }
+        let rowIndex = hunkRowIndices[hunkIndex]
+        guard rows.indices.contains(rowIndex) else { return nil }
+        return fileSection(for: rows[rowIndex])
+    }
 }
 
 struct GitDiffSessionContext: Equatable, Sendable {
@@ -194,6 +288,8 @@ struct GitDiffSessionContext: Equatable, Sendable {
     var ignoreWhitespace: Bool = false
     var parsed: GitParsedDiffDocument
     var currentHunkIndex: Int = 0
+    var loadState: GitDiffLoadState = .ready
+    var mappableHistoricalPaths: Set<String>? = nil
 }
 
 // MARK: - B5: Merge Conflict Models & Parser
@@ -215,6 +311,7 @@ struct GitMergeConflictBlock: Identifiable, Equatable, Sendable {
     let currentLines: [String]
     let baseLines: [String]
     let incomingLines: [String]
+    let rawBlockText: String
 }
 
 struct GitMergeConflictParseResult: Equatable, Sendable {
@@ -222,18 +319,80 @@ struct GitMergeConflictParseResult: Equatable, Sendable {
     let hasMalformedMarkers: Bool
 }
 
+enum MergeConflictResolveOutcome: Equatable, Sendable {
+    case resolved(String)
+    case stale
+    case malformed
+}
+
 enum GitMergeConflictParser {
+    private struct ParsedLine {
+        let text: String
+        let ending: String // "\r\n", "\n", or ""
+        var raw: String { text + ending }
+    }
+
+    private static func splitLines(_ content: String) -> [ParsedLine] {
+        guard !content.isEmpty else { return [] }
+        let utf8 = content.utf8
+        var lines: [ParsedLine] = []
+        var lineStart = utf8.startIndex
+        var idx = lineStart
+
+        while idx < utf8.endIndex {
+            let byte = utf8[idx]
+            if byte == 0x0A { // \n
+                let text = String(content[lineStart..<idx])
+                let next = utf8.index(after: idx)
+                lines.append(ParsedLine(text: text, ending: "\n"))
+                lineStart = next
+                idx = next
+            } else if byte == 0x0D { // \r
+                let next = utf8.index(after: idx)
+                if next < utf8.endIndex && utf8[next] == 0x0A { // \r\n
+                    let text = String(content[lineStart..<idx])
+                    let after = utf8.index(after: next)
+                    lines.append(ParsedLine(text: text, ending: "\r\n"))
+                    lineStart = after
+                    idx = after
+                } else {
+                    idx = next
+                }
+            } else {
+                idx = utf8.index(after: idx)
+            }
+        }
+
+        if lineStart < utf8.endIndex {
+            let text = String(content[lineStart..<utf8.endIndex])
+            lines.append(ParsedLine(text: text, ending: ""))
+        }
+        return lines
+    }
+
+    private static func isSeparatorLine(_ text: String) -> Bool {
+        text.hasPrefix("=======") && text.trimmingCharacters(in: .whitespaces).allSatisfy({ $0 == "=" })
+    }
+
+    private static func linesIdentical(_ lhs: [String], _ rhs: [String]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) where !DocumentPolicy.identical(a, b) {
+            return false
+        }
+        return true
+    }
+
     static func parse(in content: String) -> GitMergeConflictParseResult {
         guard content.contains("<<<<<<<") || content.contains(">>>>>>>") else {
             return GitMergeConflictParseResult(blocks: [], hasMalformedMarkers: false)
         }
-        let lines = content.components(separatedBy: "\n")
+        let lines = splitLines(content)
         var blocks: [GitMergeConflictBlock] = []
         var malformed = false
         var i = 0
 
         while i < lines.count {
-            let line = lines[i]
+            let line = lines[i].text
             if line.hasPrefix("<<<<<<<") {
                 let start = i
                 let currentLabel = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
@@ -242,7 +401,7 @@ enum GitMergeConflictParser {
                 var endIdx: Int? = nil
                 var j = i + 1
                 while j < lines.count {
-                    let inner = lines[j]
+                    let inner = lines[j].text
                     if inner.hasPrefix("<<<<<<<") {
                         // Nested or unclosed start marker
                         malformed = true
@@ -253,7 +412,7 @@ enum GitMergeConflictParser {
                             break
                         }
                         baseIdx = j
-                    } else if inner.hasPrefix("=======") && inner.trimmingCharacters(in: .whitespaces).allSatisfy({ $0 == "=" }) {
+                    } else if isSeparatorLine(inner) {
                         if sepIdx != nil {
                             malformed = true
                             break
@@ -271,15 +430,16 @@ enum GitMergeConflictParser {
                 }
                 if let sep = sepIdx, let end = endIdx {
                     let curEnd = baseIdx ?? sep
-                    let currentLines = start + 1 <= curEnd ? Array(lines[(start + 1)..<curEnd]) : []
+                    let currentLines = start + 1 <= curEnd ? lines[(start + 1)..<curEnd].map(\.text) : []
                     let baseLines: [String]
                     if let base = baseIdx, base + 1 <= sep {
-                        baseLines = Array(lines[(base + 1)..<sep])
+                        baseLines = lines[(base + 1)..<sep].map(\.text)
                     } else {
                         baseLines = []
                     }
-                    let incomingLines = sep + 1 <= end ? Array(lines[(sep + 1)..<end]) : []
-                    let incomingLabel = String(lines[end].dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    let incomingLines = sep + 1 <= end ? lines[(sep + 1)..<end].map(\.text) : []
+                    let incomingLabel = String(lines[end].text.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    let rawBlockText = lines[start...end].map(\.raw).joined()
                     blocks.append(GitMergeConflictBlock(
                         startLine: start,
                         baseLine: baseIdx,
@@ -289,7 +449,8 @@ enum GitMergeConflictParser {
                         incomingLabel: incomingLabel,
                         currentLines: currentLines,
                         baseLines: baseLines,
-                        incomingLines: incomingLines
+                        incomingLines: incomingLines,
+                        rawBlockText: rawBlockText
                     ))
                     i = end + 1
                     continue
@@ -312,35 +473,105 @@ enum GitMergeConflictParser {
         return !parsed.blocks.isEmpty || parsed.hasMalformedMarkers
     }
 
-    /// Resolves a single conflict block only if the block matches exact lines in `content`.
+    /// Verifies the target block's exact original bytes and structure before resolving,
+    /// preserving surrounding lines and original LF/CRLF line endings (including EOF without trailing newline).
+    static func resolveDetailed(
+        block: GitMergeConflictBlock,
+        strategy: MergeConflictResolution,
+        in content: String
+    ) -> MergeConflictResolveOutcome {
+        guard block.startLine >= 0,
+              block.startLine < block.separatorLine,
+              block.separatorLine < block.endLine else {
+            return .malformed
+        }
+        if let baseLine = block.baseLine {
+            guard block.startLine < baseLine, baseLine < block.separatorLine else {
+                return .malformed
+            }
+        }
+
+        var lines = splitLines(content)
+        guard block.endLine < lines.count else {
+            return .stale
+        }
+
+        let currentBlockSlice = lines[block.startLine...block.endLine].map(\.raw).joined()
+        guard DocumentPolicy.identical(currentBlockSlice, block.rawBlockText) else {
+            return .stale
+        }
+
+        guard lines[block.startLine].text.hasPrefix("<<<<<<<"),
+              isSeparatorLine(lines[block.separatorLine].text),
+              lines[block.endLine].text.hasPrefix(">>>>>>>") else {
+            return .malformed
+        }
+        if let baseLine = block.baseLine {
+            guard lines[baseLine].text.hasPrefix("|||||||") else {
+                return .malformed
+            }
+        }
+
+        // Verify no nested conflict markers exist inside the block body.
+        for idx in (block.startLine + 1)..<block.endLine {
+            if idx == block.baseLine || idx == block.separatorLine { continue }
+            let inner = lines[idx].text
+            if inner.hasPrefix("<<<<<<<") || inner.hasPrefix("|||||||") || isSeparatorLine(inner) || inner.hasPrefix(">>>>>>>") {
+                return .malformed
+            }
+        }
+
+        let curEnd = block.baseLine ?? block.separatorLine
+        let liveCurrent = block.startLine + 1 <= curEnd ? Array(lines[(block.startLine + 1)..<curEnd]) : []
+        let liveBase: [ParsedLine]
+        if let baseLine = block.baseLine, baseLine + 1 <= block.separatorLine {
+            liveBase = Array(lines[(baseLine + 1)..<block.separatorLine])
+        } else {
+            liveBase = []
+        }
+        let liveIncoming = block.separatorLine + 1 <= block.endLine ? Array(lines[(block.separatorLine + 1)..<block.endLine]) : []
+
+        guard linesIdentical(liveCurrent.map(\.text), block.currentLines),
+              linesIdentical(liveBase.map(\.text), block.baseLines),
+              linesIdentical(liveIncoming.map(\.text), block.incomingLines) else {
+            return .stale
+        }
+
+        var replacementLines: [ParsedLine]
+        switch strategy {
+        case .keepCurrent:
+            replacementLines = liveCurrent
+        case .keepIncoming:
+            replacementLines = liveIncoming
+        case .keepBoth:
+            replacementLines = liveCurrent + liveIncoming
+        }
+
+        let endLineEnding = lines[block.endLine].ending
+        if endLineEnding.isEmpty {
+            if !replacementLines.isEmpty {
+                let lastIdx = replacementLines.count - 1
+                replacementLines[lastIdx] = ParsedLine(text: replacementLines[lastIdx].text, ending: "")
+            } else if block.startLine > 0 {
+                let prevIdx = block.startLine - 1
+                lines[prevIdx] = ParsedLine(text: lines[prevIdx].text, ending: "")
+            }
+        }
+
+        lines.replaceSubrange(block.startLine...block.endLine, with: replacementLines)
+        return .resolved(lines.map(\.raw).joined())
+    }
+
+    /// Resolves a single conflict block only if the block matches exact original content in `content`.
     static func resolve(
         block: GitMergeConflictBlock,
         strategy: MergeConflictResolution,
         in content: String
     ) -> String? {
-        var lines = content.components(separatedBy: "\n")
-        guard block.startLine >= 0,
-              block.endLine < lines.count,
-              block.startLine < block.separatorLine,
-              block.separatorLine < block.endLine,
-              lines[block.startLine].hasPrefix("<<<<<<<"),
-              lines[block.separatorLine].hasPrefix("======="),
-              lines[block.endLine].hasPrefix(">>>>>>>") else {
-            return nil
+        if case .resolved(let updated) = resolveDetailed(block: block, strategy: strategy, in: content) {
+            return updated
         }
-
-        let replacementLines: [String]
-        switch strategy {
-        case .keepCurrent:
-            replacementLines = block.currentLines
-        case .keepIncoming:
-            replacementLines = block.incomingLines
-        case .keepBoth:
-            replacementLines = block.currentLines + block.incomingLines
-        }
-
-        lines.replaceSubrange(block.startLine...block.endLine, with: replacementLines)
-        return lines.joined(separator: "\n")
+        return nil
     }
 }
 
@@ -362,12 +593,34 @@ final class GitWorkflowState {
     var commitFilesByHash: [String: [GitCommitFileChange]] = [:]
 
     @ObservationIgnored var comparisonTask: Task<Void, Never>?
+    @ObservationIgnored var comparisonKey: String? = nil
+    @ObservationIgnored var diffLoadTasksByKey: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var diffRequestTokensByKey: [String: UInt64] = [:]
+    @ObservationIgnored var nextDiffRequestToken: UInt64 = 0
+    @ObservationIgnored var diffFetcherOverride: (@Sendable (
+        _ source: GitDiffSessionContext.Source,
+        _ ignoreWhitespace: Bool,
+        _ hasHead: Bool,
+        _ repoDir: URL
+    ) async -> GitDiffFetchOutcome)? = nil
     var diffSessionsByKey: [String: GitDiffSessionContext] = [:]
     var lastGitError: String? = nil
     var lastGitErrorDetail: String? = nil
     var lastGitErrorCategory: GitErrorCategory? = nil
     var lastGitSuccess: String? = nil
     var activeRemoteOperationMessage: String? = nil
+    var mergeConflictRefreshRevision: UInt64 = 0
+
+    func cancelAndInvalidateDiffLoad(forKey key: String) {
+        nextDiffRequestToken &+= 1
+        diffRequestTokensByKey[key] = nil
+        diffLoadTasksByKey.removeValue(forKey: key)?.cancel()
+        if comparisonKey == key {
+            comparisonTask?.cancel()
+            comparisonTask = nil
+            comparisonKey = nil
+        }
+    }
 
     func reset() {
         stashes = []
@@ -380,12 +633,21 @@ final class GitWorkflowState {
         expandedCommitHash = nil
         commitFilesByHash = [:]
         comparisonTask?.cancel()
+        comparisonTask = nil
+        comparisonKey = nil
+        for task in diffLoadTasksByKey.values {
+            task.cancel()
+        }
+        diffLoadTasksByKey.removeAll()
+        nextDiffRequestToken &+= 1
+        diffRequestTokensByKey.removeAll()
         diffSessionsByKey = [:]
         lastGitError = nil
         lastGitErrorDetail = nil
         lastGitErrorCategory = nil
         lastGitSuccess = nil
         activeRemoteOperationMessage = nil
+        mergeConflictRefreshRevision = 0
     }
 }
 
@@ -604,28 +866,227 @@ extension GitService {
     }
 
     private static let diffHunkHeaderRegex = try! NSRegularExpression(pattern: #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#)
+    private static let truncationMarkerRegex = try! NSRegularExpression(pattern: #"\n\.\.\. \[Output truncated at \d+ MB limit\]\n?$"#)
 
-    static func parseSideBySideDiff(_ unifiedDiff: String, relativePath: String? = nil) -> GitParsedDiffDocument {
-        let lines = unifiedDiff.components(separatedBy: "\n")
-        let isBinary = lines.contains { $0 == "GIT binary patch" || ($0.hasPrefix("Binary files ") && $0.hasSuffix(" differ")) }
-        let isRenamed = lines.contains { $0.hasPrefix("rename from ") || $0.hasPrefix("rename to ") }
+    /// Decodes a Git C-quoted path (including UTF-8 `\NNN` octal escapes) or returns an unquoted path as-is.
+    static func decodeGitDiffPath(_ raw: String) -> String {
+        guard raw.hasPrefix("\""), raw.hasSuffix("\""), raw.count >= 2 else { return raw }
+        let inner = raw.dropFirst().dropLast()
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(inner.utf8.count)
+        let scalars = Array(inner.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
+                if next.value >= 48 && next.value <= 55 { // '0'...'7'
+                    var val = Int(next.value - 48)
+                    var consumed = 2
+                    for extra in 1...2 where i + 1 + extra < scalars.count {
+                        let d = scalars[i + 1 + extra]
+                        if d.value >= 48 && d.value <= 55 {
+                            val = val * 8 + Int(d.value - 48)
+                            consumed += 1
+                        } else {
+                            break
+                        }
+                    }
+                    bytes.append(UInt8(truncatingIfNeeded: val))
+                    i += consumed
+                    continue
+                }
+                switch next {
+                case "\"": bytes.append(0x22)
+                case "\\": bytes.append(0x5C)
+                case "t": bytes.append(0x09)
+                case "n": bytes.append(0x0A)
+                case "r": bytes.append(0x0D)
+                case "a": bytes.append(0x07)
+                case "b": bytes.append(0x08)
+                case "f": bytes.append(0x0C)
+                case "v": bytes.append(0x0B)
+                default:
+                    bytes.append(0x5C)
+                    bytes.append(contentsOf: String(next).utf8)
+                }
+                i += 2
+            } else {
+                bytes.append(contentsOf: String(s).utf8)
+                i += 1
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
 
-        if isBinary {
-            return GitParsedDiffDocument(
-                rawUnifiedDiff: unifiedDiff,
-                rows: [],
-                hunkRowIndices: [],
-                isBinary: true,
-                isRenamed: isRenamed,
-                isTruncatedForPerformance: false,
-                relativePath: relativePath
-            )
+    private static func stripUnquotedTrailingTabAnnotation(_ raw: String) -> String {
+        var inQuotes = false
+        var escaped = false
+        var idx = raw.startIndex
+        while idx < raw.endIndex {
+            let ch = raw[idx]
+            if escaped {
+                escaped = false
+            } else if ch == "\\" && inQuotes {
+                escaped = true
+            } else if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch == "\t" && !inQuotes {
+                return String(raw[..<idx])
+            }
+            idx = raw.index(after: idx)
+        }
+        return raw
+    }
+
+    private static func normalizeGitPrefixedPath(_ token: String, expectedPrefix: String) -> (path: String?, isDevNull: Bool, isGitPrefixed: Bool) {
+        let stripped = stripUnquotedTrailingTabAnnotation(token)
+        let decoded = decodeGitDiffPath(stripped)
+        if decoded == "/dev/null" {
+            return (nil, true, true)
+        }
+        if decoded.hasPrefix(expectedPrefix) {
+            return (String(decoded.dropFirst(expectedPrefix.count)), false, true)
+        }
+        return (decoded, false, false)
+    }
+
+    private static func parseDiffGitHeaderPaths(_ line: String) -> (oldPath: String?, newPath: String?) {
+        guard line.hasPrefix("diff --git ") else { return (nil, nil) }
+        let rest = String(line.dropFirst("diff --git ".count))
+        guard !rest.isEmpty else { return (nil, nil) }
+
+        func readToken(from s: Substring) -> (token: String, remainder: Substring)? {
+            let trimmed = s.drop(while: { $0 == " " })
+            guard let first = trimmed.first else { return nil }
+            if first == "\"" {
+                var escaped = false
+                var idx = trimmed.index(after: trimmed.startIndex)
+                while idx < trimmed.endIndex {
+                    let ch = trimmed[idx]
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        let end = trimmed.index(after: idx)
+                        return (String(trimmed[..<end]), trimmed[end...])
+                    }
+                    idx = trimmed.index(after: idx)
+                }
+                return (String(trimmed), trimmed[trimmed.endIndex...])
+            }
+            return nil
         }
 
-        var isTruncated = lines.count > maxStructuredDiffLines || unifiedDiff.utf8.count > maxDiffOutputBytes
+        // Handle quoted first or second tokens cleanly.
+        if rest.hasPrefix("\"") {
+            if let (leftToken, afterLeft) = readToken(from: rest[...]) {
+                let rightSub = afterLeft.drop(while: { $0 == " " })
+                let rightToken: String
+                if rightSub.hasPrefix("\""), let (quotedRight, _) = readToken(from: rightSub) {
+                    rightToken = quotedRight
+                } else {
+                    rightToken = String(rightSub)
+                }
+                let l = normalizeGitPrefixedPath(leftToken, expectedPrefix: "a/")
+                let r = normalizeGitPrefixedPath(rightToken, expectedPrefix: "b/")
+                return (l.isGitPrefixed ? l.path : nil, r.isGitPrefixed ? r.path : nil)
+            }
+        }
+
+        // Handle unquoted left token followed by quoted right token (`diff --git a/old "b/new"`).
+        if let quoteRange = rest.range(of: " \"b/") {
+            let leftToken = String(rest[..<quoteRange.lowerBound])
+            let rightToken = String(rest[rest.index(after: quoteRange.lowerBound)...])
+            let l = normalizeGitPrefixedPath(leftToken, expectedPrefix: "a/")
+            let r = normalizeGitPrefixedPath(rightToken, expectedPrefix: "b/")
+            return (l.isGitPrefixed ? l.path : nil, r.isGitPrefixed ? r.path : nil)
+        }
+
+        // Unquoted tokens: look for `" b/"` delimiter (prefer equal-path midpoint when filename itself contains `" b/"`).
+        if rest.hasPrefix("a/") {
+            var splitRanges: [Range<String.Index>] = []
+            var searchStart = rest.startIndex
+            while let range = rest.range(of: " b/", range: searchStart..<rest.endIndex) {
+                splitRanges.append(range)
+                searchStart = range.upperBound
+            }
+            if splitRanges.count == 1 {
+                let r = splitRanges[0]
+                let oldP = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<r.lowerBound])
+                let newP = String(rest[r.upperBound...])
+                return (oldP, newP)
+            }
+            for r in splitRanges {
+                let oldP = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<r.lowerBound])
+                let newP = String(rest[r.upperBound...])
+                if oldP == newP {
+                    return (oldP, newP)
+                }
+            }
+            if let first = splitRanges.first {
+                let oldP = String(rest[rest.index(rest.startIndex, offsetBy: 2)..<first.lowerBound])
+                let newP = String(rest[first.upperBound...])
+                return (oldP, newP)
+            }
+        }
+
+        // `git diff --no-index -- /dev/null <path>` can emit `diff --git a/dev/null b/<path>` or `diff --git /dev/null b/<path>`.
+        if rest.hasPrefix("/dev/null b/") {
+            let newP = String(rest.dropFirst("/dev/null b/".count))
+            return (nil, decodeGitDiffPath(newP))
+        }
+        return (nil, nil)
+    }
+
+    private static func parseBinaryFilesLine(_ line: String) -> (oldPath: String?, newPath: String?, isNewFile: Bool, isDeleted: Bool)? {
+        guard line.hasPrefix("Binary files "), line.hasSuffix(" differ") else { return nil }
+        let inner = String(line.dropFirst("Binary files ".count).dropLast(" differ".count))
+        guard let split = inner.range(of: " and ") else { return nil }
+        let leftRaw = String(inner[..<split.lowerBound])
+        let rightRaw = String(inner[split.upperBound...])
+        let left = normalizeGitPrefixedPath(leftRaw, expectedPrefix: "a/")
+        let right = normalizeGitPrefixedPath(rightRaw, expectedPrefix: "b/")
+        return (
+            oldPath: left.isDevNull ? nil : left.path,
+            newPath: right.isDevNull ? nil : right.path,
+            isNewFile: left.isDevNull,
+            isDeleted: right.isDevNull
+        )
+    }
+
+    static func parseSideBySideDiff(
+        _ unifiedDiff: String,
+        relativePath: String? = nil,
+        isOutputTruncated: Bool = false
+    ) -> GitParsedDiffDocument {
+        let lines = unifiedDiff.components(separatedBy: "\n")
+        var isTruncated = isOutputTruncated || lines.count > maxStructuredDiffLines || unifiedDiff.utf8.count > maxDiffOutputBytes
         let cappedLines = lines.prefix(maxStructuredDiffLines)
         let headerRegex = Self.diffHunkHeaderRegex
 
+        struct SectionBuilder {
+            let id: Int
+            var oldPath: String?
+            var newPath: String?
+            var isBinary: Bool = false
+            var isNewFile: Bool = false
+            var isDeleted: Bool = false
+            var isRenamed: Bool = false
+            var startRowIndex: Int
+            var hunkRowIndices: [Int] = []
+
+            var preferredPath: String? {
+                if !isDeleted, let newPath, !newPath.isEmpty { return newPath }
+                if let newPath, !newPath.isEmpty { return newPath }
+                if let oldPath, !oldPath.isEmpty { return oldPath }
+                return nil
+            }
+        }
+
+        var sections: [GitDiffFileSection] = []
+        var activeSection: SectionBuilder? = nil
         var rows: [GitSideBySideRow] = []
         var hunkIndices: [Int] = []
         var oldNum = 0
@@ -633,9 +1094,13 @@ extension GitService {
         var pendingDeletes: [(Int, String)] = []
         var pendingAdds: [(Int, String)] = []
         var rowID = 0
+        var sawBinaryMarker = false
+        var sawRenameMarker = false
 
         func flushPending() {
             let maxCount = max(pendingDeletes.count, pendingAdds.count)
+            let secIdx = activeSection?.id
+            let secPath = activeSection?.preferredPath
             for idx in 0..<maxCount {
                 let d = idx < pendingDeletes.count ? pendingDeletes[idx] : nil
                 let a = idx < pendingAdds.count ? pendingAdds[idx] : nil
@@ -646,7 +1111,9 @@ extension GitService {
                     oldKind: d != nil ? .deleted : .empty,
                     newLineNumber: a?.0,
                     newText: a?.1 ?? "",
-                    newKind: a != nil ? .added : .empty
+                    newKind: a != nil ? .added : .empty,
+                    fileSectionIndex: secIdx,
+                    filePath: secPath
                 ))
                 rowID += 1
             }
@@ -654,8 +1121,47 @@ extension GitService {
             pendingAdds.removeAll(keepingCapacity: true)
         }
 
-        var detectedPath = relativePath
+        func finalizeActiveSection() {
+            flushPending()
+            guard let builder = activeSection else { return }
+            let endIdx = rows.count
+            let finalized = GitDiffFileSection(
+                id: builder.id,
+                oldPath: builder.oldPath,
+                newPath: builder.newPath,
+                isBinary: builder.isBinary,
+                isNewFile: builder.isNewFile,
+                isDeleted: builder.isDeleted,
+                isRenamed: builder.isRenamed,
+                startRowIndex: builder.startRowIndex,
+                endRowIndex: endIdx,
+                hunkRowIndices: builder.hunkRowIndices
+            )
+            let resolvedPath = finalized.navigablePath ?? finalized.displayPath
+            if builder.startRowIndex < endIdx {
+                for rIdx in builder.startRowIndex..<endIdx {
+                    if rows[rIdx].fileSectionIndex == builder.id {
+                        rows[rIdx].filePath = resolvedPath
+                    }
+                }
+            }
+            sections.append(finalized)
+            activeSection = nil
+        }
+
+        func ensureImplicitSection() {
+            if activeSection == nil {
+                activeSection = SectionBuilder(
+                    id: sections.count,
+                    oldPath: nil,
+                    newPath: nil,
+                    startRowIndex: rows.count
+                )
+            }
+        }
+
         var inHunk = false
+        var inBinaryPayload = false
         for raw in cappedLines {
             let line: String
             if raw.utf8.count > 4096 {
@@ -664,10 +1170,159 @@ extension GitService {
             } else {
                 line = raw
             }
-            if line.hasPrefix("diff --git ") { inHunk = false }
-            if !inHunk && line.hasPrefix("+++ b/") && detectedPath == nil {
-                detectedPath = unquoteGitPath(String(line.dropFirst(6)))
+
+            if line.hasPrefix("diff --git ") {
+                finalizeActiveSection()
+                inHunk = false
+                inBinaryPayload = false
+                let parsedPaths = parseDiffGitHeaderPaths(line)
+                let newID = sections.count
+                activeSection = SectionBuilder(
+                    id: newID,
+                    oldPath: parsedPaths.oldPath,
+                    newPath: parsedPaths.newPath,
+                    startRowIndex: rows.count
+                )
+                rows.append(GitSideBySideRow(
+                    id: rowID,
+                    oldLineNumber: nil,
+                    oldText: line,
+                    oldKind: .header,
+                    newLineNumber: nil,
+                    newText: "",
+                    newKind: .header,
+                    fileSectionIndex: newID,
+                    filePath: activeSection?.preferredPath
+                ))
+                rowID += 1
+                continue
             }
+
+            if inBinaryPayload {
+                continue
+            }
+
+            if !inHunk {
+                if line == "GIT binary patch" || (line.hasPrefix("Binary files ") && line.hasSuffix(" differ")) {
+                    flushPending()
+                    sawBinaryMarker = true
+                    ensureImplicitSection()
+                    activeSection?.isBinary = true
+                    if let parsedBin = parseBinaryFilesLine(line) {
+                        if let oldP = parsedBin.oldPath { activeSection?.oldPath = oldP }
+                        if let newP = parsedBin.newPath { activeSection?.newPath = newP }
+                        if parsedBin.isNewFile {
+                            activeSection?.isNewFile = true
+                            activeSection?.oldPath = nil
+                        }
+                        if parsedBin.isDeleted {
+                            activeSection?.isDeleted = true
+                            activeSection?.newPath = nil
+                        }
+                    }
+                    if line == "GIT binary patch" {
+                        inBinaryPayload = true
+                    }
+                    rows.append(GitSideBySideRow(
+                        id: rowID,
+                        oldLineNumber: nil,
+                        oldText: line,
+                        oldKind: .header,
+                        newLineNumber: nil,
+                        newText: line,
+                        newKind: .header,
+                        fileSectionIndex: activeSection?.id,
+                        filePath: activeSection?.preferredPath
+                    ))
+                    rowID += 1
+                    continue
+                }
+
+                if line.hasPrefix("new file mode ") {
+                    flushPending()
+                    ensureImplicitSection()
+                    activeSection?.isNewFile = true
+                    activeSection?.oldPath = nil
+                    continue
+                }
+
+                if line.hasPrefix("deleted file mode ") {
+                    flushPending()
+                    ensureImplicitSection()
+                    activeSection?.isDeleted = true
+                    activeSection?.newPath = nil
+                    continue
+                }
+
+                if line.hasPrefix("rename from ") {
+                    flushPending()
+                    sawRenameMarker = true
+                    ensureImplicitSection()
+                    activeSection?.isRenamed = true
+                    activeSection?.oldPath = decodeGitDiffPath(String(line.dropFirst("rename from ".count)))
+                    continue
+                }
+
+                if line.hasPrefix("rename to ") {
+                    flushPending()
+                    sawRenameMarker = true
+                    ensureImplicitSection()
+                    activeSection?.isRenamed = true
+                    activeSection?.newPath = decodeGitDiffPath(String(line.dropFirst("rename to ".count)))
+                    continue
+                }
+
+                if line.hasPrefix("copy from ") {
+                    flushPending()
+                    ensureImplicitSection()
+                    activeSection?.oldPath = decodeGitDiffPath(String(line.dropFirst("copy from ".count)))
+                    continue
+                }
+
+                if line.hasPrefix("copy to ") {
+                    flushPending()
+                    ensureImplicitSection()
+                    activeSection?.newPath = decodeGitDiffPath(String(line.dropFirst("copy to ".count)))
+                    continue
+                }
+
+                if line.hasPrefix("--- ") {
+                    flushPending()
+                    let parsed = normalizeGitPrefixedPath(String(line.dropFirst(4)), expectedPrefix: "a/")
+                    if parsed.isGitPrefixed {
+                        ensureImplicitSection()
+                        if parsed.isDevNull {
+                            activeSection?.isNewFile = true
+                            activeSection?.oldPath = nil
+                        } else {
+                            activeSection?.oldPath = parsed.path
+                        }
+                    }
+                    continue
+                }
+
+                if line.hasPrefix("+++ ") {
+                    flushPending()
+                    let parsed = normalizeGitPrefixedPath(String(line.dropFirst(4)), expectedPrefix: "b/")
+                    if parsed.isGitPrefixed {
+                        ensureImplicitSection()
+                        if parsed.isDevNull {
+                            activeSection?.isDeleted = true
+                            activeSection?.newPath = nil
+                        } else {
+                            activeSection?.newPath = parsed.path
+                        }
+                    }
+                    continue
+                }
+
+                if line.hasPrefix("index ") || line.hasPrefix("old mode ") || line.hasPrefix("new mode ")
+                    || line.hasPrefix("similarity index ") || line.hasPrefix("dissimilarity index ") {
+                    flushPending()
+                    continue
+                }
+            }
+
             if line.hasPrefix("@@ ") {
                 inHunk = true
                 flushPending()
@@ -676,7 +1331,9 @@ extension GitService {
                     oldNum = Int(ns.substring(with: m.range(at: 1))) ?? 1
                     newNum = Int(ns.substring(with: m.range(at: 2))) ?? 1
                 }
-                hunkIndices.append(rows.count)
+                let hunkRowIdx = rows.count
+                hunkIndices.append(hunkRowIdx)
+                activeSection?.hunkRowIndices.append(hunkRowIdx)
                 rows.append(GitSideBySideRow(
                     id: rowID,
                     oldLineNumber: nil,
@@ -684,33 +1341,18 @@ extension GitService {
                     oldKind: .header,
                     newLineNumber: nil,
                     newText: line,
-                    newKind: .header
+                    newKind: .header,
+                    fileSectionIndex: activeSection?.id,
+                    filePath: activeSection?.preferredPath
                 ))
                 rowID += 1
-            } else if line.hasPrefix("diff --git ") || (!inHunk && (line.hasPrefix("--- ") || line.hasPrefix("+++ ")))
-                        || line.hasPrefix("index ") || line.hasPrefix("new file ")
-                        || line.hasPrefix("deleted file ") || line.hasPrefix("rename ")
-                        || line.hasPrefix("similarity index ") {
-                flushPending()
-                if line.hasPrefix("diff --git ") {
-                    rows.append(GitSideBySideRow(
-                        id: rowID,
-                        oldLineNumber: nil,
-                        oldText: line,
-                        oldKind: .header,
-                        newLineNumber: nil,
-                        newText: "",
-                        newKind: .header
-                    ))
-                    rowID += 1
-                }
-            } else if line.hasPrefix("-") {
+            } else if inHunk && line.hasPrefix("-") {
                 pendingDeletes.append((oldNum, String(line.dropFirst())))
                 oldNum += 1
-            } else if line.hasPrefix("+") {
+            } else if inHunk && line.hasPrefix("+") {
                 pendingAdds.append((newNum, String(line.dropFirst())))
                 newNum += 1
-            } else if line.hasPrefix(" ") {
+            } else if inHunk && line.hasPrefix(" ") {
                 flushPending()
                 let body = String(line.dropFirst())
                 rows.append(GitSideBySideRow(
@@ -720,24 +1362,231 @@ extension GitService {
                     oldKind: .context,
                     newLineNumber: newNum,
                     newText: body,
-                    newKind: .context
+                    newKind: .context,
+                    fileSectionIndex: activeSection?.id,
+                    filePath: activeSection?.preferredPath
                 ))
                 oldNum += 1
                 newNum += 1
                 rowID += 1
             }
         }
-        flushPending()
+        finalizeActiveSection()
+
+        let hasAnyBinarySection = sawBinaryMarker || sections.contains(where: \.isBinary)
+        let isPureBinary = hasAnyBinarySection && hunkIndices.isEmpty && (sections.isEmpty || sections.allSatisfy(\.isBinary))
+        let isRenamed = sawRenameMarker || sections.contains(where: \.isRenamed)
+
+        let resolvedRelativePath: String?
+        if sections.count == 1 {
+            if sections[0].isDeleted {
+                resolvedRelativePath = nil
+            } else {
+                resolvedRelativePath = sections[0].navigablePath ?? relativePath
+            }
+        } else if sections.count > 1 {
+            resolvedRelativePath = relativePath
+        } else {
+            resolvedRelativePath = relativePath
+        }
 
         return GitParsedDiffDocument(
             rawUnifiedDiff: unifiedDiff,
-            rows: rows,
-            hunkRowIndices: hunkIndices,
-            isBinary: false,
+            rows: isPureBinary ? [] : rows,
+            hunkRowIndices: isPureBinary ? [] : hunkIndices,
+            isBinary: isPureBinary,
             isRenamed: isRenamed,
             isTruncatedForPerformance: isTruncated,
-            relativePath: detectedPath
+            relativePath: resolvedRelativePath,
+            fileSections: sections
         )
+    }
+
+    private static func stripTruncationMarkerIfNeeded(_ raw: String, wasTruncated: Bool) -> String {
+        guard wasTruncated else { return raw }
+        let ns = raw as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        return truncationMarkerRegex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
+    }
+
+    private static func evaluateGitDiffProcessResult(
+        _ result: ProcessRunResult,
+        maxOutputBytes: Int,
+        allowExitCodeOne: Bool = false
+    ) -> GitDiffFetchOutcome {
+        if result.timedOut {
+            let detail = GitErrorDiagnostics.redactSensitiveTokens(
+                result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            return .timedOut(detail: detail)
+        }
+        let stderrTrimmed = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNoIndexMissingOrError = allowExitCodeOne && result.exitCode == 1 && result.stdoutData.isEmpty && !stderrTrimmed.isEmpty
+        let ok = (result.exitCode == 0 || (allowExitCodeOne && result.exitCode == 1)) && !isNoIndexMissingOrError
+        guard ok else {
+            let classified = GitErrorDiagnostics.classify(stderrTrimmed.isEmpty ? result.stdout : stderrTrimmed, timedOut: false)
+            return .error(
+                exitCode: result.exitCode,
+                category: classified.category,
+                sanitizedDetail: classified.message
+            )
+        }
+        let wasTruncated = maxOutputBytes > 0 && result.stdoutData.count > maxOutputBytes
+        let output = stripTruncationMarkerIfNeeded(result.stdout, wasTruncated: wasTruncated)
+        if output.isEmpty && !wasTruncated {
+            return .noDiff
+        }
+        return .diff(output, isTruncated: wasTruncated)
+    }
+
+    private static func combineTwoDiffOutcomes(
+        _ first: GitDiffFetchOutcome,
+        _ second: GitDiffFetchOutcome,
+        maxOutputBytes: Int
+    ) -> GitDiffFetchOutcome {
+        switch first {
+        case .timedOut, .error:
+            return first
+        default:
+            break
+        }
+        switch second {
+        case .timedOut, .error:
+            return second
+        default:
+            break
+        }
+        let firstText = first.diffText
+        let secondText = second.diffText
+        var truncated = first.isTruncated || second.isTruncated
+        let parts = [firstText, secondText].filter { !$0.isEmpty }
+        if parts.isEmpty && !truncated {
+            return .noDiff
+        }
+        var combined = parts.joined(separator: "\n")
+        if maxOutputBytes > 0 && combined.utf8.count > maxOutputBytes {
+            combined = String(decoding: combined.utf8.prefix(maxOutputBytes), as: UTF8.self)
+            truncated = true
+        }
+        return .diff(combined, isTruncated: truncated)
+    }
+
+    static func fetchDiffResult(
+        source: GitDiffSessionContext.Source,
+        ignoreWhitespace: Bool,
+        hasHead: Bool,
+        in repoDir: URL,
+        maxOutputBytes: Int = maxDiffOutputBytes,
+        timeoutSeconds: TimeInterval = 20
+    ) -> GitDiffFetchOutcome {
+        let basePrefix = ["--no-optional-locks", "-c", "core.quotepath=false"]
+        let wsFlags = ignoreWhitespace ? ["-w"] : []
+        switch source {
+        case .uncommittedAll:
+            if hasHead {
+                let res = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags + ["HEAD"],
+                    in: repoDir,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                return evaluateGitDiffProcessResult(res, maxOutputBytes: maxOutputBytes)
+            } else {
+                let staged = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags + ["--cached"],
+                    in: repoDir,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let stagedOutcome = evaluateGitDiffProcessResult(staged, maxOutputBytes: maxOutputBytes)
+                switch stagedOutcome {
+                case .timedOut, .error:
+                    return stagedOutcome
+                default:
+                    break
+                }
+                let unstaged = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags,
+                    in: repoDir,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let unstagedOutcome = evaluateGitDiffProcessResult(unstaged, maxOutputBytes: maxOutputBytes)
+                return combineTwoDiffOutcomes(stagedOutcome, unstagedOutcome, maxOutputBytes: maxOutputBytes)
+            }
+
+        case .uncommittedFile(let relPath, let isUntracked):
+            if isUntracked {
+                let res = runGit(
+                    basePrefix + ["diff", "--no-index"] + wsFlags + ["--", "/dev/null", relPath],
+                    in: repoDir,
+                    literalPathspecs: true,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                return evaluateGitDiffProcessResult(res, maxOutputBytes: maxOutputBytes, allowExitCodeOne: true)
+            } else if hasHead {
+                let res = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags + ["HEAD", "--", relPath],
+                    in: repoDir,
+                    literalPathspecs: true,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                return evaluateGitDiffProcessResult(res, maxOutputBytes: maxOutputBytes)
+            } else {
+                let staged = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags + ["--cached", "--", relPath],
+                    in: repoDir,
+                    literalPathspecs: true,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let stagedOutcome = evaluateGitDiffProcessResult(staged, maxOutputBytes: maxOutputBytes)
+                switch stagedOutcome {
+                case .timedOut, .error:
+                    return stagedOutcome
+                default:
+                    break
+                }
+                let unstaged = runGit(
+                    basePrefix + ["diff", "-M"] + wsFlags + ["--", relPath],
+                    in: repoDir,
+                    literalPathspecs: true,
+                    maxStdoutBytes: maxOutputBytes,
+                    timeoutSeconds: timeoutSeconds
+                )
+                let unstagedOutcome = evaluateGitDiffProcessResult(unstaged, maxOutputBytes: maxOutputBytes)
+                return combineTwoDiffOutcomes(stagedOutcome, unstagedOutcome, maxOutputBytes: maxOutputBytes)
+            }
+
+        case .commit(let hash, _, let filePath):
+            var args = basePrefix + ["show", "--stat", "--patch", "-M"] + wsFlags + [hash]
+            let isSingleFile: Bool
+            if let filePath, !filePath.isEmpty {
+                args.append(contentsOf: ["--", filePath])
+                isSingleFile = true
+            } else {
+                isSingleFile = false
+            }
+            let res = runGit(
+                args,
+                in: repoDir,
+                literalPathspecs: isSingleFile,
+                maxStdoutBytes: maxOutputBytes,
+                timeoutSeconds: timeoutSeconds
+            )
+            return evaluateGitDiffProcessResult(res, maxOutputBytes: maxOutputBytes)
+
+        case .stash(let refName, _):
+            let res = runGit(
+                basePrefix + ["stash", "show", "-p", "--include-untracked", "-M"] + wsFlags + [refName],
+                in: repoDir,
+                maxStdoutBytes: maxOutputBytes,
+                timeoutSeconds: timeoutSeconds
+            )
+            return evaluateGitDiffProcessResult(res, maxOutputBytes: maxOutputBytes)
+        }
     }
 
     static func fetchDiffOutput(
@@ -746,39 +1595,34 @@ extension GitService {
         hasHead: Bool,
         in repoDir: URL
     ) -> String {
-        let wsFlags = ignoreWhitespace ? ["-w"] : []
-        switch source {
-        case .uncommittedAll:
-            if hasHead {
-                let res = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff", "HEAD"], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                return res.stdout
-            } else {
-                let staged = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff", "--cached"], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                let unstaged = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff"], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                return [staged.stdout, unstaged.stdout].filter { !$0.isEmpty }.joined(separator: "\n")
+        fetchDiffResult(
+            source: source,
+            ignoreWhitespace: ignoreWhitespace,
+            hasHead: hasHead,
+            in: repoDir
+        ).diffText
+    }
+
+    /// Returns the set of repo-relative paths whose current working tree content differs from `ref`,
+    /// or `nil` if git could not evaluate the comparison (callers fail closed).
+    static func fetchDifferingWorktreePaths(
+        againstRef ref: String,
+        in repoDir: URL,
+        timeoutSeconds: TimeInterval = 10
+    ) -> Set<String>? {
+        let res = runGit(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "diff", "--name-only", ref],
+            in: repoDir,
+            timeoutSeconds: timeoutSeconds
+        )
+        guard !res.timedOut, res.exitCode == 0 else { return nil }
+        var paths = Set<String>()
+        for line in res.stdout.split(whereSeparator: \.isNewline) {
+            let decoded = decodeGitDiffPath(String(line))
+            if !decoded.isEmpty {
+                paths.insert(decoded)
             }
-        case .uncommittedFile(let relPath, let isUntracked):
-            if isUntracked {
-                let res = runGit(["--no-optional-locks", "diff", "--no-index"] + wsFlags + ["--", "/dev/null", relPath], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                return res.stdout
-            } else if hasHead {
-                let res = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff", "HEAD", "--", relPath], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                return res.stdout
-            } else {
-                let staged = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff", "--cached", "--", relPath], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                let unstaged = runGit(["--no-optional-locks", "-M"] + wsFlags + ["diff", "--", relPath], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-                return [staged.stdout, unstaged.stdout].filter { !$0.isEmpty }.joined(separator: "\n")
-            }
-        case .commit(let hash, _, let filePath):
-            var args = ["--no-optional-locks", "-M"] + wsFlags + ["show", "--stat", "--patch", hash]
-            if let filePath, !filePath.isEmpty {
-                args.append(contentsOf: ["--", filePath])
-            }
-            let res = runGit(args, in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-            return res.stdout
-        case .stash(let refName, _):
-            let res = runGit(["--no-optional-locks", "-M"] + wsFlags + ["stash", "show", "-p", "--include-untracked", refName], in: repoDir, maxStdoutBytes: maxDiffOutputBytes)
-            return res.stdout
         }
+        return paths
     }
 }

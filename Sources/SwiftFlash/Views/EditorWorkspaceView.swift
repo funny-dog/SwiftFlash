@@ -274,6 +274,10 @@ struct EditorWorkspaceView: View {
                     MarkdownPreviewView(workspace: workspace, tab: tab, pane: pane)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
+                } else if tab.isStreamingReadOnly {
+                    LargeFileReadOnlyView(workspace: workspace, tab: tab)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                 } else if tab.virtualKey != nil && tab.language == .diff {
                     GitDiffViewerView(workspace: workspace, tab: tab, pane: pane)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
