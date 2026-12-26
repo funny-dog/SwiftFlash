@@ -33,6 +33,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      # 仅为明确指定的 main 推送启用专用 runner，PR 和手动任务始终使用托管环境。
+      macos_runner: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha == vars.SWIFTFLASH_LOCAL_CI_SHA && 'swiftflash-macos' || 'macos-15' }}
       swift_changed: ${{ steps.filter.outputs.swift_changed }}
       release_needed: ${{ steps.filter.outputs.release_needed }}
     steps:
@@ -92,7 +94,7 @@ jobs:
     name: 静态与清单校验
     needs: detect-changes
     if: needs.detect-changes.outputs.swift_changed != 'true'
-    runs-on: macos-15
+    runs-on: ${{ needs.detect-changes.outputs.macos_runner }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +105,7 @@ jobs:
     name: 单元测试与静态校验
     needs: detect-changes
     if: needs.detect-changes.outputs.swift_changed == 'true'
-    runs-on: macos-15
+    runs-on: ${{ needs.detect-changes.outputs.macos_runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -117,6 +119,7 @@ jobs:
           swift --version
           echo "key=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - name: 缓存 SwiftPM 依赖与 Debug 编译产物
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
           path: |
@@ -133,7 +136,7 @@ jobs:
     name: Release 编译校验
     needs: detect-changes
     if: needs.detect-changes.outputs.swift_changed == 'true' && needs.detect-changes.outputs.release_needed == 'true'
-    runs-on: macos-15
+    runs-on: ${{ needs.detect-changes.outputs.macos_runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -147,6 +150,7 @@ jobs:
           swift --version
           echo "key=$(swift --version | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - name: 缓存 SwiftPM 依赖与 Release 编译产物
+        if: runner.environment == 'github-hosted'
         uses: actions/cache@v4
         with:
           path: |
