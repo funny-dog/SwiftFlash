@@ -268,10 +268,10 @@ final class Batch4LSPMultiWindowTests: XCTestCase {
     }
 
     @MainActor
-    private func withProductionWorkspace<T>(
+    private func withProductionWorkspace(
         root: URL,
-        body: (WorkspaceState) async throws -> T
-    ) async throws -> T {
+        body: @MainActor (WorkspaceState) async throws -> Void
+    ) async throws {
         let std = UserDefaults.standard
         let recentKey = "swiftflash.recentProjects"
         let sessionsKey = "swiftflash.persistedProjectSessions.v1"
@@ -286,7 +286,7 @@ final class Batch4LSPMultiWindowTests: XCTestCase {
             if let savedRecent { std.set(savedRecent, forKey: recentKey) } else { std.removeObject(forKey: recentKey) }
             if let savedSessions { std.set(savedSessions, forKey: sessionsKey) } else { std.removeObject(forKey: sessionsKey) }
         }
-        return try await body(ws)
+        try await body(ws)
     }
 
     // MARK: - Scenario 1 & 2: Two workspace roots opening same file + interleaved debounced edits
