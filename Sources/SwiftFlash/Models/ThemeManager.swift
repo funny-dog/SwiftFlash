@@ -164,10 +164,6 @@ struct ThemePalette: Sendable, Equatable {
     let numberHex: UInt32
     let attributeHex: UInt32
     let operatorHex: UInt32
-
-    var previewSwatches: [UInt32] {
-        [backgroundHex, sidebarBackgroundHex, pillBackgroundHex, functionHex, keywordHex, stringHex]
-    }
 }
 
 // MARK: - Community JSON Theme Plugin Schema (28 Color Slots)
@@ -808,22 +804,6 @@ enum EditorFontWeight: String, CaseIterable, Identifiable, Sendable {
         case .medium: return .medium
         }
     }
-
-    var swiftUIWeight: Font.Weight {
-        switch self {
-        case .light: return .light
-        case .regular: return .regular
-        case .medium: return .medium
-        }
-    }
-
-    var numericValue: Int {
-        switch self {
-        case .light: return 300
-        case .regular: return 400
-        case .medium: return 500
-        }
-    }
 }
 
 enum EditorLineHeightPreset: String, CaseIterable, Identifiable, Sendable {
@@ -1351,10 +1331,6 @@ final class ThemeManager: ObservableObject {
     /// Derives a balanced SF Symbol point size from its neighboring text size.
     static func iconSize(forFontSize fontSize: CGFloat, ratio: CGFloat = 1.08, minimum: CGFloat = 10) -> CGFloat {
         max(minimum, (fontSize * ratio).rounded(.toNearestOrAwayFromZero))
-    }
-
-    func uiIconSize(ratio: CGFloat = 1.08, minimum: CGFloat = 10) -> CGFloat {
-        Self.iconSize(forFontSize: uiFontSize, ratio: ratio, minimum: minimum)
     }
 
     func uiNSFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {

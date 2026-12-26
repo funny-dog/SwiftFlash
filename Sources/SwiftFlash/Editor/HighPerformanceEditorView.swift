@@ -4268,9 +4268,6 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             showHover: { [weak view] in
                 view?.showHoverAtCursor()
             },
-            formatDocument: { [weak workspace] in
-                workspace?.formatActiveDocument()
-            },
             findMatchesChanged: { [weak view] in
                 view?.applyOverlayAttributes()
             },
@@ -4298,17 +4295,8 @@ struct HighPerformanceEditorRepresentable: NSViewRepresentable {
             selectNextOccurrence: { [weak view] in
                 view?.textView.selectNextOccurrence()
             },
-            moveLines: { [weak view] up in
-                view?.textView.moveSelectedLines(up: up)
-            },
-            duplicateLines: { [weak view] up in
-                view?.textView.duplicateSelectedLines(up: up)
-            },
             deleteLines: { [weak view] in
                 view?.textView.deleteSelectedLines()
-            },
-            insertLine: { [weak view] above in
-                view?.textView.insertLine(above: above)
             },
             syncBufferExternally: { [weak view] tabID, newText in
                 view?.syncExternalBufferChange(tabID: tabID, newContent: newText)

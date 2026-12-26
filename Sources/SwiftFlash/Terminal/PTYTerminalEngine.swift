@@ -1988,25 +1988,6 @@ final class TerminalTabManager: ObservableObject {
         focusedPane = .primary
     }
 
-    func closeFocusedPane(fallbackDirectory: URL) {
-        if splitAxis != .single && focusedPane == .secondary {
-            closeSecondarySplit(confirmActiveTask: true)
-        } else if let id = activeTabID {
-            if splitAxis != .single, let sec = secondarySession {
-                // Promote secondary pane into primary so closing the last split restores cleanly.
-                tabs.first(where: { $0.id == id })?.shutdown()
-                tabs.removeAll { $0.id == id }
-                tabs.insert(sec, at: 0)
-                activeTabID = sec.id
-                secondarySession = nil
-                splitAxis = .single
-                focusedPane = .primary
-            } else {
-                closeTab(id: id, fallbackDirectory: fallbackDirectory, confirmActiveTask: true)
-            }
-        }
-    }
-
     private static func confirmClosingActiveTerminal(title: String) -> Bool {
         let alert = NSAlert()
         alert.messageText = L10n("terminal.closeActive.titleFormat", title)

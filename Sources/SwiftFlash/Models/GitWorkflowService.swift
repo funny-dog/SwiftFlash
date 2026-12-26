@@ -317,7 +317,7 @@ struct GitDiffSessionContext: Equatable, Sendable {
         case externalConflict(ExternalConflictDiffContext)
     }
 
-    let origin: Origin
+    var origin: Origin
     var displayMode: GitDiffDisplayMode = .unified
     var ignoreWhitespace: Bool = false
     var parsed: GitParsedDiffDocument

@@ -157,6 +157,38 @@ final class Batch3ConflictAndSearchTests: XCTestCase {
         XCTAssertTrue(workspace.openTabs.first(where: { $0.id == tabID })?.hasExternalConflict == true)
     }
 
+    func testConflictResolutionUsesVerifiedDiskVersionAndOnlyResolvesOnce() async throws {
+        for reload in [true, false] {
+            let file = rootDir.appendingPathComponent(reload ? "reload.txt" : "keep.txt")
+            try Data("original".utf8).write(to: file)
+            workspace.openFile(url: file)
+            let id = try XCTUnwrap(workspace.activeTabID)
+            let index = try XCTUnwrap(workspace.openTabs.firstIndex(where: { $0.id == id }))
+            _ = workspace.openTabs[index].updateBufferContent("local")
+            workspace.openTabs[index].hasExternalConflict = true
+            let disk = Data([0xEF, 0xBB, 0xBF]) + Data("disk\r\n".utf8)
+            try disk.write(to: file)
+            let key = WorkspaceState.externalConflictDiffKey(forTabID: id)
+            await workspace.compareExternalConflict(tabID: id).value
+
+            if reload {
+                XCTAssertTrue(workspace.applyExternalConflictReload(fromDiffKey: key))
+            } else {
+                XCTAssertTrue(workspace.applyExternalConflictKeepLocal(fromDiffKey: key))
+            }
+            let tab = try XCTUnwrap(workspace.openTabs.first(where: { $0.id == id }))
+            XCTAssertEqual(workspace.focusedTabID, id)
+            XCTAssertFalse(tab.hasExternalConflict)
+            XCTAssertEqual(tab.content, reload ? "disk\r\n" : "local")
+            XCTAssertEqual(tab.hadUTF8BOM, reload)
+            XCTAssertEqual(tab.isDirty, !reload)
+            XCTAssertEqual(tab.savedDiskContentHash, WorkspaceState.sha256Digest(of: disk))
+            XCTAssertEqual(try Data(contentsOf: file), disk)
+            XCTAssertFalse(workspace.applyExternalConflictReload(fromDiffKey: key))
+            XCTAssertFalse(workspace.applyExternalConflictKeepLocal(fromDiffKey: key))
+        }
+    }
+
     func testExternalConflictDiffHandlesDeletedDiskFileAndPreservesLocal() async throws {
         let fileURL = rootDir.appendingPathComponent("deleted.txt")
         try Data("original\n".utf8).write(to: fileURL)
@@ -177,6 +209,11 @@ final class Batch3ConflictAndSearchTests: XCTestCase {
         XCTAssertFalse(workspace.applyExternalConflictReload(fromDiffKey: diffKey))
         XCTAssertEqual(workspace.openTabs.first(where: { $0.id == tabID })?.content, "unsaved important work\n")
         XCTAssertTrue(workspace.openTabs.first(where: { $0.id == tabID })?.hasExternalConflict == true)
+
+        XCTAssertTrue(workspace.applyExternalConflictKeepLocal(fromDiffKey: diffKey))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertEqual(workspace.focusedTab?.content, "unsaved important work\n")
+        XCTAssertEqual(workspace.focusedTab?.hasExternalConflict, false)
     }
 
     func testExternalConflictDiffDetectsLineEndingAndEncodingDifferences() async throws {

@@ -146,7 +146,6 @@ struct EditorPaneHandlers {
     var peekDefinition: (() -> Void)?
     var findReferences: (() -> Void)?
     var showHover: (() -> Void)?
-    var formatDocument: (() -> Void)?
     var findMatchesChanged: (() -> Void)?
     var highlightRange: ((NSRange) -> Void)?
     var replaceText: ((NSRange, String) -> Void)?
@@ -154,10 +153,7 @@ struct EditorPaneHandlers {
     var replaceAllText: ((String) -> Void)?
     var diagnosticsUpdated: (() -> Void)?
     var selectNextOccurrence: (() -> Void)?
-    var moveLines: ((Bool) -> Void)?
-    var duplicateLines: ((Bool) -> Void)?
     var deleteLines: (() -> Void)?
-    var insertLine: ((Bool) -> Void)?
     var syncBufferExternally: ((UUID, String) -> Void)?
     var showDiagnosticPopover: ((LSPDiagnostic) -> Void)?
     var requestCodeActions: (() -> Void)?
@@ -504,10 +500,6 @@ final class WorkspaceState: ObservableObject {
         get { activePaneHandlers?.showHover }
         set { setLegacyHandler(\.showHover, newValue) }
     }
-    var onFormatDocumentAction: (() -> Void)? {
-        get { activePaneHandlers?.formatDocument }
-        set { setLegacyHandler(\.formatDocument, newValue) }
-    }
     var onFindMatchesChanged: (() -> Void)? {
         get {
             { [weak self] in
@@ -554,21 +546,9 @@ final class WorkspaceState: ObservableObject {
         get { activePaneHandlers?.selectNextOccurrence }
         set { setLegacyHandler(\.selectNextOccurrence, newValue) }
     }
-    var onMoveLinesAction: ((Bool) -> Void)? {
-        get { activePaneHandlers?.moveLines }
-        set { setLegacyHandler(\.moveLines, newValue) }
-    }
-    var onDuplicateLinesAction: ((Bool) -> Void)? {
-        get { activePaneHandlers?.duplicateLines }
-        set { setLegacyHandler(\.duplicateLines, newValue) }
-    }
     var onDeleteLinesAction: (() -> Void)? {
         get { activePaneHandlers?.deleteLines }
         set { setLegacyHandler(\.deleteLines, newValue) }
-    }
-    var onInsertLineAction: ((Bool) -> Void)? {
-        get { activePaneHandlers?.insertLine }
-        set { setLegacyHandler(\.insertLine, newValue) }
     }
     var onRequestCodeActionsAction: (() -> Void)? {
         get { activePaneHandlers?.requestCodeActions }
@@ -1229,26 +1209,30 @@ final class WorkspaceState: ObservableObject {
 
     func reloadConflictedTab(id: UUID) {
         guard let idx = openTabs.firstIndex(where: { $0.id == id }), let url = openTabs[idx].url else { return }
-        guard Self.isWithinEditableFileSizeLimit(url), let data = try? Data(contentsOf: url) else {
-            statusMessage = L10n("status.failedOpenFileFormat", url.lastPathComponent, CocoaError(.fileReadUnknown).localizedDescription)
-            return
+        do {
+            guard let document = try Self.readDocument(url) else {
+                statusMessage = L10n("status.binaryFileFormat", url.lastPathComponent)
+                return
+            }
+            applyReloadedDocument(document, at: idx)
+        } catch {
+            statusMessage = L10n("status.failedOpenFileFormat", url.lastPathComponent, error.localizedDescription)
         }
-        guard let decoded = Self.decodeTextFileWithEncoding(data) else {
-            statusMessage = L10n("status.binaryFileFormat", url.lastPathComponent)
-            return
-        }
-        let diskText = decoded.text
-        let diskMeta = FileDiskSnapshot.capture(at: url)
-        let diskHash = Self.sha256Digest(of: data)
+    }
+
+    func applyReloadedDocument(_ document: RestoredDocument, at idx: Int) {
+        let id = openTabs[idx].id
+        let url = document.url
+        let diskText = document.text
         cancelAutoSave(for: id)
         var updated = openTabs[idx]
-        updated.hadUTF8BOM = data.starts(with: SafeTextFileIO.utf8BOM)
-        updated.encoding = decoded.encoding
+        updated.hadUTF8BOM = document.hadUTF8BOM
+        updated.encoding = document.encoding
         updated.lineEnding = LineEnding.detect(in: diskText)
         updated.replaceBufferAndMarkSaved(
             diskText,
-            diskSnapshot: diskMeta,
-            diskContentHash: diskHash,
+            diskSnapshot: document.snapshot,
+            diskContentHash: document.hash,
             isDeletedOnDisk: false
         )
         updated.externalReloadRevision += 1
@@ -1278,12 +1262,20 @@ final class WorkspaceState: ObservableObject {
         if let url = openTabs[idx].url,
            FileManager.default.fileExists(atPath: url.standardized.path),
            let data = try? Data(contentsOf: url) {
-            openTabs[idx].savedDiskSnapshot = FileDiskSnapshot.capture(at: url)
-            openTabs[idx].savedDiskContentHash = Self.sha256Digest(of: data)
+            acceptLocalChanges(at: idx, snapshot: FileDiskSnapshot.capture(at: url), hash: Self.sha256Digest(of: data))
+        } else {
+            acceptLocalChanges(at: idx, snapshot: nil, hash: nil)
+        }
+    }
+
+    func acceptLocalChanges(at idx: Int, snapshot: FileDiskSnapshot?, hash: Data?) {
+        if let hash {
+            openTabs[idx].savedDiskSnapshot = snapshot
+            openTabs[idx].savedDiskContentHash = hash
             openTabs[idx].isDeletedOnDisk = false
         }
         openTabs[idx].hasExternalConflict = false
-        markExternalConflictDiffResolvedIfNeeded(forTabID: id, message: L10n("editor.externalConflict.resolvedKeptLocal"))
+        markExternalConflictDiffResolvedIfNeeded(forTabID: openTabs[idx].id, message: L10n("editor.externalConflict.resolvedKeptLocal"))
     }
 
     func autoSaveTabIfLeavingOnFocusChange(from leavingTabID: UUID?, to enteringTabID: UUID?) {
@@ -2824,10 +2816,6 @@ final class WorkspaceState: ObservableObject {
     func diagnostics(for tab: EditorTab?) -> [LSPDiagnostic] {
         guard let url = tab?.url else { return [] }
         return diagnosticsByFile[url.standardized.path] ?? []
-    }
-
-    var diagnosticsForActiveTab: [LSPDiagnostic] {
-        diagnostics(for: focusedTab)
     }
 
     var allDiagnosticEntries: [WorkspaceDiagnosticEntry] {

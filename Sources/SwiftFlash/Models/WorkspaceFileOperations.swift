@@ -21,11 +21,6 @@ extension WorkspaceState {
         SafeTextFileIO.decode(data, mode: .allowLatin1Fallback).map { ($0.text, $0.encoding) }
     }
 
-    /// Strict text decoder for automated batch replacement (no blind ISO-Latin-1 fallback).
-    nonisolated static func decodeTextFileStrict(_ data: Data) -> (text: String, encoding: String.Encoding)? {
-        SafeTextFileIO.decode(data, mode: .strict).map { ($0.text, $0.encoding) }
-    }
-
     nonisolated static func decodeTextFile(_ data: Data) -> String? {
         SafeTextFileIO.decode(data, mode: .allowLatin1Fallback)?.text
     }

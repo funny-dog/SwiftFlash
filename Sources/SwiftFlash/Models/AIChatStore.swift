@@ -242,21 +242,6 @@ enum AICodeText {
         return .allowed
     }
 
-    /// Pulls code out of a model reply: first fenced block if present, otherwise the whole text.
-    static func extractCode(from raw: String) -> String {
-        var text = stripThinking(raw)
-        if let open = text.range(of: "```") {
-            var rest = text[open.upperBound...]
-            if let nl = rest.firstIndex(of: "\n") { rest = rest[rest.index(after: nl)...] }
-            if let close = rest.range(of: "```") { rest = rest[..<close.lowerBound] }
-            text = String(rest)
-        }
-        text = text.replacingOccurrences(of: "\r\n", with: "\n")
-        while text.hasPrefix("\n") { text.removeFirst() }
-        while text.hasSuffix("\n") { text.removeLast() }
-        return text
-    }
-
     enum Segment: Identifiable {
         case text(id: Int, String)
         case code(id: Int, language: String, String)
@@ -614,22 +599,6 @@ extension AIChatClient {
         } onCancel: {
             work.cancel()
         }
-    }
-
-    static func chatOffMain(
-        config: CommitMessageAIConfig,
-        messages: [[String: String]],
-        maxTokens: Int,
-        temperature: Double,
-        timeout: TimeInterval
-    ) async throws -> String {
-        try await chatOffMainDetailed(
-            config: config,
-            messages: messages,
-            maxTokens: maxTokens,
-            temperature: temperature,
-            timeout: timeout
-        ).content
     }
 }
 

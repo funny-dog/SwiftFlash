@@ -551,41 +551,6 @@ enum ReplacePlanBuilder {
         )
     }
 
-    /// Line-by-line match builder sharing exact line semantics with `WorkspaceSearchEngine.searchInText`.
-    static func buildMatches(
-        in content: String,
-        query: String,
-        replacement: String,
-        options: WorkspaceSearchOptions,
-        preview: Bool = true
-    ) throws -> [ReplacePlanMatch] {
-        let regex = try WorkspaceSearchEngine.buildRegex(query: query, options: options)
-        let template = options.useRegex
-            ? replacement
-            : NSRegularExpression.escapedTemplate(for: replacement)
-
-        var result: [ReplacePlanMatch] = []
-        WorkspaceSearchEngine.enumerateLinesUTF16(in: content) { span, stop in
-            if Task.isCancelled { stop = true; return }
-            let nsLine = span.text as NSString
-            let lineMatches = regex.matches(in: span.text, range: NSRange(location: 0, length: nsLine.length))
-            guard !lineMatches.isEmpty else { return }
-            for match in lineMatches {
-                result.append(
-                    makePlanMatch(
-                        match: match,
-                        in: span,
-                        nsLine: nsLine,
-                        regex: regex,
-                        template: template,
-                        preview: preview
-                    )
-                )
-            }
-        }
-        return result
-    }
-
     /// Recomputes line-by-line matches and strictly verifies them against the search results
     /// listed for this file. Returns `.diverged` whenever file content or match ranges have
     /// changed since search, instead of silently replacing unlisted or newly inserted matches.
@@ -1313,13 +1278,6 @@ enum WorkspaceSearchCopyHelper {
             }
         }
         return lines
-    }
-
-    static func formattedMatchingLines(
-        from matches: [SearchMatch],
-        openBuffers: [String: String] = [:]
-    ) -> String {
-        orderedUniqueFullLines(from: matches, openBuffers: openBuffers).joined(separator: "\n")
     }
 }
 
